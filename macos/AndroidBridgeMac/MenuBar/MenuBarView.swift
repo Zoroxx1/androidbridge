@@ -64,7 +64,6 @@ struct MenuBarView: View {
         )
         .onAppear {
             ui.pairingCode = ""
-            HandoffHandler.shared.startPolling()
             if callState.isRinging {
                 startPulse()
             }
@@ -321,6 +320,14 @@ struct MenuBarView: View {
                     color: Color(red: 0.0, green: 0.44, blue: 0.54)
                 ) {
                     PhoneFilesWindow.shared.show()
+                }
+
+                actionButton(
+                    title: "Send Tab",
+                    symbol: "safari.fill",
+                    color: Color(red: 0.09, green: 0.46, blue: 0.42)
+                ) {
+                    HandoffHandler.shared.sendActiveBrowserURLNow()
                 }
             }
         }

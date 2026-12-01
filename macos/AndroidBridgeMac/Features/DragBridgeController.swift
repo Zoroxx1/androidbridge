@@ -20,7 +20,7 @@ import UniformTypeIdentifiers
 ///    so Finder displays a native progress bar on the drop destination.
 /// 5. Esc or re-entering / dropping inside the Mirror window cancels and cleans up.
 /// 6. Logs millisecond timestamps for: `drag_started`, `cursor_exit`, `injected_drop`,
-///    `drag_payload_received`, and `begin_dragging_session` to both `NSLog` and `/tmp/AndroidBridgeDragLatency.log`.
+///    `drag_payload_received`, and `begin_dragging_session` to both `NSLog` and the private cache log.
 @MainActor
 final class DragBridgeController: NSObject {
 
@@ -167,9 +167,9 @@ final class DragBridgeController: NSObject {
         placeholderTimer?.invalidate()
         placeholderTimer = nil
 
-        // Pre-stage items under 5 MB to temp directory so drops complete near-instantly.
-        let stageDir = URL(fileURLWithPath: "/tmp/AndroidBridgePreStage/\(dragId)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        // Pre-stage items under 5 MB to 0700 private cache directory so drops complete near-instantly.
+        let stageDir = Self.dragStagingDir(for: dragId)
+        try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
         let store = self.preStagedStore
         for item in items where !item.isDir && item.size > 0 && item.size < 5 * 1024 * 1024 {
             let key = "\(dragId)#\(item.index)"
@@ -227,12 +227,13 @@ final class DragBridgeController: NSObject {
             }
         }
         if keyMonitor == nil {
-            keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 if event.keyCode == 53 { // Escape
                     Task { @MainActor in
                         self?.cancelActiveDrag()
                     }
                 }
+                return event
             }
         }
     }
@@ -434,11 +435,18 @@ final class DragBridgeController: NSObject {
         }
     }
 
+    private static func dragStagingDir(for dragId: String) -> URL {
+        let safeId = dragId.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/com.androidbridge.mac/DragStaging", isDirectory: true)
+            .appendingPathComponent(safeId, isDirectory: true)
+    }
+
     private func cleanupDrag(dragId: String) {
         guard !dragId.isEmpty else { return }
         TransferEngine.shared.releaseDrag(dragId: dragId)
         preStagedStore.clear()
-        let stageDir = URL(fileURLWithPath: "/tmp/AndroidBridgePreStage/\(dragId)", isDirectory: true)
+        let stageDir = Self.dragStagingDir(for: dragId)
         try? FileManager.default.removeItem(at: stageDir)
     }
 
@@ -516,7 +524,16 @@ final class DragBridgeController: NSObject {
 private final class DragLatencyTracker {
     private var dragId: String = ""
     private var t0: CFAbsoluteTime = 0
-    private static let logPath = "/tmp/AndroidBridgeDragLatency.log"
+    private static let logURL: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/com.androidbridge.mac/Logs", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        return dir.appendingPathComponent("drag-latency.log")
+    }()
 
     func begin(dragId: String, note: String) {
         self.dragId = dragId
@@ -534,14 +551,19 @@ private final class DragLatencyTracker {
         let line = "[DragLatency] tsMs=\(epochMs) +\(deltaMs)ms dragId=\(dragId) stage=\(stage) \(detail)"
         NSLog("%@", line)
         let data = (line + "\n").data(using: .utf8) ?? Data()
-        if FileManager.default.fileExists(atPath: Self.logPath) {
-            if let fh = FileHandle(forWritingAtPath: Self.logPath) {
+        let path = Self.logURL.path
+        if FileManager.default.fileExists(atPath: path) {
+            if let fh = FileHandle(forWritingAtPath: path) {
                 fh.seekToEndOfFile()
                 fh.write(data)
                 try? fh.close()
             }
         } else {
-            try? data.write(to: URL(fileURLWithPath: Self.logPath))
+            FileManager.default.createFile(
+                atPath: path,
+                contents: data,
+                attributes: [.posixPermissions: NSNumber(value: 0o600)]
+            )
         }
     }
 }

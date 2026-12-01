@@ -500,8 +500,9 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
 
     private func triggerQuickLook(for explicit: AgentFileItem? = nil) {
         guard let item = explicit ?? selectedItemForQuickLook(), !item.isDir else { return }
-        let dir = URL(fileURLWithPath: "/tmp/AndroidBridgeQL", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/com.androidbridge.mac/QuickLook", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
         let dest = dir.appendingPathComponent(item.name)
         statusLabel.stringValue = "Fetching \(item.name) for Quick Look…"
 

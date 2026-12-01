@@ -92,14 +92,6 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
 
-            <!-- Handoff: open a URL the Mac was reading. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="http" />
-                <data android:scheme="https" />
-            </intent-filter>
         </activity>
 
         <!-- Background service. Both types are declared — Android 14+ rejects a
@@ -117,14 +109,21 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
-        <!-- Translucent edge strip activity for capturing Android system drags with ClipData URIs. -->
+        <!-- Translucent edge strip activity (internal only). -->
         <activity
             android:name=".ui.DropZoneActivity"
-            android:exported="true"
+            android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
             android:resizeableActivity="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Private cache-backed ContentProvider for inbound clipboard images (no Gallery pollution). -->
+        <provider
+            android:name=".shared.ClipboardCacheProvider"
+            android:authorities="com.androidbridge.clipboardprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!-- Notification capture. The system grants this from Settings > Notification access. -->
         <service

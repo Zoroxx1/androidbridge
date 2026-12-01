@@ -2,34 +2,26 @@ import AppKit
 import Foundation
 import UserNotifications
 
-/// Bidirectional Handoff manager — Mac side (Prompt 9).
+/// Bidirectional Handoff manager — Mac side.
 ///
 /// - Handles `handoff_from_android` (and `handoff`) packets: posts a "Continue on Mac"
 ///   notification with an "Open" action and updates `HandoffState` for the Menu Bar popover.
-/// - Polls Safari & Chrome every 2 seconds and sends `handoff_to_android` when the active URL changes.
+/// - Explicit one-shot `sendActiveBrowserURLNow()` replaces continuous 2s AppleScript polling (SEC-03).
 @MainActor
 final class HandoffHandler {
     static let shared = HandoffHandler()
 
-    private var timer: Timer?
-    private var lastSentURL: String = ""
-
     private init() {}
 
-    func startPolling() {
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollFrontmostBrowser()
-            }
-        }
-    }
+    /// No-op retained for call-site compatibility; continuous browser polling was removed in SEC-03.
+    func startPolling() {}
 
     func handleFromAndroid(_ json: [String: Any]) {
         let url = Packet.string(json, "url").trimmingCharacters(in: .whitespacesAndNewlines)
         let title = Packet.string(json, "title")
         guard let target = URL(string: url),
-              target.scheme?.hasPrefix("http") == true else { return }
+              let scheme = target.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
 
         let domain = target.host ?? url
         HandoffState.shared.lastURL = url
@@ -52,32 +44,49 @@ final class HandoffHandler {
         UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 
-    private func pollFrontmostBrowser() {
+    /// Explicitly queries the active browser tab (Safari, Chrome, Arc, Brave, Edge) once
+    /// and sends the URL to Android if it uses http/https.
+    func sendActiveBrowserURLNow() {
         guard case .connected = ConnectionManager.shared.state else { return }
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              let bundleID = app.bundleIdentifier else { return }
 
-        let scriptSource: String?
-        if bundleID == "com.apple.Safari" {
-            scriptSource = "tell application \"Safari\" to get URL of front document"
-        } else if bundleID == "com.google.Chrome" {
-            scriptSource = "tell application \"Google Chrome\" to get URL of active tab of front window"
-        } else {
-            scriptSource = nil
+        let browserScripts: [(bundleID: String, script: String)] = [
+            ("com.apple.Safari", "tell application \"Safari\" to get URL of front document"),
+            ("com.google.Chrome", "tell application \"Google Chrome\" to get URL of active tab of front window"),
+            ("company.thebrowser.Browser", "tell application \"Arc\" to get URL of active tab of front window"),
+            ("com.brave.Browser", "tell application \"Brave Browser\" to get URL of active tab of front window"),
+            ("com.microsoft.edgemac", "tell application \"Microsoft Edge\" to get URL of active tab of front window"),
+        ]
+
+        // Prefer the frontmost app if it is a supported browser; otherwise check running browsers in order.
+        let runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        var candidates: [(bundleID: String, script: String)] = []
+        if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           let match = browserScripts.first(where: { $0.bundleID == frontID }) {
+            candidates.append(match)
+        }
+        for entry in browserScripts where runningIDs.contains(entry.bundleID) && !candidates.contains(where: { $0.bundleID == entry.bundleID }) {
+            candidates.append(entry)
         }
 
-        guard let source = scriptSource, let script = NSAppleScript(source: source) else { return }
-        var errorDict: NSDictionary?
-        let result = script.executeAndReturnError(&errorDict)
-        guard errorDict == nil, let url = result.stringValue,
-              url.hasPrefix("http://") || url.hasPrefix("https://"),
-              url != lastSentURL else {
+        for candidate in candidates {
+            guard let script = NSAppleScript(source: candidate.script) else { continue }
+            var errorDict: NSDictionary?
+            let result = script.executeAndReturnError(&errorDict)
+            guard errorDict == nil,
+                  let raw = result.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let parsed = URL(string: raw),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                continue
+            }
+
+            ConnectionManager.shared.send(
+                type: .handoffToAndroid,
+                fields: ["url": raw, "source": "mac"]
+            )
+            let domain = parsed.host ?? raw
+            ConnectionManager.shared.recordActivity("Sent Tab · \(domain)")
             return
         }
-        lastSentURL = url
-        ConnectionManager.shared.send(
-            type: .handoffToAndroid,
-            fields: ["url": url, "source": "mac"]
-        )
     }
 }

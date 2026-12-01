@@ -13,16 +13,21 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.androidbridge.features.ClipboardHandler
+import com.androidbridge.shared.BridgePrefs
+import com.androidbridge.shared.Feature
 
 /**
- * Touch injection (tap + 300ms swipe), key event handling, debounced background
- * clipboard capture (300ms focus debounce), and file-icon coordinate lookup.
+ * Zero-event AccessibilityService (SEC-04):
+ * - Zero continuous UI event scraping (`onAccessibilityEvent` is a no-op).
+ * - Uses `OnPrimaryClipChangedListener` gated by `EXTRA_IS_SENSITIVE`, timestamp dedupe,
+ *   active connection, and user clipboard toggle.
+ * - Gates touch/key/inspection helpers strictly behind `isMirrorInputAuthorized()` and
+ *   never reads or injects into `node.isPassword == true` fields.
  */
 class BridgeAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "AndroidBridge/input"
-        private const val FOCUS_DEBOUNCE_MS = 300L
 
         @Volatile
         var instance: BridgeAccessibilityService? = null
@@ -53,55 +58,53 @@ class BridgeAccessibilityService : AccessibilityService() {
             val service = instance ?: return emptyList()
             return service.inspectNodesInBox(x1, y1, x2, y2, dexMode)
         }
-
-        fun findForegroundBrowserUrl(): String? {
-            val service = instance ?: return null
-            return service.extractBrowserUrl()
-        }
     }
 
-    private var lastFocusEvent = 0L
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    @Volatile
+    private var lastClipTimestamp: Long = 0L
 
     override fun onServiceConnected() {
         instance = this
-        serviceInfo = serviceInfo?.apply {
-            flags = flags or android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-            eventTypes = eventTypes or
-                AccessibilityEvent.TYPE_VIEW_FOCUSED or
-                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
-                AccessibilityEvent.TYPE_VIEW_CLICKED or
-                AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED or
-                AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (cm != null && clipListener == null) {
+            val l = ClipboardManager.OnPrimaryClipChangedListener {
+                tryReadAndForwardClipboard(cm)
+            }
+            clipListener = l
+            cm.addPrimaryClipChangedListener(l)
         }
-        Log.i(TAG, "accessibility service connected")
+        Log.i(TAG, "accessibility service connected (zero-event mode)")
     }
 
     override fun onDestroy() {
+        clipListener?.let { l ->
+            try {
+                (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                    ?.removePrimaryClipChangedListener(l)
+            } catch (_: Throwable) {
+            }
+        }
+        clipListener = null
         if (instance === this) instance = null
         super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
-        val type = event.eventType
-        val isCopyTrigger = type == AccessibilityEvent.TYPE_VIEW_CLICKED ||
-            type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
-        val isFocusOrWindow = type == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
-            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-
-        if (isCopyTrigger || isFocusOrWindow) {
-            val now = System.currentTimeMillis()
-            if (!isCopyTrigger && now - lastFocusEvent < FOCUS_DEBOUNCE_MS) return
-            lastFocusEvent = now
-            tryReadAndForwardClipboard()
-        }
+        // Intentionally no-op: zero continuous UI-event scraping.
     }
 
-    private fun tryReadAndForwardClipboard() {
+    private fun tryReadAndForwardClipboard(cm: ClipboardManager) {
+        if (BridgeService.instance?.isConnected() != true) return
+        if (!BridgePrefs.featureEnabled(this, Feature.CLIPBOARD)) return
         try {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val desc = cm.primaryClipDescription ?: return
+            if (ClipboardHandler.isSensitiveClip(desc)) return
+            val ts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) desc.timestamp else 0L
+            if (ts > 0L && ts == lastClipTimestamp) return
             val text = cm.primaryClip?.takeIf { it.itemCount > 0 }
                 ?.getItemAt(0)?.coerceToText(this)?.toString()
+            if (ts > 0L) lastClipTimestamp = ts
             if (!text.isNullOrEmpty()) {
                 ClipboardHandler.instance?.onBackgroundClip(text)
             }
@@ -111,7 +114,11 @@ class BridgeAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
+    private fun isMirrorInputAuthorized(): Boolean =
+        BridgeService.instance?.isScreenMirrorRunning() == true
+
     private fun dispatchTap(x: Float, y: Float): Boolean {
+        if (!isMirrorInputAuthorized()) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val metrics = resources.displayMetrics
         val px = x.coerceIn(0f, 1f) * metrics.widthPixels
@@ -131,6 +138,7 @@ class BridgeAccessibilityService : AccessibilityService() {
     }
 
     private fun dispatchSwipe(x1: Float, y1: Float, x2: Float, y2: Float): Boolean {
+        if (!isMirrorInputAuthorized()) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val metrics = resources.displayMetrics
         val startX = x1.coerceIn(0f, 1f) * metrics.widthPixels
@@ -154,20 +162,29 @@ class BridgeAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Maps common macOS virtual key codes to Android global actions or text edits. */
     private fun dispatchKey(cgKeyCode: Int, text: String): Boolean {
+        if (!isMirrorInputAuthorized()) return false
         return when (cgKeyCode) {
-            53 -> performGlobalAction(GLOBAL_ACTION_BACK) // Escape -> Back
-            115 -> performGlobalAction(GLOBAL_ACTION_HOME) // Home -> Home
-            36, 76 -> { // Return / Enter
+            53 -> performGlobalAction(GLOBAL_ACTION_BACK)
+            115 -> performGlobalAction(GLOBAL_ACTION_HOME)
+            36, 76 -> {
                 val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                val ok = focused?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+                val ok = if (focused != null && !focused.isPassword) {
+                    focused.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } else {
+                    false
+                }
                 @Suppress("DEPRECATION")
                 focused?.recycle()
                 ok
             }
-            51 -> { // Backspace
+            51 -> {
                 val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                if (focused.isPassword) {
+                    @Suppress("DEPRECATION")
+                    focused.recycle()
+                    return false
+                }
                 val current = focused.text?.toString() ?: ""
                 val ok = if (current.isNotEmpty()) {
                     val args = Bundle().apply {
@@ -187,6 +204,11 @@ class BridgeAccessibilityService : AccessibilityService() {
             else -> {
                 if (text.isEmpty()) return false
                 val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                if (focused.isPassword) {
+                    @Suppress("DEPRECATION")
+                    focused.recycle()
+                    return false
+                }
                 val current = focused.text?.toString() ?: ""
                 val args = Bundle().apply {
                     putCharSequence(
@@ -203,6 +225,7 @@ class BridgeAccessibilityService : AccessibilityService() {
     }
 
     private fun inspectNodeAt(x: Float, y: Float): String? {
+        if (!isMirrorInputAuthorized()) return null
         val root = rootInActiveWindow ?: return null
         val metrics = resources.displayMetrics
         val px = (x.coerceIn(0f, 1f) * metrics.widthPixels).toInt()
@@ -211,6 +234,7 @@ class BridgeAccessibilityService : AccessibilityService() {
         var bestArea = Int.MAX_VALUE
 
         fun walk(node: AccessibilityNodeInfo) {
+            if (node.isPassword) return
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (rect.contains(px, py)) {
@@ -239,12 +263,8 @@ class BridgeAccessibilityService : AccessibilityService() {
         return bestMatch
     }
 
-    /**
-     * Collects all visible text/contentDescription labels whose bounds intersect the
-     * normalized selection box [x1,y1..x2,y2]. On API 30+, inspects windowsOnAllDisplays
-     * so DeX virtual displays are supported alongside the primary phone screen.
-     */
     private fun inspectNodesInBox(x1: Float, y1: Float, x2: Float, y2: Float, dexMode: Boolean): List<String> {
+        if (!isMirrorInputAuthorized()) return emptyList()
         val roots = mutableListOf<AccessibilityNodeInfo>()
         var displayW = resources.displayMetrics.widthPixels
         var displayH = resources.displayMetrics.heightPixels
@@ -301,6 +321,7 @@ class BridgeAccessibilityService : AccessibilityService() {
         val results = LinkedHashSet<String>()
 
         fun walk(node: AccessibilityNodeInfo) {
+            if (node.isPassword) return
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (Rect.intersects(rect, selRect)) {
@@ -330,56 +351,6 @@ class BridgeAccessibilityService : AccessibilityService() {
             }
         }
         return results.toList()
-    }
-
-
-    private val browserPackages = setOf(
-        "com.android.chrome",
-        "com.sec.android.app.sbrowser",
-        "org.mozilla.firefox",
-        "com.microsoft.emmx",
-        "com.brave.browser",
-        "com.opera.browser",
-    )
-
-    private fun extractBrowserUrl(): String? {
-        val root = rootInActiveWindow ?: return null
-        val pkg = root.packageName?.toString() ?: ""
-        if (pkg !in browserPackages) {
-            @Suppress("DEPRECATION")
-            root.recycle()
-            return null
-        }
-        var foundUrl: String? = null
-
-        fun walk(node: AccessibilityNodeInfo) {
-            if (foundUrl != null) return
-            val viewId = node.viewIdResourceName ?: ""
-            val txt = node.text?.toString()?.trim() ?: ""
-            if ((viewId.contains("url_bar") || viewId.contains("location_bar") || viewId.contains("url")) && txt.isNotEmpty()) {
-                if (txt.startsWith("http://") || txt.startsWith("https://")) {
-                    foundUrl = txt
-                    return
-                } else if (txt.contains(".") && !txt.contains(" ")) {
-                    foundUrl = "https://$txt"
-                    return
-                }
-            }
-            for (i in 0 until node.childCount) {
-                val child = node.getChild(i) ?: continue
-                walk(child)
-                @Suppress("DEPRECATION")
-                child.recycle()
-            }
-        }
-
-        try {
-            walk(root)
-        } finally {
-            @Suppress("DEPRECATION")
-            root.recycle()
-        }
-        return foundUrl
     }
 
     fun openSettings(context: Context) {
