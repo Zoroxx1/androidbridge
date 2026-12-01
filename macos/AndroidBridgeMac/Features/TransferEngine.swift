@@ -105,9 +105,11 @@ final class TransferEngine: @unchecked Sendable {
     private var searchWaiters: [Int32: SearchRequestState] = [:]
 
     // Drag bridge callbacks (Part 1)
-    var onDragStarted: (@Sendable (_ dragId: String, _ mimeTypes: [String], _ estimatedCount: Int, _ dropNormX: Double, _ dropNormY: Double, _ displayWidth: Int, _ displayHeight: Int) -> Void)?
+    var onDragStarted: (@Sendable (_ dragId: String, _ mimeTypes: [String], _ estimatedCount: Int, _ dropNormX: Double, _ dropNormY: Double, _ displayId: Int, _ displayWidth: Int, _ displayHeight: Int) -> Void)?
     var onDragPayload: (@Sendable (_ dragId: String, _ items: [AgentDragItem]) -> Void)?
     var onDragEnded: (@Sendable (_ dragId: String, _ success: Bool) -> Void)?
+    var onCaptureArmed: (@Sendable (_ dragId: String) -> Void)?
+    var onAgentStatus: (@Sendable (_ canDrawOverlays: Bool) -> Void)?
     var onConnectionChanged: (@Sendable (_ connected: Bool, _ deviceName: String) -> Void)?
 
     private final class ThumbRequestState {
@@ -812,9 +814,18 @@ final class TransferEngine: @unchecked Sendable {
             let count = (json["estimatedCount"] as? NSNumber)?.intValue ?? 1
             let dropNormX = (json["dropNormX"] as? NSNumber)?.doubleValue ?? 0.5
             let dropNormY = (json["dropNormY"] as? NSNumber)?.doubleValue ?? 0.08
+            let displayId = (json["displayId"] as? NSNumber)?.intValue ?? 0
             let displayWidth = (json["displayWidth"] as? NSNumber)?.intValue ?? 0
             let displayHeight = (json["displayHeight"] as? NSNumber)?.intValue ?? 0
-            onDragStarted?(dragId, mimes, count, dropNormX, dropNormY, displayWidth, displayHeight)
+            onDragStarted?(dragId, mimes, count, dropNormX, dropNormY, displayId, displayWidth, displayHeight)
+
+        case "capture_armed":
+            let dragId = json["dragId"] as? String ?? ""
+            onCaptureArmed?(dragId)
+
+        case "agent_status":
+            let canDraw = (json["canDrawOverlays"] as? Bool) ?? true
+            onAgentStatus?(canDraw)
 
         case "drag_payload":
             let dragId = json["dragId"] as? String ?? ""
@@ -1333,6 +1344,10 @@ final class TransferEngine: @unchecked Sendable {
         var payload: [String: Any] = ["type": "cancel", "id": requestId]
         if let dragId { payload["dragId"] = dragId }
         sendJSON(payload)
+    }
+
+    func captureDragDrop(dragId: String, displayId: Int) {
+        sendJSON(["type": "capture_drag_drop", "dragId": dragId, "displayId": displayId])
     }
 
     func releaseDrag(dragId: String) {

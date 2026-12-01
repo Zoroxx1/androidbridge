@@ -89,9 +89,6 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         view.onKeyDown = { [weak self] keyCode, text in
             self?.sendKey(keyCode: keyCode, text: text)
         }
-        view.onDragFileOut = { [weak self] x, y in
-            self?.sendDragFileRequest(x: x, y: y)
-        }
         view.onDropFilesToPhone = { [weak self] urls in
             self?.handleDroppedFinderURLs(urls)
         }
@@ -864,13 +861,10 @@ final class MirrorView: NSView {
     var onTap: ((Double, Double) -> Void)?
     var onSwipe: ((Double, Double, Double, Double) -> Void)?
     var onKeyDown: ((Int, String) -> Void)?
-    var onDragFileOut: ((Double, Double) -> Void)?
     var onDropFilesToPhone: (([URL]) -> Void)?
     var isStreamingProvider: (() -> Bool)?
 
     private var dragStart: NSPoint?
-    private var mouseDownAt: Date?
-    private var didTriggerDragFile = false
     private var lastScrollSentAt: Date = .distantPast
 
     override init(frame frameRect: NSRect) {
@@ -907,37 +901,17 @@ final class MirrorView: NSView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         dragStart = convert(event.locationInWindow, from: nil)
-        mouseDownAt = Date()
-        didTriggerDragFile = false
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let start = dragStart, let downAt = mouseDownAt,
-              bounds.width > 1, bounds.height > 1 else { return }
-        let current = convert(event.locationInWindow, from: nil)
-        let heldDuration = Date().timeIntervalSince(downAt)
-
-        if !didTriggerDragFile, heldDuration > 0.5, isStreamingProvider?() == true {
-            didTriggerDragFile = true
-            let norm = normalized(start)
-            onDragFileOut?(norm.x, norm.y)
-            return
-        }
-
-        if !didTriggerDragFile, !bounds.contains(current), isStreamingProvider?() == true {
-            didTriggerDragFile = true
-            let norm = normalized(start)
-            onDragFileOut?(norm.x, norm.y)
-        }
+        // STAGE 2: Never intercept mouseDragged with legacy Accessibility label scraping.
     }
 
     override func mouseUp(with event: NSEvent) {
         defer {
             dragStart = nil
-            mouseDownAt = nil
-            didTriggerDragFile = false
         }
-        guard !didTriggerDragFile, let start = dragStart,
+        guard let start = dragStart,
               bounds.width > 1, bounds.height > 1 else {
             if bounds.width <= 1 || bounds.height <= 1 {
                 NSLog("[MirrorClickGuard] Ignored MirrorView click with invalid bounds: \(NSStringFromRect(bounds))")

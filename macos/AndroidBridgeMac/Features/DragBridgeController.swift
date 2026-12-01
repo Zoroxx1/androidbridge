@@ -41,10 +41,12 @@ final class DragBridgeController: NSObject {
 
     private var phoneDragActive = false
     private var activeDragId: String = ""
+    private var activeDisplayId: Int = 0
     private var dropNormX: Double = 0.5
     private var dropNormY: Double = 0.08
     private var phoneDisplayWidth: CGFloat = 0
     private var phoneDisplayHeight: CGFloat = 0
+    private(set) var phoneCanDrawOverlays: Bool = true
     private struct MouseSample: Sendable {
         let isMouseUp: Bool
         let modifierFlagsRaw: UInt
@@ -54,16 +56,35 @@ final class DragBridgeController: NSObject {
     }
 
     private var exitTriggered = false
+    private var dropInjectedForCurrentDrag = false
     private var macSessionActive = false
     private var cursorExitedAt: CFAbsoluteTime = 0
     private var latestMouseSample: MouseSample?
 
     private var placeholderTimer: Timer?
+    private var captureFallbackTimer: Timer?
     private var activePendingDelegate: PendingDragPromiseDelegate?
 
     private let preStagedStore = PreStageStore()
     private let latencyTracker = DragLatencyTracker()
     private var didPromptAccessibilityThisLaunch = false
+    private var eventTap: CFMachPort?
+    private var eventTapSource: CFRunLoopSource?
+    private let tapState = DragEventTapState()
+
+    var isEnabled: Bool = true {
+        didSet {
+            if !isEnabled {
+                setEventTapEnabled(false)
+                cancelActiveDrag()
+            }
+        }
+    }
+
+    var deadZonePx: Double {
+        let v = UserDefaults.standard.double(forKey: "drag_dead_zone_px")
+        return v > 0 ? v : 12.0
+    }
 
     var isDragInFlight: Bool {
         phoneDragActive || exitTriggered || macSessionActive
@@ -80,7 +101,7 @@ final class DragBridgeController: NSObject {
             _ = AXIsProcessTrustedWithOptions(opts)
             ConnectionManager.shared.recordActivity("Grant Accessibility permission to AndroidBridge in System Settings for Mirror/DeX drag")
         }
-        TransferEngine.shared.onDragStarted = { dragId, mimeTypes, count, normX, normY, dispW, dispH in
+        TransferEngine.shared.onDragStarted = { dragId, mimeTypes, count, normX, normY, dispId, dispW, dispH in
             Task { @MainActor in
                 DragBridgeController.shared.handleDragStarted(
                     dragId: dragId,
@@ -88,9 +109,23 @@ final class DragBridgeController: NSObject {
                     estimatedCount: count,
                     dropNormX: normX,
                     dropNormY: normY,
+                    displayId: dispId,
                     displayWidth: dispW,
                     displayHeight: dispH
                 )
+            }
+        }
+        TransferEngine.shared.onCaptureArmed = { dragId in
+            Task { @MainActor in
+                DragBridgeController.shared.handleCaptureArmed(dragId: dragId)
+            }
+        }
+        TransferEngine.shared.onAgentStatus = { canDraw in
+            Task { @MainActor in
+                DragBridgeController.shared.phoneCanDrawOverlays = canDraw
+                if !canDraw {
+                    ConnectionManager.shared.recordActivity("Enable 'Appear on top' for AndroidBridge on phone for Mirror/DeX drag")
+                }
             }
         }
         TransferEngine.shared.onDragPayload = { dragId, items in
@@ -120,17 +155,27 @@ final class DragBridgeController: NSObject {
         self.currentVideoRect = cocoaVideoRect
         self.currentCGVideoRect = cgVideoRect
 
-        if !active && !macSessionActive {
+        tapState.updateGeometry(cgVideoRect: cgVideoRect, scrcpyPID: scrcpyPID, isDexMode: dexMode, deadZonePx: deadZonePx)
+
+        if (!active || !isEnabled) && !macSessionActive {
             phoneDragActive = false
             exitTriggered = false
+            dropInjectedForCurrentDrag = false
+            tapState.setPhoneDragActive(false)
+            tapState.setSuppressScrcpy(false)
+            setEventTapEnabled(false)
             placeholderTimer?.invalidate()
             placeholderTimer = nil
+            captureFallbackTimer?.invalidate()
+            captureFallbackTimer = nil
             hostWindow?.orderOut(nil)
             return
         }
 
         TransferEngine.shared.updatePreferredSerial(serial)
         ensureMonitors()
+        ensureEventTap()
+        setEventTapEnabled(active && isEnabled)
         if hostWindow == nil {
             buildHostWindow()
         }
@@ -145,9 +190,15 @@ final class DragBridgeController: NSObject {
         isActiveCast = false
         phoneDragActive = false
         exitTriggered = false
+        dropInjectedForCurrentDrag = false
         macSessionActive = false
+        tapState.setPhoneDragActive(false)
+        tapState.setSuppressScrcpy(false)
+        setEventTapEnabled(false)
         placeholderTimer?.invalidate()
         placeholderTimer = nil
+        captureFallbackTimer?.invalidate()
+        captureFallbackTimer = nil
         hostWindow?.orderOut(nil)
         DragReadyChip.shared.hide()
     }
@@ -160,26 +211,42 @@ final class DragBridgeController: NSObject {
         estimatedCount: Int,
         dropNormX: Double,
         dropNormY: Double,
+        displayId: Int,
         displayWidth: Int,
         displayHeight: Int
     ) {
+        guard isEnabled else { return }
         phoneDragActive = true
         activeDragId = dragId
+        activeDisplayId = displayId
         self.dropNormX = dropNormX
         self.dropNormY = dropNormY
         self.phoneDisplayWidth = CGFloat(displayWidth)
         self.phoneDisplayHeight = CGFloat(displayHeight)
         exitTriggered = false
+        dropInjectedForCurrentDrag = false
         macSessionActive = false
         activePendingDelegate = nil
+        tapState.setPhoneDragActive(true)
         placeholderTimer?.invalidate()
         placeholderTimer = nil
+        captureFallbackTimer?.invalidate()
+        captureFallbackTimer = nil
         preStagedStore.clear()
+        NSLog("[DragBridge] 3_drag_started_received dragId=\(dragId) display=\(displayId) (\(displayWidth)x\(displayHeight)) est=\(estimatedCount)")
         latencyTracker.begin(dragId: dragId, note: "est=\(estimatedCount) disp=\(displayWidth)x\(displayHeight) norm=(\(String(format: "%.2f", dropNormX)),\(String(format: "%.2f", dropNormY)))")
+    }
+
+    private func handleCaptureArmed(dragId: String) {
+        guard exitTriggered, !dropInjectedForCurrentDrag, activeDragId == dragId else { return }
+        captureFallbackTimer?.invalidate()
+        captureFallbackTimer = nil
+        performSyntheticScrcpyMouseUp()
     }
 
     private func handleDragPayload(dragId: String, items: [AgentDragItem]) {
         guard !items.isEmpty else { return }
+        NSLog("[DragBridge] 6_drag_payload dragId=\(dragId) items=\(items.count)")
         latencyTracker.mark("drag_payload_received", detail: "items=\(items.count)")
         placeholderTimer?.invalidate()
         placeholderTimer = nil
@@ -311,16 +378,48 @@ final class DragBridgeController: NSObject {
         // Trigger the exact instant the cursor leaves the Mirror/DeX video bounds.
         if !currentVideoRect.contains(loc) {
             exitTriggered = true
+            dropInjectedForCurrentDrag = false
             cursorExitedAt = CFAbsoluteTimeGetCurrent()
+            tapState.setSuppressScrcpy(true)
+            NSLog("[DragBridge] 4_cursor_exit dragId=\(activeDragId) pt=(\(Int(loc.x)),\(Int(loc.y)))")
             latencyTracker.mark("cursor_exit", detail: "pt=(\(Int(loc.x)),\(Int(loc.y)))")
-            injectDropIntoScrcpy()
+            requestFullScreenCaptureAndDrop()
             schedulePlaceholderFallback()
         }
     }
 
-    /// Injects `leftMouseDragged` + `leftMouseUp` exclusively into `scrcpyPID` via `CGEvent.postToPid`
-    /// at the invisible top-center phone overlay's exact screen coordinates.
-    /// Does NOT move the user's real cursor, does NOT release the physical mouse button, and does NOT use `adb input swipe`.
+    // ------------------------------------------------------------- STAGE 2: Targeted CGEvent Dead-Zone Tap (0% Idle CPU)
+
+    private func ensureEventTap() {
+        guard eventTap == nil, AXIsProcessTrusted() else { return }
+        let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue)
+            | (1 << CGEventType.leftMouseDragged.rawValue)
+            | (1 << CGEventType.leftMouseUp.rawValue)
+        let refcon = Unmanaged.passUnretained(tapState).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: dragBridgeEventTapCallback,
+            userInfo: refcon
+        ) else {
+            NSLog("[DragBridge] CGEvent.tapCreate unavailable (Accessibility required for touch-slop dead zone)")
+            return
+        }
+        tapState.setTap(tap)
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: false)
+        eventTap = tap
+        eventTapSource = source
+    }
+
+    private func setEventTapEnabled(_ enabled: Bool) {
+        guard let tap = eventTap else { return }
+        CGEvent.tapEnable(tap: tap, enable: enabled)
+    }
+
     private func activeContentRect() -> CGRect {
         let outer = currentCGVideoRect
         guard phoneDisplayWidth > 0, phoneDisplayHeight > 0, outer.width > 0, outer.height > 0 else {
@@ -342,42 +441,38 @@ final class DragBridgeController: NSObject {
         }
     }
 
-    private func injectDropIntoScrcpy() {
-        guard scrcpyPID > 0, currentCGVideoRect.width > 10, currentCGVideoRect.height > 10 else {
-            NSLog("AndroidBridge/DragBridge: cannot inject drop (scrcpyPID=\(scrcpyPID))")
+    /// STAGE 2: Arm MATCH_PARENT alpha=0.85 overlay over persistent Unix socket (<2ms), then post synthetic leftMouseUp to scrcpy.
+    private func requestFullScreenCaptureAndDrop() {
+        guard scrcpyPID > 0, !activeDragId.isEmpty else {
+            NSLog("[MirrorClickGuard] Cannot arm capture_drag_drop (scrcpyPID=\(scrcpyPID))")
             return
         }
-        let contentRect = activeContentRect()
-        guard contentRect.width > 10, contentRect.height > 10,
-              dropNormX.isFinite, dropNormY.isFinite else {
-            NSLog("[MirrorClickGuard] Skipping injectDropIntoScrcpy: invalid contentRect or dropNorm")
-            return
+        let dragId = activeDragId
+        TransferEngine.shared.captureDragDrop(dragId: dragId, displayId: activeDisplayId)
+        captureFallbackTimer?.invalidate()
+        captureFallbackTimer = Timer.scheduledTimer(withTimeInterval: 0.035, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.exitTriggered, !self.dropInjectedForCurrentDrag, self.activeDragId == dragId else { return }
+                self.performSyntheticScrcpyMouseUp()
+            }
         }
-        let pillX = contentRect.minX + contentRect.width * dropNormX
-        let pillY = contentRect.minY + contentRect.height * dropNormY
-        guard pillX.isFinite, pillY.isFinite else {
-            NSLog("[MirrorClickGuard] Skipping injectDropIntoScrcpy: non-finite pill coordinates")
-            return
-        }
-        let step1 = CGPoint(x: pillX + 3, y: pillY)
-        let step2 = CGPoint(x: pillX + 6, y: pillY)
-        let targetPt = CGPoint(x: pillX, y: pillY)
-        let pid = scrcpyPID
+    }
 
-        if let move1 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: step1, mouseButton: .left) {
-            move1.postToPid(pid)
+    private func performSyntheticScrcpyMouseUp() {
+        guard !dropInjectedForCurrentDrag, scrcpyPID > 0 else { return }
+        dropInjectedForCurrentDrag = true
+        let contentRect = activeContentRect()
+        let targetPt = CGPoint(
+            x: contentRect.midX.isFinite ? contentRect.midX : currentCGVideoRect.midX,
+            y: contentRect.midY.isFinite ? contentRect.midY : currentCGVideoRect.midY
+        )
+        guard targetPt.x.isFinite, targetPt.y.isFinite else { return }
+        let pid = scrcpyPID
+        if let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
+            upEvt.postToPid(pid)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
-            if let move2 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: step2, mouseButton: .left) {
-                move2.postToPid(pid)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
-                if let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
-                    upEvt.postToPid(pid)
-                }
-                self?.latencyTracker.mark("injected_drop", detail: "cgPt=(\(Int(pillX)),\(Int(pillY))) pid=\(pid)")
-            }
-        }
+        NSLog("[DragBridge] 5_injected_drop dragId=\(activeDragId) cgPt=(\(Int(targetPt.x)),\(Int(targetPt.y))) pid=\(pid)")
+        latencyTracker.mark("injected_drop", detail: "cgPt=(\(Int(targetPt.x)),\(Int(targetPt.y))) pid=\(pid)")
     }
 
     /// Edge case (Req 6): if `drag_payload` takes longer than 400 ms, start the Mac dragging session
@@ -537,7 +632,10 @@ final class DragBridgeController: NSObject {
                 self.macSessionActive = false
                 self.phoneDragActive = false
                 self.exitTriggered = false
+                self.dropInjectedForCurrentDrag = false
                 self.activePendingDelegate = nil
+                self.tapState.setPhoneDragActive(false)
+                self.tapState.setSuppressScrcpy(false)
                 if operation == [] || self.currentVideoRect.contains(screenPt) {
                     self.cleanupDrag(dragId: dragId)
                 } else if usedFileURLWriter && !hasPromises {
@@ -547,6 +645,7 @@ final class DragBridgeController: NSObject {
                 }
             }
         )
+        NSLog("[DragBridge] 7_begin_dragging_session dragId=\(dragId) items=\(draggingItems.count) fileURL=\(usedFileURLWriter)")
         latencyTracker.mark("begin_dragging_session", detail: "items=\(draggingItems.count) fileURL=\(usedFileURLWriter)")
     }
 
@@ -659,6 +758,158 @@ final class DragBridgeController: NSObject {
         hostView = view
         hostWindow = win
     }
+}
+
+// MARK: - STAGE 2: Lock-Guarded CGEvent Tap State (Touch-Slop Dead Zone & Samsung 2-Step Lift)
+
+private final class DragEventTapState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tap: CFMachPort?
+    private var cgVideoRect: CGRect = .zero
+    private var scrcpyPID: pid_t = 0
+    private var isDexMode: Bool = false
+    private var deadZonePx: Double = 12.0
+    private var phoneDragActive: Bool = false
+    private var suppressScrcpy: Bool = false
+    private var isMouseDownInside: Bool = false
+    private var downPoint: CGPoint = .zero
+    private var downTime: CFAbsoluteTime = 0
+    private var longPressLogged: Bool = false
+    private var repressScheduled: Bool = false
+
+    func setTap(_ t: CFMachPort?) {
+        lock.lock(); tap = t; lock.unlock()
+    }
+
+    func updateGeometry(cgVideoRect: CGRect, scrcpyPID: pid_t, isDexMode: Bool, deadZonePx: Double) {
+        lock.lock()
+        self.cgVideoRect = cgVideoRect
+        self.scrcpyPID = scrcpyPID
+        self.isDexMode = isDexMode
+        self.deadZonePx = deadZonePx
+        lock.unlock()
+    }
+
+    func setPhoneDragActive(_ active: Bool) {
+        lock.lock(); phoneDragActive = active; lock.unlock()
+    }
+
+    func setSuppressScrcpy(_ suppress: Bool) {
+        lock.lock(); suppressScrcpy = suppress; lock.unlock()
+    }
+
+    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            lock.lock()
+            let t = tap
+            lock.unlock()
+            if let t { CGEvent.tapEnable(tap: t, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+
+        let loc = event.location
+        let now = CFAbsoluteTimeGetCurrent()
+
+        lock.lock()
+        let rect = cgVideoRect
+        let pid = scrcpyPID
+        let dex = isDexMode
+        let dz = deadZonePx
+        let dragActive = phoneDragActive
+        let suppress = suppressScrcpy
+
+        if suppress {
+            if type == .leftMouseUp {
+                isMouseDownInside = false
+                suppressScrcpy = false
+            }
+            lock.unlock()
+            return nil
+        }
+
+        switch type {
+        case .leftMouseDown:
+            if pid > 0 && rect.width > 10 && rect.contains(loc) {
+                isMouseDownInside = true
+                downPoint = loc
+                downTime = now
+                longPressLogged = false
+                repressScheduled = false
+                lock.unlock()
+                NSLog("[DragBridge] 1_mouse_down pt=(\(Int(loc.x)),\(Int(loc.y))) mode=\(dex ? "DeX" : "Mirror")")
+                return Unmanaged.passUnretained(event)
+            } else {
+                isMouseDownInside = false
+                lock.unlock()
+                return Unmanaged.passUnretained(event)
+            }
+
+        case .leftMouseDragged:
+            guard isMouseDownInside else {
+                lock.unlock()
+                return Unmanaged.passUnretained(event)
+            }
+            let holdSec = now - downTime
+            let dist = hypot(Double(loc.x - downPoint.x), Double(loc.y - downPoint.y))
+            if holdSec >= 0.50 && !longPressLogged {
+                longPressLogged = true
+                let holdMs = Int(holdSec * 1000)
+                NSLog("[DragBridge] 2_long_press_detected holdMs=\(holdMs) dist=\(String(format: "%.1f", dist))px")
+            }
+            if !dragActive && holdSec < 0.70 && dist <= dz {
+                // Clamp micro-jitter inside 12px dead zone for 700ms so Android touchSlop never cancels long-press.
+                lock.unlock()
+                return nil
+            }
+            // Samsung One UI 2-step lift automation: if user held >= 520ms and moved > 14px inside Mirror/DeX,
+            // and drag_started has not fired within 120ms, perform one quick lift re-press at downPoint.
+            if !dragActive && holdSec >= 0.52 && dist > 14.0 && rect.contains(loc) && !repressScheduled {
+                repressScheduled = true
+                let anchor = downPoint
+                let targetPid = pid
+                lock.unlock()
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let stillWaiting = self.isMouseDownInside && !self.phoneDragActive && !self.suppressScrcpy
+                    self.lock.unlock()
+                    guard stillWaiting, targetPid > 0 else { return }
+                    NSLog("[DragBridge] Samsung 2-step lift: drag_started absent 120ms after move; issuing re-press at (\(Int(anchor.x)),\(Int(anchor.y)))")
+                    if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: anchor, mouseButton: .left) {
+                        up.postToPid(targetPid)
+                    }
+                    usleep(35_000)
+                    if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: anchor, mouseButton: .left) {
+                        down.postToPid(targetPid)
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            lock.unlock()
+            return Unmanaged.passUnretained(event)
+
+        case .leftMouseUp:
+            isMouseDownInside = false
+            repressScheduled = false
+            lock.unlock()
+            return Unmanaged.passUnretained(event)
+
+        default:
+            lock.unlock()
+            return Unmanaged.passUnretained(event)
+        }
+    }
+}
+
+private func dragBridgeEventTapCallback(
+    proxy: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    refcon: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let refcon else { return Unmanaged.passUnretained(event) }
+    let state = Unmanaged<DragEventTapState>.fromOpaque(refcon).takeUnretainedValue()
+    return state.handle(type: type, event: event)
 }
 
 // MARK: - Latency Logger

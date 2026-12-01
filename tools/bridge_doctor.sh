@@ -233,6 +233,8 @@ run_live() {
       "$ADB_BIN" devices -l 2>&1 || true
       echo "--- forwards ---"
       "$ADB_BIN" forward --list 2>&1 || true
+      echo "--- overlay appops ---"
+      "$ADB_BIN" shell appops get com.androidbridge SYSTEM_ALERT_WINDOW 2>&1 || true
       echo '```'
       echo ""
       echo "## Device Properties"

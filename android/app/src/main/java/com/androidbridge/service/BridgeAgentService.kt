@@ -322,7 +322,17 @@ class BridgeAgentService : Service() {
                 overlayHosts.clear()
                 return@post
             }
-            if (!Settings.canDrawOverlays(this)) return@post
+            val canDraw = Settings.canDrawOverlays(this)
+            broadcastJson(
+                JsonObject().apply {
+                    addProperty("type", "agent_status")
+                    addProperty("canDrawOverlays", canDraw)
+                },
+            )
+            if (!canDraw) {
+                Log.w(TAG, "DRAG_OVERLAY_MISSING_PERMISSION: canDrawOverlays=false")
+                return@post
+            }
             val dm = getSystemService(DisplayManager::class.java) ?: return@post
             val activeIds = mutableSetOf<Int>()
             for (display in dm.displays) {
@@ -423,20 +433,53 @@ class BridgeAgentService : Service() {
                 y = 0
             }
 
-        private fun makeExpandedParams(): WindowManager.LayoutParams =
+        private fun makeFullCaptureParams(): WindowManager.LayoutParams =
             WindowManager.LayoutParams(
-                dp(260),
-                dp(64),
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                gravity = Gravity.TOP or Gravity.START
                 x = 0
-                y = dp(72)
+                y = 0
+                alpha = 0.85f
             }
+
+        fun armFullScreenCapture(dragId: String, onArmed: () -> Unit) {
+            mainHandler.post {
+                if (!attached) {
+                    onArmed()
+                    return@post
+                }
+                if (activeDragId.isEmpty() || activeDragId == dragId) {
+                    container.alpha = 0.85f
+                    params = makeFullCaptureParams()
+                    try {
+                        wm.updateViewLayout(container, params)
+                        Log.i(TAG, "DragOverlayHost armed MATCH_PARENT alpha=0.85 on display=${display.displayId} dragId=$dragId")
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "DragOverlayHost arm failed: ${t.message}")
+                    }
+                }
+                onArmed()
+            }
+        }
+
+        fun shrinkToIdle() {
+            mainHandler.post {
+                if (!attached) return@post
+                container.alpha = 0.01f
+                params = makeIdleParams()
+                try {
+                    wm.updateViewLayout(container, params)
+                } catch (_: Throwable) {
+                }
+            }
+        }
 
         private fun normalizedDropCenter(): Pair<Double, Double> {
             val (_, hPx) = displaySizePx()
@@ -463,15 +506,6 @@ class BridgeAgentService : Service() {
             }
         }
 
-        private fun setExpanded(expanded: Boolean, hovered: Boolean = false) {
-            if (!attached) return
-            params = if (expanded) makeExpandedParams() else makeIdleParams()
-            try {
-                wm.updateViewLayout(container, params)
-            } catch (_: Throwable) {
-            }
-        }
-
         private fun onDragEvent(event: DragEvent): Boolean {
             return when (event.action) {
                 DragEvent.ACTION_DRAG_STARTED -> {
@@ -482,7 +516,7 @@ class BridgeAgentService : Service() {
                     if (desc != null) {
                         for (i in 0 until desc.mimeTypeCount) mimes.add(desc.getMimeType(i))
                     }
-                    setExpanded(expanded = true, hovered = false)
+                    // STAGE 2: Stay 1x1 alpha=0.01 while dragging inside Mirror/DeX so intra-phone drags are untouched.
                     val (nx, ny) = normalizedDropCenter()
                     val (dw, dh) = displaySizePx()
                     notifyDragStarted(dragId, mimes, maxOf(1, mimes.size), nx, ny, display.displayId, dw, dh)
@@ -490,15 +524,7 @@ class BridgeAgentService : Service() {
                     true
                 }
 
-                DragEvent.ACTION_DRAG_ENTERED -> {
-                    setExpanded(expanded = true, hovered = true)
-                    true
-                }
-
-                DragEvent.ACTION_DRAG_EXITED -> {
-                    setExpanded(expanded = true, hovered = false)
-                    true
-                }
+                DragEvent.ACTION_DRAG_ENTERED, DragEvent.ACTION_DRAG_EXITED -> true
 
                 DragEvent.ACTION_DROP -> {
                     val dragId = activeDragId.ifEmpty { UUID.randomUUID().toString() }
@@ -512,7 +538,7 @@ class BridgeAgentService : Service() {
                             pending.add(capturePendingDropUri(i, uri))
                         }
                     }
-                    setExpanded(expanded = false)
+                    shrinkToIdle()
                     if (pending.isNotEmpty()) {
                         serviceScope.launch {
                             val resolved = pending.map { finalizePendingDropUri(dragId, it) }
@@ -527,7 +553,7 @@ class BridgeAgentService : Service() {
                 }
 
                 DragEvent.ACTION_DRAG_ENDED -> {
-                    setExpanded(expanded = false)
+                    shrinkToIdle()
                     val dragId = activeDragId
                     activeDragId = ""
                     if (dragId.isNotEmpty()) {
@@ -979,6 +1005,28 @@ class BridgeAgentService : Service() {
                     activePushes.remove(id)?.abort()
                     json.get("dragId")?.asString?.takeIf { it.isNotEmpty() }?.let {
                         releaseDragSession(it)
+                    }
+                }
+                "capture_drag_drop" -> {
+                    val dragId = json.get("dragId")?.asString ?: ""
+                    val displayId = json.get("displayId")?.asInt ?: Display.DEFAULT_DISPLAY
+                    val host = overlayHosts[displayId] ?: overlayHosts.values.firstOrNull()
+                    if (host != null) {
+                        host.armFullScreenCapture(dragId) {
+                            sendJson(
+                                JsonObject().apply {
+                                    addProperty("type", "capture_armed")
+                                    addProperty("dragId", dragId)
+                                },
+                            )
+                        }
+                    } else {
+                        sendJson(
+                            JsonObject().apply {
+                                addProperty("type", "capture_armed")
+                                addProperty("dragId", dragId)
+                            },
+                        )
                     }
                 }
                 "release_drag" -> {
