@@ -68,17 +68,23 @@ run_offline() {
   AND_DUR=$((AND_END - AND_START))
 
   # 3. macOS Swift 6 strict concurrency release build + codesign verify
-  local MAC_START MAC_END MAC_DUR MAC_EC SIGN_EC MAC_WARN MAC_LOG
+  local MAC_START MAC_END MAC_DUR MAC_EC SIGN_EC MAC_WARN MAC_LOG SIGN_ID SDK_VER
   MAC_LOG="$(mktemp)"
   MAC_START="$(date +%s)"
   SIGN_EC=1
+  SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo '26.0')"
+  SIGN_ID="-"
+  if echo "$SIGN_RAW" | grep -q 'AndroidBridge Local Dev'; then
+    SIGN_ID="AndroidBridge Local Dev"
+  fi
   if [ -d /tmp/ab_mac_build ] && [ -f /tmp/ab_mac_build/Package.swift ]; then
     (
       set -o pipefail
       cd /tmp/ab_mac_build && \
-      swift build --disable-sandbox --cache-path /tmp/spm-cache --config-path /tmp/spm-config --security-path /tmp/spm-sec -c release && \
+      swift build --disable-sandbox --cache-path /tmp/spm-cache --config-path /tmp/spm-config --security-path /tmp/spm-sec -c release \
+        -Xlinker -platform_version -Xlinker macos -Xlinker 13.0 -Xlinker "$SDK_VER" && \
       cp .build/release/AndroidBridgeMac "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app/Contents/MacOS/AndroidBridgeMac" && \
-      codesign --force --deep --options runtime --entitlements "$REPO_ROOT/macos/AndroidBridgeMac/AndroidBridgeMac.entitlements" --sign - "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app"
+      codesign --force --deep --options runtime --entitlements "$REPO_ROOT/macos/AndroidBridgeMac/AndroidBridgeMac.entitlements" --sign "$SIGN_ID" "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app"
     ) >"$MAC_LOG" 2>&1
     MAC_EC=$?
   else

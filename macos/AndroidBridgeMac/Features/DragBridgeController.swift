@@ -1345,7 +1345,8 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        let glassBg = LiquidGlassAppKit.makeGlassContainer(frame: bounds, cornerRadius: 10)
+        let glassBg = LiquidGlassAppKit.makeGlassContainer(frame: bounds, cornerRadius: 10, contentView: nil)
+        glassBg.autoresizingMask = [.width, .height]
         addSubview(glassBg, positioned: .below, relativeTo: nil)
         wantsLayer = true
         layer?.cornerRadius = 10

@@ -128,8 +128,23 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
 
         let rawHost = ConnectionManager.shared.connectedHost ?? ""
         let phoneIP = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
-        let adbDir = (adbPath as NSString).deletingLastPathComponent
+        Self.launchScrcpyInBackground(
+            scrcpyPath: scrcpyPath,
+            adbPath: adbPath,
+            phoneIP: phoneIP,
+            dexMode: dexMode,
+            hidInputMode: hidInputMode
+        )
+    }
 
+    private nonisolated static func launchScrcpyInBackground(
+        scrcpyPath: String,
+        adbPath: String,
+        phoneIP: String,
+        dexMode: Bool,
+        hidInputMode: Bool
+    ) {
+        let adbDir = (adbPath as NSString).deletingLastPathComponent
         DispatchQueue.global(qos: .userInitiated).async {
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -167,7 +182,6 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             var serials = onlineSerials()
             var targetSerial: String? = serials.first
 
-            // Prefer an already-connected wireless/USB device; if none, connect via TCP/IP 5555.
             if targetSerial == nil, !phoneIP.isEmpty {
                 let target = "\(phoneIP):5555"
                 _ = runAdb(["connect", target])
@@ -196,8 +210,6 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             proc.environment = env
 
             if dexMode {
-                // Wake phone so the virtual display initializes even if the screen was off,
-                // and enable desktop taskbar/app-drawer decorations on external virtual displays.
                 _ = runAdb(["-s", chosenSerial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
                 _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "enable_freeform_support", "1"])
                 _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "1"])
@@ -233,16 +245,17 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 try proc.run()
                 let scrcpyPID = proc.processIdentifier
                 Task { @MainActor in
-                    self.scrcpyProcess = proc
-                    self.activeCastSerial = chosenSerial
-                    self.activeDexMode = dexMode
-                    self.activeHidInputMode = hidInputMode
+                    let mgr = ScreenMirrorWindow.shared
+                    mgr.scrcpyProcess = proc
+                    mgr.activeCastSerial = chosenSerial
+                    mgr.activeDexMode = dexMode
+                    mgr.activeHidInputMode = hidInputMode
                     CastControlsHUD.shared.show(serial: chosenSerial, dexMode: dexMode, hidInputMode: hidInputMode, scrcpyPID: scrcpyPID)
                 }
             } catch {
                 NSLog("AndroidBridge: scrcpy launch failed: \(error.localizedDescription)")
                 Task { @MainActor in
-                    self.show()
+                    ScreenMirrorWindow.shared.show()
                     ConnectionManager.shared.send(type: .mirrorStart)
                 }
             }
@@ -978,6 +991,7 @@ final class CastControlsHUD: NSObject {
     private var axObserver: AXObserver?
     private var observedAppElement: AXUIElement?
     private var activateObserver: NSObjectProtocol?
+    private var fallbackSyncTimer: Timer?
     private var bootstrapRetryCount = 0
     private var serial: String = ""
     private var isDexMode: Bool = false
@@ -1074,18 +1088,25 @@ final class CastControlsHUD: NSObject {
         stopObservingScrcpy()
         guard scrcpyPID > 0 else { return }
 
-        if let (observer, appEl) = Self.makeAXObserver(pid: scrcpyPID) {
+        if AXIsProcessTrusted(), let (observer, appEl) = Self.makeAXObserver(pid: scrcpyPID) {
             CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
             axObserver = observer
             observedAppElement = appEl
         } else {
-            NSLog("[MirrorClickGuard] AXObserverCreate failed for scrcpyPID=\(scrcpyPID); using event-driven window fallback")
+            NSLog("[MirrorClickGuard] AXObserver unavailable for scrcpyPID=\(scrcpyPID); enabling active-cast window sync")
+            fallbackSyncTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.syncToScrcpyWindow()
+                }
+            }
         }
 
         activateObserver = Self.installActivateObserver()
     }
 
     private func stopObservingScrcpy() {
+        fallbackSyncTimer?.invalidate()
+        fallbackSyncTimer = nil
         if let obs = axObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
             axObserver = nil
@@ -1119,7 +1140,7 @@ final class CastControlsHUD: NSObject {
                     var sz = CGSize.zero
                     let okPos = AXValueGetValue(posVal, .cgPoint, &pt)
                     let okSize = AXValueGetValue(sizeVal, .cgSize, &sz)
-                    if okPos, okSize, pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite, sz.width > 10, sz.height > 100 {
+                    if okPos, okSize, pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite, sz.width > 120, sz.height > 120 {
                         return CGRect(origin: pt, size: sz)
                     }
                 }
@@ -1128,11 +1149,13 @@ final class CastControlsHUD: NSObject {
         return Self.eventDrivenWindowRectFallback(pid: scrcpyPID)
     }
 
-    /// Event-driven fallback invoked ONLY on focus/AX notifications (never on a timer) if AX attribute read fails.
+    /// Picks the largest layer-0 window owned by scrcpyPID (works reliably for both Mirror and DeX).
     private nonisolated static func eventDrivenWindowRectFallback(pid: pid_t) -> CGRect? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
+        var bestRect: CGRect?
+        var bestArea: CGFloat = 0
         for info in list {
             guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner == pid else { continue }
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
@@ -1140,11 +1163,15 @@ final class CastControlsHUD: NSObject {
             if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite,
-               rect.width > 10, rect.height > 100 {
-                return rect
+               rect.width > 120, rect.height > 120 {
+                let area = rect.width * rect.height
+                if area > bestArea {
+                    bestArea = area
+                    bestRect = rect
+                }
             }
         }
-        return nil
+        return bestRect
     }
 
     /// Anchors the minimal strip into the top-left titlebar of the scrcpy window
@@ -1156,20 +1183,20 @@ final class CastControlsHUD: NSObject {
         guard let cgRect = queryScrcpyWindowRect() else {
             panel.orderOut(nil)
             DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
-            // One-time bounded bootstrap retry while scrcpy creates its initial window.
-            if bootstrapRetryCount < 15 {
+            // Bounded bootstrap retry (up to 15s for DeX --new-display initialization).
+            if bootstrapRetryCount < 60 {
                 bootstrapRetryCount += 1
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     self?.syncToScrcpyWindow()
                 }
             }
             return
         }
-        bootstrapRetryCount = 15
+        bootstrapRetryCount = 60
 
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let selfPID = ProcessInfo.processInfo.processIdentifier
-        let scrcpyIsActive = (frontPID == scrcpyPID) || (frontPID == selfPID && panel.isVisible)
+        let scrcpyIsActive = (frontPID == scrcpyPID) || (frontPID == selfPID)
         guard scrcpyIsActive || DragBridgeController.shared.isDragInFlight else {
             if panel.isVisible { panel.orderOut(nil) }
             DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
@@ -1232,10 +1259,8 @@ final class CastControlsHUD: NSObject {
         p.hasShadow = false
         p.collectionBehavior = [.moveToActiveSpace]
 
-        let container = LiquidGlassAppKit.makeGlassContainer(
-            frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight),
-            cornerRadius: 6
-        )
+        let inner = NSView(frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight))
+        inner.autoresizingMask = [.width, .height]
 
         let backBtn = makeIconBtn("chevron.left", tooltip: "Back", action: #selector(tapBack))
         let homeBtn = makeIconBtn("circle", tooltip: "Home", action: #selector(tapHome))
@@ -1245,7 +1270,7 @@ final class CastControlsHUD: NSObject {
         let powerBtn = makeIconBtn("power", tooltip: "Phone Screen On/Off", action: #selector(tapPower))
         let modeBtn = makeIconBtn("desktopcomputer", tooltip: "Switch DeX / Normal Cast", action: #selector(toggleCastMode))
         let hidBtn = makeIconBtn("keyboard", tooltip: "Hardware UHID Touchpad & Keyboard (restarts cast)", action: #selector(toggleHidMode))
-        let toggleBtn = makeIconBtn("chevron.left.to.line", tooltip: "Collapse Controls", action: #selector(toggleCollapse))
+        let toggleBtn = makeIconBtn("chevron.left.2", tooltip: "Collapse Controls", action: #selector(toggleCollapse))
 
         let batLabel = NSTextField(labelWithString: "")
         batLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
@@ -1267,14 +1292,19 @@ final class CastControlsHUD: NSObject {
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        container.addSubview(stack)
+        inner.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: container.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: inner.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: inner.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: inner.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: inner.bottomAnchor),
         ])
 
+        let container = LiquidGlassAppKit.makeGlassContainer(
+            frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight),
+            cornerRadius: 6,
+            contentView: inner
+        )
         p.contentView = container
         panel = p
     }
@@ -1310,7 +1340,7 @@ final class CastControlsHUD: NSObject {
         }
         updateBatteryBadge()
         collapseButton?.image = NSImage(
-            systemSymbolName: isCollapsed ? "chevron.right" : "chevron.left.to.line",
+            systemSymbolName: isCollapsed ? "chevron.right" : "chevron.left.2",
             accessibilityDescription: isCollapsed ? "Expand Controls" : "Collapse Controls"
         )
         collapseButton?.toolTip = isCollapsed ? "Expand Cast Controls" : "Collapse Cast Controls"
@@ -1345,13 +1375,25 @@ final class CastControlsHUD: NSObject {
         }
     }
 
-    /// Sends an Android keyevent. In DeX mode, caches the virtual secondary display ID per session
-    /// instead of spawning synchronous `adb shell dumpsys` on every click (SMOOTH-02).
+    /// Sends an Android keyevent. In DeX mode, caches the virtual secondary display ID per session.
     private func sendKeyEvent(_ keycode: String, targetVirtualDisplay: Bool = true) {
         let target = serial
         let dex = isDexMode && targetVirtualDisplay
         guard !target.isEmpty else { return }
-        let existingDisplayId = cachedDexDisplayId
+        Self.runKeyEventInBackground(
+            target: target,
+            keycode: keycode,
+            dex: dex,
+            existingDisplayId: cachedDexDisplayId
+        )
+    }
+
+    private nonisolated static func runKeyEventInBackground(
+        target: String,
+        keycode: String,
+        dex: Bool,
+        existingDisplayId: String?
+    ) {
         DispatchQueue.global(qos: .userInitiated).async {
             let adbPath = TransferEngine.resolveAdbPath()
             var resolvedDisplayId = existingDisplayId

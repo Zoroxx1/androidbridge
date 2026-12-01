@@ -27,6 +27,7 @@ struct MenuBarView: View {
     @StateObject private var ui = MenuBarUIState()
 
     var body: some View {
+        LiquidGlassContainer {
         VStack(alignment: .leading, spacing: 12) {
             if callState.isCallVisible {
                 callBar
@@ -75,6 +76,7 @@ struct MenuBarView: View {
             } else {
                 ui.borderOpacity = 1.0
             }
+        }
         }
     }
 
@@ -367,8 +369,7 @@ struct MenuBarView: View {
             .foregroundStyle(.white)
             .frame(minWidth: 80, maxWidth: .infinity)
             .frame(height: 44)
-            .background(color)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .abLiquidGlass(cornerRadius: 10, tint: color.opacity(0.72), interactive: true)
         }
         .buttonStyle(.plain)
     }
@@ -419,6 +420,7 @@ struct MenuBarView: View {
     private var bottomRow: some View {
         HStack {
             Button("Settings…") {
+                menuBar.closePopover()
                 SettingsWindowController.shared.show()
             }
             .buttonStyle(.plain)

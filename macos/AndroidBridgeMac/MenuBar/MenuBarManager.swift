@@ -92,7 +92,14 @@ final class MenuBarManager: NSObject, ObservableObject {
 
     /// Called by the popover's "Open Messages" button.
     func openMessages() {
+        popover.performClose(nil)
         SmsWindow.shared.show()
+    }
+
+    func closePopover() {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
     }
 
     @objc private func togglePopover(_ sender: Any?) {
@@ -100,8 +107,8 @@ final class MenuBarManager: NSObject, ObservableObject {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
         }
     }
 
