@@ -33,13 +33,16 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
             let baseGlass: Glass = {
                 var g = Glass.regular
                 if let tint { g = g.tint(tint) }
-                if interactive { g = g.interactive() }
                 return g
             }()
             if isCapsule {
-                content.glassEffect(baseGlass, in: .capsule)
+                content
+                    .contentShape(Capsule())
+                    .glassEffect(baseGlass, in: .capsule)
             } else {
-                content.glassEffect(baseGlass, in: .rect(cornerRadius: cornerRadius))
+                content
+                    .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .glassEffect(baseGlass, in: .rect(cornerRadius: cornerRadius))
             }
         } else {
             if isCapsule {

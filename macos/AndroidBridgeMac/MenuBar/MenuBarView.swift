@@ -27,7 +27,6 @@ struct MenuBarView: View {
     @StateObject private var ui = MenuBarUIState()
 
     var body: some View {
-        LiquidGlassContainer {
         VStack(alignment: .leading, spacing: 12) {
             if callState.isCallVisible {
                 callBar
@@ -76,7 +75,6 @@ struct MenuBarView: View {
             } else {
                 ui.borderOpacity = 1.0
             }
-        }
         }
     }
 
@@ -275,6 +273,7 @@ struct MenuBarView: View {
                     symbol: "iphone",
                     color: Color(red: 0.0, green: 0.537, blue: 0.482) // #00897B
                 ) {
+                    menuBar.closePopover()
                     ScreenMirrorWindow.shared.requestStartAndShow()
                 }
 
@@ -291,6 +290,7 @@ struct MenuBarView: View {
                     symbol: "folder.fill",
                     color: Color(red: 0.902, green: 0.318, blue: 0.0) // #E65100
                 ) {
+                    menuBar.closePopover()
                     FileTransfer.shared.pickAndSend()
                 }
             }
@@ -301,6 +301,7 @@ struct MenuBarView: View {
                     symbol: "bell.fill",
                     color: Color(red: 0.416, green: 0.106, blue: 0.604) // #6A1B9A
                 ) {
+                    menuBar.closePopover()
                     NotificationsPanel.shared.show()
                 }
 
@@ -309,6 +310,7 @@ struct MenuBarView: View {
                     symbol: "phone.fill",
                     color: Color(red: 0.180, green: 0.490, blue: 0.196) // #2E7D32
                 ) {
+                    menuBar.closePopover()
                     DialerPanel.shared.show()
                 }
 
@@ -317,6 +319,7 @@ struct MenuBarView: View {
                     symbol: "camera.fill",
                     color: Color(red: 0.157, green: 0.208, blue: 0.576) // #283593
                 ) {
+                    menuBar.closePopover()
                     WebcamControlPanel.shared.show()
                 }
             }
@@ -327,6 +330,7 @@ struct MenuBarView: View {
                     symbol: "desktopcomputer",
                     color: Color(red: 0.16, green: 0.28, blue: 0.44)
                 ) {
+                    menuBar.closePopover()
                     ScreenMirrorWindow.shared.requestStartAndShow(dexMode: true)
                 }
 
@@ -335,6 +339,7 @@ struct MenuBarView: View {
                     symbol: "folder.badge.person.crop",
                     color: Color(red: 0.0, green: 0.44, blue: 0.54)
                 ) {
+                    menuBar.closePopover()
                     PhoneFilesWindow.shared.show()
                 }
 
@@ -343,6 +348,7 @@ struct MenuBarView: View {
                     symbol: "safari.fill",
                     color: Color(red: 0.09, green: 0.46, blue: 0.42)
                 ) {
+                    menuBar.closePopover()
                     HandoffHandler.shared.sendActiveBrowserURLNow()
                 }
             }
@@ -369,7 +375,8 @@ struct MenuBarView: View {
             .foregroundStyle(.white)
             .frame(minWidth: 80, maxWidth: .infinity)
             .frame(height: 44)
-            .abLiquidGlass(cornerRadius: 10, tint: color.opacity(0.72), interactive: true)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .abLiquidGlass(cornerRadius: 10, tint: color.opacity(0.75), interactive: false)
         }
         .buttonStyle(.plain)
     }
