@@ -82,8 +82,20 @@ final class DragBridgeController: NSObject {
     }
 
     var deadZonePx: Double {
-        let v = UserDefaults.standard.double(forKey: "drag_dead_zone_px")
-        return v > 0 ? v : 12.0
+        get {
+            let v = UserDefaults.standard.double(forKey: "drag_dead_zone_px")
+            return v > 0 ? v : 12.0
+        }
+        set {
+            let clamped = min(max(newValue, 6.0), 24.0)
+            UserDefaults.standard.set(clamped, forKey: "drag_dead_zone_px")
+            tapState.updateGeometry(
+                cgVideoRect: currentCGVideoRect,
+                scrcpyPID: scrcpyPID,
+                isDexMode: isDexMode,
+                deadZonePx: clamped
+            )
+        }
     }
 
     var isDragInFlight: Bool {

@@ -74,6 +74,7 @@ enum PacketType: String {
     case pair
     case auth
     case macStatus = "mac_status"
+    case setFeature = "set_feature"
     case rtcOffer = "rtc_offer"
     case rtcAnswer = "rtc_answer"
     case rtcCandidate = "rtc_candidate"

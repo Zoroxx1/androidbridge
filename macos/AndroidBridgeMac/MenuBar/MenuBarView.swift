@@ -419,6 +419,15 @@ struct MenuBarView: View {
 
     private var bottomRow: some View {
         HStack {
+            Button("Settings…") {
+                SettingsWindowController.shared.show()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.primary)
+
+            Spacer()
+
             Button("Restart") {
                 connection.reconnect()
             }

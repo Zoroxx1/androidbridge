@@ -833,6 +833,9 @@ final class TransferEngine: @unchecked Sendable {
         case "agent_status":
             let canDraw = (json["canDrawOverlays"] as? Bool) ?? true
             onAgentStatus?(canDraw)
+            Task { @MainActor in
+                BridgeSettingsStore.shared.updatePhoneOverlayStatus(canDraw)
+            }
 
         case "battery":
             if let num = json["level"] as? NSNumber {
@@ -1369,5 +1372,9 @@ final class TransferEngine: @unchecked Sendable {
 
     func releaseDrag(dragId: String) {
         sendJSON(["type": "release_drag", "dragId": dragId])
+    }
+
+    func setFeature(name: String, enabled: Bool) {
+        sendJSON(["type": "set_feature", "feature": name, "enabled": enabled])
     }
 }

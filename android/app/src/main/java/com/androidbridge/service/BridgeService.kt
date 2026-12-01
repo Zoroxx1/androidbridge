@@ -484,7 +484,27 @@ class BridgeService : Service() {
                 handoff.handlePacket(json)
                 recordActivity("Handoff opened")
             }
+
+            Packet.SET_FEATURE -> {
+                val name = Packet.string(json, "feature")
+                val enabled = json.get("enabled")?.takeIf { !it.isJsonNull }?.asBoolean ?: true
+                applyRemoteFeatureToggle(name, enabled)
+            }
         }
+    }
+
+    fun applyRemoteFeatureToggle(name: String, enabled: Boolean) {
+        val target = Feature.values().firstOrNull { it.prefKey == name } ?: return
+        BridgePrefs.setFeatureEnabled(this, target, enabled)
+        mainHandler.post {
+            if (!enabled) {
+                if (target == Feature.SCREEN_MIRROR && mirror.isRunning()) mirror.stop()
+                if (target == Feature.WEBCAM && webcam.isRunning()) webcam.stop()
+            }
+            applyFeatureState()
+            notifyStatus()
+        }
+        Log.i(TAG, "live feature toggle: $name=$enabled")
     }
 
     private fun routeJson(bytes: ByteArray) {

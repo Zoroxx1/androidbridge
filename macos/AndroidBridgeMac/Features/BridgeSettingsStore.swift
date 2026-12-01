@@ -1,0 +1,225 @@
+import AppKit
+import ApplicationServices
+import Combine
+import Foundation
+import ServiceManagement
+
+/// Central reactive store for the 10-tab macOS Settings window (Stage 4).
+/// Toggling any feature immediately starts/stops the Mac handler AND sends a live
+/// `set_feature` control packet to Android so no restart is required.
+@MainActor
+final class BridgeSettingsStore: ObservableObject {
+    static let shared = BridgeSettingsStore()
+
+    // General
+    @Published var launchAtLogin: Bool = false
+    @Published var autoConnectAdb: Bool {
+        didSet { UserDefaults.standard.set(autoConnectAdb, forKey: "settings_auto_connect_adb") }
+    }
+
+    // Features (live Mac + Android sync)
+    @Published var smsEnabled: Bool {
+        didSet { applyFeature(key: FeatureToggle.smsKey, androidName: "sms", enabled: smsEnabled) }
+    }
+    @Published var callsEnabled: Bool {
+        didSet { applyFeature(key: FeatureToggle.callsKey, androidName: "calls", enabled: callsEnabled) }
+    }
+    @Published var notificationsEnabled: Bool {
+        didSet { applyFeature(key: FeatureToggle.notificationsKey, androidName: "notifications", enabled: notificationsEnabled) }
+    }
+    @Published var clipboardEnabled: Bool {
+        didSet {
+            applyFeature(key: FeatureToggle.clipboardKey, androidName: "clipboard", enabled: clipboardEnabled)
+            if clipboardEnabled {
+                ClipboardSync.shared.start()
+            } else {
+                ClipboardSync.shared.stop()
+            }
+        }
+    }
+    @Published var filesEnabled: Bool {
+        didSet { applyFeature(key: FeatureToggle.filesKey, androidName: "files", enabled: filesEnabled) }
+    }
+    @Published var screenMirrorEnabled: Bool {
+        didSet { applyFeature(key: FeatureToggle.screenMirrorKey, androidName: "screen_mirror", enabled: screenMirrorEnabled) }
+    }
+    @Published var webcamEnabled: Bool {
+        didSet { applyFeature(key: "webcam", androidName: "webcam", enabled: webcamEnabled) }
+    }
+
+    // Mirror & DeX
+    @Published var defaultCastMode: String {
+        didSet { UserDefaults.standard.set(defaultCastMode, forKey: "settings_default_cast_mode") }
+    }
+    @Published var castBitrateMbps: Int {
+        didSet { UserDefaults.standard.set(castBitrateMbps, forKey: "settings_cast_bitrate_mbps") }
+    }
+    @Published var castMaxFps: Int {
+        didSet { UserDefaults.standard.set(castMaxFps, forKey: "settings_cast_max_fps") }
+    }
+    @Published var castStayAwake: Bool {
+        didSet { UserDefaults.standard.set(castStayAwake, forKey: "settings_cast_stay_awake") }
+    }
+    @Published var dexTurnScreenOff: Bool {
+        didSet { UserDefaults.standard.set(dexTurnScreenOff, forKey: "settings_dex_turn_screen_off") }
+    }
+    @Published var castDefaultHidInput: Bool {
+        didSet { UserDefaults.standard.set(castDefaultHidInput, forKey: "settings_cast_hid_default") }
+    }
+
+    // Drag & Drop
+    @Published var dragOutEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(dragOutEnabled, forKey: "settings_drag_out_enabled")
+            DragBridgeController.shared.isEnabled = dragOutEnabled
+            sendFeatureToAndroid(name: "drag_out", enabled: dragOutEnabled)
+        }
+    }
+    @Published var dragDeadZonePx: Double {
+        didSet {
+            let clamped = min(max(dragDeadZonePx, 6), 24)
+            UserDefaults.standard.set(clamped, forKey: "settings_drag_dead_zone_px")
+            DragBridgeController.shared.deadZonePx = clamped
+        }
+    }
+    @Published var phoneDropFolder: String {
+        didSet { UserDefaults.standard.set(phoneDropFolder, forKey: "settings_phone_drop_folder") }
+    }
+
+    // Clipboard
+    @Published var clipboardPrivacyShield: Bool = true
+    @Published var clipboardSyncImages: Bool {
+        didSet { UserDefaults.standard.set(clipboardSyncImages, forKey: "settings_clipboard_sync_images") }
+    }
+
+    // Notifications
+    @Published var notifShowQuickActions: Bool {
+        didSet { UserDefaults.standard.set(notifShowQuickActions, forKey: "settings_notif_quick_actions") }
+    }
+    @Published var notifMuteDuringFocus: Bool {
+        didSet { UserDefaults.standard.set(notifMuteDuringFocus, forKey: "settings_notif_mute_focus") }
+    }
+
+    // Shortcuts
+    @Published var phoneFilesHotKeyEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(phoneFilesHotKeyEnabled, forKey: "settings_hotkey_phone_files")
+            AppDelegate.shared?.setGlobalHotKeyEnabled(phoneFilesHotKeyEnabled)
+        }
+    }
+
+    // Live permission status (refreshed when Settings opens or user clicks Refresh)
+    @Published private(set) var accessibilityGranted: Bool = false
+    @Published private(set) var phoneOverlayGranted: Bool = true
+    @Published private(set) var statusBanner: String = ""
+
+    private var isBootstrapping = true
+
+    private init() {
+        let d = UserDefaults.standard
+        func bool(_ key: String, default def: Bool) -> Bool {
+            d.object(forKey: key) as? Bool ?? def
+        }
+        self.autoConnectAdb = bool("settings_auto_connect_adb", default: true)
+        self.smsEnabled = bool(FeatureToggle.smsKey, default: true)
+        self.callsEnabled = bool(FeatureToggle.callsKey, default: true)
+        self.notificationsEnabled = bool(FeatureToggle.notificationsKey, default: true)
+        self.clipboardEnabled = bool(FeatureToggle.clipboardKey, default: true)
+        self.filesEnabled = bool(FeatureToggle.filesKey, default: true)
+        self.screenMirrorEnabled = bool(FeatureToggle.screenMirrorKey, default: false)
+        self.webcamEnabled = bool("webcam", default: true)
+
+        self.defaultCastMode = d.string(forKey: "settings_default_cast_mode") ?? "mirror"
+        let br = d.integer(forKey: "settings_cast_bitrate_mbps")
+        self.castBitrateMbps = br > 0 ? br : 8
+        let fps = d.integer(forKey: "settings_cast_max_fps")
+        self.castMaxFps = fps > 0 ? fps : 60
+        self.castStayAwake = bool("settings_cast_stay_awake", default: true)
+        self.dexTurnScreenOff = bool("settings_dex_turn_screen_off", default: true)
+        self.castDefaultHidInput = bool("settings_cast_hid_default", default: false)
+
+        self.dragOutEnabled = bool("settings_drag_out_enabled", default: true)
+        let dz = d.double(forKey: "settings_drag_dead_zone_px")
+        self.dragDeadZonePx = dz >= 6 ? dz : 12.0
+        self.phoneDropFolder = d.string(forKey: "settings_phone_drop_folder") ?? "/sdcard/Download/AndroidBridge"
+
+        self.clipboardSyncImages = bool("settings_clipboard_sync_images", default: true)
+        self.notifShowQuickActions = bool("settings_notif_quick_actions", default: true)
+        self.notifMuteDuringFocus = bool("settings_notif_mute_focus", default: false)
+        self.phoneFilesHotKeyEnabled = bool("settings_hotkey_phone_files", default: true)
+
+        self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        self.isBootstrapping = false
+
+        // Sync initial drag settings to controller
+        DragBridgeController.shared.isEnabled = self.dragOutEnabled
+        DragBridgeController.shared.deadZonePx = self.dragDeadZonePx
+        refreshPermissions()
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                try service.register()
+            } else {
+                try service.unregister()
+            }
+            launchAtLogin = (service.status == .enabled)
+            statusBanner = launchAtLogin ? "Launch at login enabled" : "Launch at login disabled"
+        } catch {
+            launchAtLogin = (service.status == .enabled)
+            statusBanner = "Login Item update requires approval in System Settings"
+        }
+    }
+
+    func updatePhoneOverlayStatus(_ granted: Bool) {
+        phoneOverlayGranted = granted
+    }
+
+    func refreshPermissions() {
+        accessibilityGranted = AXIsProcessTrusted()
+        launchAtLogin = (SMAppService.mainApp.status == .enabled)
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openNotificationsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openLoginItemsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func clearCaches() {
+        AppDelegate.cleanupPrivateCaches()
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        if let thumbs = caches?.appendingPathComponent("AndroidBridgeThumbs", isDirectory: true) {
+            try? FileManager.default.removeItem(at: thumbs)
+        }
+        statusBanner = "Cleared drag staging, Quick Look, and thumbnail caches"
+    }
+
+    private func applyFeature(key: String, androidName: String, enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: key)
+        guard !isBootstrapping else { return }
+        sendFeatureToAndroid(name: androidName, enabled: enabled)
+    }
+
+    private func sendFeatureToAndroid(name: String, enabled: Bool) {
+        ConnectionManager.shared.send(
+            type: .setFeature,
+            fields: ["feature": name, "enabled": enabled]
+        )
+        TransferEngine.shared.setFeature(name: name, enabled: enabled)
+    }
+}

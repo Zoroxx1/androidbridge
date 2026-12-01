@@ -76,6 +76,7 @@ object Packet {
     const val PAIR = "pair"
     const val AUTH = "auth"
     const val MAC_STATUS = "mac_status"
+    const val SET_FEATURE = "set_feature"
 
     /** Convenience builder for clipboard text frames. */
     fun clipboard(text: String): String =

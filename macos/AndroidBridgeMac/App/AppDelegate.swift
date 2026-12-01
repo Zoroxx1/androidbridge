@@ -4,32 +4,40 @@ import ServiceManagement
 
 /// Application lifecycle.
 ///
-/// Two jobs, both one-shot:
-///  1. Register this app as a Login Item so it starts at login — never asking the
-///     user to do it by hand, and never repeating the call once it succeeded.
-///  2. Bring up the status item and start both discovery lanes.
+/// Registers Login Item, wires all feature handlers, installs a native main menu
+/// for `⌘,` Settings & `⌘Q` Quit, and manages the Carbon `⌘⇧P` global hotkey.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+
+    static weak var shared: AppDelegate?
 
     private var menuBar: MenuBarManager?
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.shared = self
+
         // Must be called first so UNUserNotificationCenter.delegate is set before any notification arrives.
         NotificationRouter.activate()
 
         // SEC-04: Sweep any stale drag/QuickLook cache files from prior runs.
         Self.cleanupPrivateCaches()
 
+        installMainMenu()
         registerLoginItem()
+
+        // Initialize settings store so initial drag & hotkey preferences are applied immediately.
+        let settings = BridgeSettingsStore.shared
 
         // Feature handlers come up before the socket, so no frame can arrive
         // before somebody is listening for it.
         CallHandler.activate()
         NotificationHandler.shared.activate()
         FeatureRouter.activate()
-        ClipboardSync.shared.start()
+        if settings.clipboardEnabled {
+            ClipboardSync.shared.start()
+        }
         HandoffHandler.shared.startPolling()
 
         let bar = MenuBarManager()
@@ -41,7 +49,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WebcamReceiver.shared.installPluginIfNeeded(force: false)
 
         // SEC-04: Register Cmd+Shift+P via Carbon RegisterEventHotKey (no global keyDown logger).
-        registerGlobalHotKey()
+        setGlobalHotKeyEnabled(settings.phoneFilesHotKeyEnabled)
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+
+        let appMenu = NSMenu(title: "AndroidBridge")
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsWindow), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "Quit AndroidBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(quitItem)
+
+        appMenuItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc func openSettingsWindow() {
+        SettingsWindowController.shared.show()
+    }
+
+    func setGlobalHotKeyEnabled(_ enabled: Bool) {
+        if enabled {
+            if hotKeyRef == nil {
+                registerGlobalHotKey()
+            }
+        } else {
+            unregisterGlobalHotKey()
+        }
     }
 
     private func registerGlobalHotKey() {
@@ -115,21 +154,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Adds the app to Login Items via SMAppService (macOS 13+).
-    /// The deprecated LaunchAgents plist approach is intentionally not used.
     private func registerLoginItem() {
         let service = SMAppService.mainApp
-
-        // Run once: if it is already enabled there is nothing to do, and calling
-        // register() again would only produce an error to log.
         guard service.status != .enabled else { return }
-
         do {
             try service.register()
         } catch {
-            // Never surfaced to the user — a missing login item degrades to
-            // "the app is not running after a reboot", which the next manual
-            // launch fixes. Rule 1 applies to this too.
             NSLog("AndroidBridge: login item registration failed: \(error.localizedDescription)")
         }
     }

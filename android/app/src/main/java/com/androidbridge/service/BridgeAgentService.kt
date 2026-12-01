@@ -155,6 +155,9 @@ class BridgeAgentService : Service() {
     @Volatile
     private var running = false
 
+    @Volatile
+    private var dragOutEnabled = true
+
     private val bootstrapLock = Any()
     private var usbBootstrapToken: String = ""
     private var usbBootstrapExpiresAt: Long = 0L
@@ -310,7 +313,7 @@ class BridgeAgentService : Service() {
     // ------------------------------------------------------------- Dynamic Drag Overlay (BAT-02)
 
     private fun shouldAttachOverlays(): Boolean =
-        clients.isNotEmpty() || BridgeService.instance?.isScreenMirrorRunning() == true
+        dragOutEnabled && (clients.isNotEmpty() || BridgeService.instance?.isScreenMirrorRunning() == true)
 
     fun reconcileDragOverlays() {
         if (shouldAttachOverlays()) {
@@ -1092,6 +1095,23 @@ class BridgeAgentService : Service() {
                     json.get("dragId")?.asString?.takeIf { it.isNotEmpty() }?.let {
                         releaseDragSession(it)
                     }
+                }
+                "set_feature" -> {
+                    val name = json.get("feature")?.asString ?: ""
+                    val enabled = json.get("enabled")?.takeIf { !it.isJsonNull }?.asBoolean ?: true
+                    if (name == "drag_out") {
+                        dragOutEnabled = enabled
+                        reconcileDragOverlays()
+                    } else if (name.isNotEmpty()) {
+                        BridgeService.instance?.applyRemoteFeatureToggle(name, enabled)
+                    }
+                    sendJson(
+                        JsonObject().apply {
+                            addProperty("type", "feature_updated")
+                            addProperty("feature", name)
+                            addProperty("enabled", enabled)
+                        },
+                    )
                 }
             }
         }
