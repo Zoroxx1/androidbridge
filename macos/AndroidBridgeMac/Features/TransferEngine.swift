@@ -42,8 +42,8 @@ final class TransferEngine: @unchecked Sendable {
 
     static let shared = TransferEngine()
 
-    private static let port: UInt16 = 7788
-    private static let protocolVersion = 1
+    private static let abstractSocketName = "com.androidbridge.agent.v2"
+    private static let protocolVersion = 2
     private static let chunkSize = 256 * 1024
     private static let frameJSON: UInt8 = 0x01
     private static let frameBinary: UInt8 = 0x02
@@ -55,7 +55,10 @@ final class TransferEngine: @unchecked Sendable {
     private var connection: NWConnection?
     private var readBuffer = Data()
     private var isConnected = false
+    private var isAuthenticated = false
     private var activeSerial: String = ""
+    private var activeForwardPort: UInt16 = 0
+    private var pendingBootstrapToken: String = ""
     private var reconnectTimer: DispatchSourceTimer?
     private var nextRequestId: Int32 = 100
 
@@ -85,6 +88,7 @@ final class TransferEngine: @unchecked Sendable {
         let progress: Progress
         var currentHandle: FileHandle?
         var currentFileURL: URL?
+        var currentPartURL: URL?
         var bytesWritten: Int64 = 0
         var expectedSize: Int64 = 0
         var isCancelled = false
@@ -138,12 +142,22 @@ final class TransferEngine: @unchecked Sendable {
         }
     }
 
+    func stop() {
+        ioQueue.async {
+            self.reconnectTimer?.cancel()
+            self.reconnectTimer = nil
+            self.connection?.cancel()
+            self.connection = nil
+            self.cleanupActiveForward()
+        }
+    }
+
     private func ensureConnected() {
         if isConnected { return }
         guard let serial = resolveOnlineSerial() else { return }
         activeSerial = serial
-        guard establishAdbForward(serial: serial) else { return }
-        openTCPConnection()
+        guard let port = establishAdbForward(serial: serial) else { return }
+        openTCPConnection(port: port)
     }
 
     private func resolveOnlineSerial() -> String? {
@@ -159,16 +173,60 @@ final class TransferEngine: @unchecked Sendable {
         return online.first
     }
 
-    private func establishAdbForward(serial: String) -> Bool {
-        // Ensure BridgeAgentService is running on the phone, then forward tcp:7788.
-        _ = runAdb(["-s", serial, "shell", "am", "start-foreground-service", "-n", "com.androidbridge/.service.BridgeAgentService"])
-        let res = runAdb(["-s", serial, "forward", "tcp:\(Self.port)", "tcp:\(Self.port)"])
-        return !res.lowercased().contains("error")
+    private static func randomHex32() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hmacSha256Hex(key: String, message: String) -> String {
+        let sym = SymmetricKey(data: Data(key.utf8))
+        let sig = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: sym)
+        return sig.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func cleanupActiveForward() {
+        guard activeForwardPort > 0, !activeSerial.isEmpty else { return }
+        let port = activeForwardPort
+        let serial = activeSerial
+        activeForwardPort = 0
+        _ = runAdb(["-s", serial, "forward", "--remove", "tcp:\(port)"])
+    }
+
+    private func establishAdbForward(serial: String) -> UInt16? {
+        cleanupActiveForward()
+        let token = Self.randomHex32()
+        pendingBootstrapToken = token
+        _ = runAdb([
+            "-s", serial, "shell", "am", "start-foreground-service",
+            "-n", "com.androidbridge/.service.BridgeAgentService",
+            "--es", "usb_bootstrap_token", token,
+        ])
+        let res = runAdb(["-s", serial, "forward", "tcp:0", "localabstract:\(Self.abstractSocketName)"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = UInt16(res.split(whereSeparator: { $0.isWhitespace }).first ?? ""), port > 0 else {
+            NSLog("AndroidBridge/TransferEngine: ephemeral adb forward failed: \(res)")
+            return nil
+        }
+        activeForwardPort = port
+        return port
+    }
+
+    private static func resolveAdbPath() -> String {
+        let candidates = [
+            "/opt/homebrew/bin/adb",
+            "/usr/local/bin/adb",
+            NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return "/opt/homebrew/bin/adb"
     }
 
     private func runAdb(_ args: [String]) -> String {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/adb")
+        p.executableURL = URL(fileURLWithPath: Self.resolveAdbPath())
         p.arguments = args
         let out = Pipe()
         let err = Pipe()
@@ -176,34 +234,29 @@ final class TransferEngine: @unchecked Sendable {
         p.standardError = err
         do {
             try p.run()
-            p.waitUntilExit()
         } catch {
             return "error: \(error.localizedDescription)"
         }
         let s1 = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         let s2 = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
         return s1 + s2
     }
 
-    private func openTCPConnection() {
+    private func openTCPConnection(port: UInt16) {
         connection?.cancel()
         readBuffer.removeAll(keepingCapacity: true)
+        isAuthenticated = false
 
-        let conn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.port)!, using: .tcp)
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let conn = NWConnection(host: "127.0.0.1", port: nwPort, using: .tcp)
         connection = conn
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .ready:
-                self.isConnected = true
-                NSLog("AndroidBridge/TransferEngine: connected to phone agent on 127.0.0.1:\(Self.port)")
-                self.sendJSON([
-                    "type": "hello",
-                    "protocol_version": Self.protocolVersion,
-                    "device_name": Host.current().localizedName ?? "Mac",
-                ])
-                self.onConnectionChanged?(true, self.activeSerial)
+                NSLog("AndroidBridge/TransferEngine: TCP connected on ephemeral 127.0.0.1:\(port), awaiting challenge")
                 self.receiveNext()
             case .failed(let err):
                 NSLog("AndroidBridge/TransferEngine: TCP failed: \(err.localizedDescription)")
@@ -220,7 +273,9 @@ final class TransferEngine: @unchecked Sendable {
     private func handleDisconnect() {
         let wasConnected = isConnected
         isConnected = false
+        isAuthenticated = false
         connection = nil
+        cleanupActiveForward()
         if wasConnected {
             onConnectionChanged?(false, "")
         }
@@ -337,8 +392,35 @@ final class TransferEngine: @unchecked Sendable {
 
         switch type {
         case "hello":
-            let name = json["device_name"] as? String ?? "Android"
-            onConnectionChanged?(true, name)
+            let nonce = json["nonce"] as? String ?? ""
+            if !nonce.isEmpty {
+                let mode: String
+                let secret: String
+                if !pendingBootstrapToken.isEmpty {
+                    mode = "usb_bootstrap"
+                    secret = pendingBootstrapToken
+                    pendingBootstrapToken = ""
+                } else if let paired = KeychainManager.load()?.token, !paired.isEmpty {
+                    mode = "paired"
+                    secret = paired
+                } else {
+                    connection?.cancel()
+                    return
+                }
+                let hmac = Self.hmacSha256Hex(key: secret, message: nonce)
+                sendJSON(["type": "auth", "mode": mode, "hmac": hmac])
+            } else {
+                isConnected = true
+                isAuthenticated = true
+                let name = json["device_name"] as? String ?? "Android"
+                onConnectionChanged?(true, name)
+            }
+
+        case "auth_ok":
+            isConnected = true
+            isAuthenticated = true
+            NSLog("AndroidBridge/TransferEngine: authenticated v2 session on ephemeral port \(activeForwardPort)")
+            onConnectionChanged?(true, activeSerial)
 
         case "drag_started":
             let dragId = json["dragId"] as? String ?? ""
@@ -406,16 +488,21 @@ final class TransferEngine: @unchecked Sendable {
             let st = fetchWaiters[id]
             stateLock.unlock()
             if let st, !relPath.isEmpty {
-                try? st.currentHandle?.close()
-                st.currentHandle = nil
-                let target = st.destinationURL.appendingPathComponent(relPath)
+                Self.commitActiveDirEntry(st)
+                guard let target = Self.safeSubpath(root: st.destinationURL, relPath: relPath) else {
+                    NSLog("AndroidBridge/TransferEngine: SEC-02 rejected unsafe dir_entry relPath=\(relPath)")
+                    return
+                }
                 if isDir {
                     try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
                 } else {
-                    try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    FileManager.default.createFile(atPath: target.path, contents: nil)
+                    let parent = target.deletingLastPathComponent()
+                    try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+                    let partURL = parent.appendingPathComponent(".\(target.lastPathComponent).\(UUID().uuidString).part")
+                    FileManager.default.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
                     st.currentFileURL = target
-                    st.currentHandle = try? FileHandle(forWritingTo: target)
+                    st.currentPartURL = partURL
+                    st.currentHandle = try? FileHandle(forWritingTo: partURL)
                 }
             }
 
@@ -424,8 +511,7 @@ final class TransferEngine: @unchecked Sendable {
             let st = fetchWaiters.removeValue(forKey: id)
             stateLock.unlock()
             if let st {
-                try? st.currentHandle?.close()
-                st.currentHandle = nil
+                Self.commitActiveDirEntry(st)
                 do {
                     if !st.isDirRequest, let tmp = st.tempURL {
                         if FileManager.default.fileExists(atPath: st.destinationURL.path) {
@@ -510,6 +596,43 @@ final class TransferEngine: @unchecked Sendable {
                 fetch.progress.completedUnitCount = min(fetch.bytesWritten, fetch.progress.totalUnitCount)
             }
         }
+    }
+
+    private static func commitActiveDirEntry(_ st: FetchRequestState) {
+        try? st.currentHandle?.close()
+        st.currentHandle = nil
+        if let part = st.currentPartURL, let final = st.currentFileURL {
+            if FileManager.default.fileExists(atPath: final.path) {
+                try? FileManager.default.removeItem(at: final)
+            }
+            try? FileManager.default.moveItem(at: part, to: final)
+        }
+        st.currentPartURL = nil
+        st.currentFileURL = nil
+    }
+
+    private static func safeSubpath(root: URL, relPath: String) -> URL? {
+        if relPath.contains("\0") || relPath.hasPrefix("/") || relPath.hasPrefix("\\") { return nil }
+        let parts = relPath.split(separator: "/").map(String.init)
+        if parts.isEmpty { return nil }
+        for p in parts {
+            if p.isEmpty || p == "." || p == ".." || p.contains("\\") { return nil }
+        }
+        let rootCanon = root.standardizedFileURL.resolvingSymlinksInPath().path
+        var cur = root
+        for p in parts.dropLast() {
+            cur = cur.appendingPathComponent(p)
+            if let vals = try? cur.resourceValues(forKeys: [.isSymbolicLinkKey]), vals.isSymbolicLink == true {
+                return nil
+            }
+        }
+        let candidate = cur.appendingPathComponent(parts.last!)
+        if let vals = try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]), vals.isSymbolicLink == true {
+            return nil
+        }
+        let candCanon = candidate.standardizedFileURL.resolvingSymlinksInPath().path
+        guard candCanon.hasPrefix(rootCanon + "/") else { return nil }
+        return candidate
     }
 
     private static func parseFileItems(_ raw: [[String: Any]]) -> [AgentFileItem] {

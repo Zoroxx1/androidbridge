@@ -68,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        TransferEngine.shared.stop()
         ConnectionManager.shared.stop()
         menuBar?.stop()
     }

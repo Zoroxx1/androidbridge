@@ -15,12 +15,16 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.media.MediaScannerConnection
 import android.media.ThumbnailUtils
+import android.net.LocalServerSocket
+import android.net.LocalSocket
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -37,8 +41,14 @@ import android.webkit.MimeTypeMap
 import android.widget.FrameLayout
 import android.widget.TextView
 import java.net.URLDecoder
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import com.androidbridge.R
+import com.androidbridge.shared.BridgePrefs
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -52,9 +62,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -75,10 +82,13 @@ class BridgeAgentService : Service() {
 
     companion object {
         private const val TAG = "AndroidBridge/agent"
-        private const val PORT = 7788
-        private const val PROTOCOL_VERSION = 1
+        private const val ABSTRACT_SOCKET_NAME = "com.androidbridge.agent.v2"
+        private const val PROTOCOL_VERSION = 2
         private const val CHUNK_SIZE = 256 * 1024
         private const val MAX_LIST_LIMIT = 2000
+        private const val MAX_WALK_DEPTH = 32
+        private const val EXTRA_USB_BOOTSTRAP_TOKEN = "usb_bootstrap_token"
+        private const val BOOTSTRAP_TTL_MS = 15_000L
 
         private const val FRAME_JSON: Byte = 0x01
         private const val FRAME_BINARY: Byte = 0x02
@@ -130,10 +140,15 @@ class BridgeAgentService : Service() {
     private var displayListener: DisplayManager.DisplayListener? = null
 
     @Volatile
-    private var serverSocket: ServerSocket? = null
+    private var serverSocket: LocalServerSocket? = null
 
     @Volatile
     private var running = false
+
+    private val bootstrapLock = Any()
+    private var usbBootstrapToken: String = ""
+    private var usbBootstrapExpiresAt: Long = 0L
+    private val secureRandom = SecureRandom()
 
     override fun onCreate() {
         super.onCreate()
@@ -147,6 +162,13 @@ class BridgeAgentService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val token = intent?.getStringExtra(EXTRA_USB_BOOTSTRAP_TOKEN)?.trim().orEmpty()
+        if (token.length >= 32) {
+            synchronized(bootstrapLock) {
+                usbBootstrapToken = token
+                usbBootstrapExpiresAt = SystemClock.elapsedRealtime() + BOOTSTRAP_TTL_MS
+            }
+        }
         startForegroundNotification()
         if (!running) startServer()
         ensureDragOverlays()
@@ -559,13 +581,11 @@ class BridgeAgentService : Service() {
             val idx = decodedPath.indexOf(prefix)
             if (idx >= 0) candidates.add("$primaryRoot/" + decodedPath.substring(idx + prefix.length))
         }
-        val rootIdx = decodedPath.indexOf("/root/")
-        if (rootIdx >= 0) candidates.add("/" + decodedPath.substring(rootIdx + 6))
         val emuIdx = decodedPath.indexOf("/storage/emulated/")
         if (emuIdx >= 0) candidates.add(decodedPath.substring(emuIdx))
         for (c in candidates) {
-            val f = File(c)
-            if (f.exists()) return f
+            val safe = resolveSafePath(c)
+            if (safe != null && safe.exists()) return safe
         }
         return null
     }
@@ -585,25 +605,67 @@ class BridgeAgentService : Service() {
         }
     }
 
-    // ------------------------------------------------------------- TCP Server
+    private fun computeHmacSha256Hex(secret: String, message: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return mac.doFinal(message.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun verifyAuth(mode: String, nonce: String, providedHmac: String): Boolean {
+        if (providedHmac.length != 64) return false
+        return when (mode) {
+            "paired" -> {
+                val key = BridgePrefs.pairedToken(this)
+                if (key.isBlank()) return false
+                val expected = computeHmacSha256Hex(key, nonce)
+                MessageDigest.isEqual(expected.toByteArray(Charsets.UTF_8), providedHmac.lowercase().toByteArray(Charsets.UTF_8))
+            }
+            "usb_bootstrap" -> {
+                val token = synchronized(bootstrapLock) {
+                    if (usbBootstrapToken.isNotEmpty() && SystemClock.elapsedRealtime() <= usbBootstrapExpiresAt) {
+                        usbBootstrapToken
+                    } else {
+                        usbBootstrapToken = ""
+                        ""
+                    }
+                }
+                if (token.isEmpty()) return false
+                val expected = computeHmacSha256Hex(token, nonce)
+                val ok = MessageDigest.isEqual(expected.toByteArray(Charsets.UTF_8), providedHmac.lowercase().toByteArray(Charsets.UTF_8))
+                if (ok) {
+                    synchronized(bootstrapLock) {
+                        usbBootstrapToken = ""
+                        usbBootstrapExpiresAt = 0L
+                    }
+                }
+                ok
+            }
+            else -> false
+        }
+    }
+
+    // ------------------------------------------------------------- Abstract UNIX Domain Socket Server (SEC-01)
 
     private fun startServer() {
         running = true
         acceptExecutor.execute {
             try {
-                val ss = ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"))
-                ss.reuseAddress = true
+                val ss = LocalServerSocket(ABSTRACT_SOCKET_NAME)
                 serverSocket = ss
-                Log.i(TAG, "BridgeAgentService listening on 127.0.0.1:$PORT")
+                Log.i(TAG, "BridgeAgentService listening on localabstract:$ABSTRACT_SOCKET_NAME")
                 while (running) {
                     val socket = try {
                         ss.accept()
                     } catch (_: Throwable) {
                         if (!running) break else continue
                     }
-                    socket.tcpNoDelay = true
+                    val uid = try { socket.peerCredentials.uid } catch (_: Throwable) { -1 }
+                    if (uid != 2000 && uid != 0 && uid != Process.myUid()) {
+                        Log.w(TAG, "SEC-01 rejected unauthorized localabstract peer uid=$uid")
+                        try { socket.close() } catch (_: Throwable) {}
+                        continue
+                    }
                     val session = ClientSession(socket)
-                    clients.add(session)
                     workerExecutor.execute { session.runLoop() }
                 }
             } catch (t: Throwable) {
@@ -612,7 +674,7 @@ class BridgeAgentService : Service() {
         }
     }
 
-    // ------------------------------------------------------------- Allowed Storage Roots
+    // ------------------------------------------------------------- Allowed Storage Roots (SEC-02)
 
     private fun allowedStorageRoots(): List<Pair<String, File>> {
         val roots = mutableListOf<Pair<String, File>>()
@@ -620,7 +682,6 @@ class BridgeAgentService : Service() {
         if (primary != null && primary.exists()) {
             roots.add("Internal Storage" to primary.canonicalFile)
         }
-        // Detect removable SD cards under /storage/<UUID>
         val storageDir = File("/storage")
         storageDir.listFiles()?.forEach { candidate ->
             val name = candidate.name
@@ -634,21 +695,41 @@ class BridgeAgentService : Service() {
         return roots
     }
 
+    private fun hasSymlinkComponent(root: File, candidate: File): Boolean {
+        var cur: File? = candidate
+        val rootAbs = root.canonicalPath
+        while (cur != null) {
+            if (cur.exists() && Files.isSymbolicLink(cur.toPath())) return true
+            val curCanon = try { cur.canonicalPath } catch (_: Throwable) { break }
+            if (curCanon == rootAbs) break
+            cur = cur.parentFile
+        }
+        return false
+    }
+
     private fun resolveSafePath(rawPath: String): File? {
-        if (rawPath.isBlank()) return null
+        if (rawPath.isBlank() || rawPath.contains('\u0000')) return null
         return try {
+            val primary = Environment.getExternalStorageDirectory()
             val normalized = if (rawPath.startsWith("/sdcard")) {
-                val primary = Environment.getExternalStorageDirectory().canonicalPath
-                primary + rawPath.removePrefix("/sdcard")
+                primary.canonicalPath + rawPath.removePrefix("/sdcard")
             } else {
                 rawPath
             }
-            val canonical = File(normalized).canonicalFile
-            val allowed = allowedStorageRoots().map { it.second.canonicalPath }
-            val ok = allowed.any { root ->
-                canonical.path == root || canonical.path.startsWith("$root/")
+            val candidate = File(normalized)
+            if (candidate.exists() && Files.isSymbolicLink(candidate.toPath())) return null
+            val canonical = candidate.canonicalFile
+            val dataDirCanon = try { applicationInfo.dataDir.let { File(it).canonicalPath } } catch (_: Throwable) { "" }
+            if (dataDirCanon.isNotEmpty() && (canonical.path == dataDirCanon || canonical.path.startsWith("$dataDirCanon/"))) {
+                return null
             }
-            if (ok) canonical else null
+            val allowedRoots = allowedStorageRoots().map { it.second }
+            val matchingRoot = allowedRoots.firstOrNull { root ->
+                val rp = root.canonicalPath
+                canonical.path == rp || canonical.path.startsWith("$rp/")
+            } ?: return null
+            if (hasSymlinkComponent(matchingRoot, candidate)) return null
+            canonical
         } catch (_: Throwable) {
             null
         }
@@ -663,13 +744,15 @@ class BridgeAgentService : Service() {
 
     // ------------------------------------------------------------- Per-Client Framing Session
 
-    private inner class ClientSession(private val socket: Socket) {
-        private val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 65536))
-        private val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 65536))
+    private inner class ClientSession(private val socket: LocalSocket) {
+        private val input = DataInputStream(BufferedInputStream(socket.inputStream, 65536))
+        private val output = DataOutputStream(BufferedOutputStream(socket.outputStream, 65536))
         private val writeLock = Any()
         private val cancelledIds = ConcurrentHashMap.newKeySet<Int>()
         private val activePushes = ConcurrentHashMap<Int, PushState>()
         private val closed = AtomicBoolean(false)
+        private val reusableReadBuf = ByteArray(CHUNK_SIZE)
+        @Volatile private var authenticated = false
 
         fun sendJson(obj: JsonObject) {
             val bytes = obj.toString().toByteArray(Charsets.UTF_8)
@@ -724,16 +807,42 @@ class BridgeAgentService : Service() {
         }
 
         fun runLoop() {
-            // Send hello immediately on connect.
-            sendJson(
-                JsonObject().apply {
-                    addProperty("type", "hello")
-                    addProperty("protocol_version", PROTOCOL_VERSION)
-                    addProperty("device_name", Build.MODEL ?: "Android")
-                    addProperty("has_all_files", hasAllFilesAccess())
-                },
-            )
+            val nonceBytes = ByteArray(32)
+            secureRandom.nextBytes(nonceBytes)
+            val nonceHex = nonceBytes.joinToString("") { "%02x".format(it) }
             try {
+                socket.soTimeout = 5_000
+                sendJson(
+                    JsonObject().apply {
+                        addProperty("type", "hello")
+                        addProperty("protocol_version", PROTOCOL_VERSION)
+                        addProperty("nonce", nonceHex)
+                        addProperty("device_name", Build.MODEL ?: "Android")
+                        addProperty("has_all_files", hasAllFilesAccess())
+                    },
+                )
+                val authType = input.readByte()
+                val authLen = input.readInt()
+                if (authType != FRAME_JSON || authLen <= 0 || authLen > 16 * 1024) {
+                    sendError(0, "unauthorized", "unauthorized")
+                    return
+                }
+                val authBuf = ByteArray(authLen)
+                input.readFully(authBuf)
+                val authJson = JsonParser.parseString(String(authBuf, Charsets.UTF_8)).asJsonObject
+                val msgType = authJson.get("type")?.asString ?: ""
+                val mode = authJson.get("mode")?.asString ?: ""
+                val hmac = authJson.get("hmac")?.asString ?: ""
+                if (msgType != "auth" || !verifyAuth(mode, nonceHex, hmac)) {
+                    Log.w(TAG, "SEC-01 auth failed mode=$mode")
+                    sendError(0, "unauthorized", "unauthorized")
+                    return
+                }
+                authenticated = true
+                socket.soTimeout = 0
+                clients.add(this)
+                sendJson(JsonObject().apply { addProperty("type", "auth_ok") })
+
                 while (!closed.get() && running) {
                     val type = input.readByte()
                     val length = input.readInt()
@@ -751,9 +860,14 @@ class BridgeAgentService : Service() {
                             if (length < 4) throw IllegalStateException("Short binary frame")
                             val reqId = input.readInt()
                             val payloadLen = length - 4
-                            val buf = ByteArray(payloadLen)
-                            input.readFully(buf)
-                            handlePushChunk(reqId, buf)
+                            if (payloadLen <= reusableReadBuf.size) {
+                                input.readFully(reusableReadBuf, 0, payloadLen)
+                                handlePushChunk(reqId, reusableReadBuf, payloadLen)
+                            } else {
+                                val buf = ByteArray(payloadLen)
+                                input.readFully(buf)
+                                handlePushChunk(reqId, buf, payloadLen)
+                            }
                         }
                         else -> {
                             val skip = ByteArray(length)
@@ -1012,12 +1126,13 @@ class BridgeAgentService : Service() {
                 )
                 try {
                     val basePath = rootDir.canonicalPath
-                    fun walk(dir: File) {
-                        if (cancelledIds.contains(id) || closed.get()) return
+                    fun walk(dir: File, depth: Int) {
+                        if (depth > MAX_WALK_DEPTH || cancelledIds.contains(id) || closed.get()) return
                         val children = dir.listFiles() ?: return
                         for (child in children) {
                             if (cancelledIds.contains(id) || closed.get()) return
                             if (child.name.startsWith(".")) continue
+                            if (Files.isSymbolicLink(child.toPath())) continue
                             val rel = child.canonicalPath.removePrefix("$basePath/")
                             if (child.isDirectory) {
                                 sendJson(
@@ -1029,7 +1144,7 @@ class BridgeAgentService : Service() {
                                         addProperty("isDir", true)
                                     },
                                 )
-                                walk(child)
+                                walk(child, depth + 1)
                             } else if (child.isFile) {
                                 sendJson(
                                     JsonObject().apply {
@@ -1046,7 +1161,7 @@ class BridgeAgentService : Service() {
                             }
                         }
                     }
-                    walk(rootDir)
+                    walk(rootDir, 0)
                     if (!cancelledIds.remove(id)) {
                         sendJson(JsonObject().apply { addProperty("type", "fetch_done"); addProperty("id", id) })
                     }
@@ -1079,22 +1194,23 @@ class BridgeAgentService : Service() {
                     val directDir = item.localPath?.let { File(it) }?.takeIf { it.exists() && it.isDirectory }
                     if (directDir != null) {
                         val basePath = directDir.canonicalPath
-                        fun walkLocal(dir: File) {
-                            if (cancelledIds.contains(id) || closed.get()) return
+                        fun walkLocal(dir: File, depth: Int) {
+                            if (depth > MAX_WALK_DEPTH || cancelledIds.contains(id) || closed.get()) return
                             for (child in dir.listFiles().orEmpty()) {
                                 if (cancelledIds.contains(id) || closed.get()) return
                                 if (child.name.startsWith(".")) continue
+                                if (Files.isSymbolicLink(child.toPath())) continue
                                 val rel = child.canonicalPath.removePrefix("$basePath/")
                                 if (child.isDirectory) {
                                     sendJson(JsonObject().apply { addProperty("type", "dir_entry"); addProperty("id", id); addProperty("relPath", rel); addProperty("size", 0L); addProperty("isDir", true) })
-                                    walkLocal(child)
+                                    walkLocal(child, depth + 1)
                                 } else if (child.isFile) {
                                     sendJson(JsonObject().apply { addProperty("type", "dir_entry"); addProperty("id", id); addProperty("relPath", rel); addProperty("size", child.length()); addProperty("isDir", false) })
                                     FileInputStream(child).use { fis -> streamInput(id, fis) }
                                 }
                             }
                         }
-                        walkLocal(directDir)
+                        walkLocal(directDir, 0)
                     } else {
                         streamDocumentTree(id, item.uri, "")
                     }
@@ -1213,6 +1329,15 @@ class BridgeAgentService : Service() {
 
         private fun handlePushStart(id: Int, json: JsonObject) {
             val destRaw = json.get("destPath")?.asString ?: ""
+            if (destRaw.contains('\u0000')) {
+                sendError(id, "forbidden", "Invalid destination path")
+                return
+            }
+            val leaf = File(destRaw).name
+            if (leaf.isBlank() || leaf == "." || leaf == ".." || leaf.contains('/') || leaf.contains('\\')) {
+                sendError(id, "forbidden", "Invalid filename")
+                return
+            }
             val safeDest = resolveSafePath(destRaw)
             if (safeDest == null) {
                 sendError(id, "forbidden", "Invalid destination path")
@@ -1228,10 +1353,10 @@ class BridgeAgentService : Service() {
             }
         }
 
-        private fun handlePushChunk(reqId: Int, data: ByteArray) {
+        private fun handlePushChunk(reqId: Int, data: ByteArray, length: Int) {
             val push = activePushes[reqId] ?: return
             try {
-                push.fos.write(data)
+                push.fos.write(data, 0, length)
             } catch (t: Throwable) {
                 activePushes.remove(reqId)?.abort()
                 sendError(reqId, "io_error", t.message ?: "Write failed")

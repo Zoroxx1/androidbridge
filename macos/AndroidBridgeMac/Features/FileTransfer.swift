@@ -20,6 +20,7 @@ final class FileTransfer: ObservableObject {
 
     private var handle: FileHandle?
     private var targetURL: URL?
+    private var tempURL: URL?
     private var written: UInt64 = 0
     private var expected: UInt64 = 0
     private var pendingOutboundURLs: [URL] = []
@@ -37,14 +38,17 @@ final class FileTransfer: ObservableObject {
 
         abort()
 
+        let safeName = Self.sanitize(name)
         do {
             let directory = destination == "desktop"
                 ? try Self.desktopDirectory()
                 : try Self.downloadDirectory()
-            let url = directory.appendingPathComponent(Self.sanitize(name))
-            FileManager.default.createFile(atPath: url.path, contents: nil)
-            handle = try FileHandle(forWritingTo: url)
-            targetURL = url
+            let finalDesired = directory.appendingPathComponent(safeName)
+            let partURL = directory.appendingPathComponent(".\(safeName).\(UUID().uuidString).part")
+            FileManager.default.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            handle = try FileHandle(forWritingTo: partURL)
+            targetURL = finalDesired
+            tempURL = partURL
         } catch {
             NSLog("AndroidBridge: cannot open incoming file: \(error.localizedDescription)")
             return
@@ -78,17 +82,28 @@ final class FileTransfer: ObservableObject {
 
     @MainActor
     func finish(json: [String: Any]) {
-        guard let handle, let url = targetURL else { return }
+        guard let handle, let desiredURL = targetURL, let partURL = tempURL else { return }
         try? handle.close()
         self.handle = nil
-        targetURL = nil
+        self.targetURL = nil
+        self.tempURL = nil
+
+        let finalURL = Self.nonCollidingURL(desiredURL)
+        do {
+            try FileManager.default.moveItem(at: partURL, to: finalURL)
+        } catch {
+            try? FileManager.default.removeItem(at: partURL)
+            isTransferring = false
+            NSLog("AndroidBridge: atomic move failed: \(error.localizedDescription)")
+            return
+        }
 
         isTransferring = false
         fraction = 1
-        NSLog("AndroidBridge: received \(url.lastPathComponent) (\(written) bytes)")
-        notifySaved(filename: url.lastPathComponent, path: url.path)
-        ConnectionManager.shared.recordActivity("File · \(url.lastPathComponent)")
-        DragReadyChip.shared.showLocalFiles([url], near: NSEvent.mouseLocation)
+        NSLog("AndroidBridge: received \(finalURL.lastPathComponent) (\(written) bytes)")
+        notifySaved(filename: finalURL.lastPathComponent, path: finalURL.path)
+        ConnectionManager.shared.recordActivity("File · \(finalURL.lastPathComponent)")
+        DragReadyChip.shared.showLocalFiles([finalURL], near: NSEvent.mouseLocation)
         written = 0
         expected = 0
     }
@@ -141,9 +156,10 @@ final class FileTransfer: ObservableObject {
     @MainActor
     func abort() {
         if let handle { try? handle.close() }
-        if let url = targetURL { try? FileManager.default.removeItem(at: url) }
+        if let part = tempURL { try? FileManager.default.removeItem(at: part) }
         handle = nil
         targetURL = nil
+        tempURL = nil
         written = 0
         expected = 0
         isTransferring = false
@@ -274,11 +290,28 @@ final class FileTransfer: ObservableObject {
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
     }
 
+    private static func nonCollidingURL(_ desired: URL) -> URL {
+        if !FileManager.default.fileExists(atPath: desired.path) { return desired }
+        let dir = desired.deletingLastPathComponent()
+        let ext = desired.pathExtension
+        let base = desired.deletingPathExtension().lastPathComponent
+        for n in 2...999 {
+            let name = ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)"
+            let cand = dir.appendingPathComponent(name)
+            if !FileManager.default.fileExists(atPath: cand.path) { return cand }
+        }
+        return dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(desired.lastPathComponent)")
+    }
+
     private static func sanitize(_ name: String) -> String {
-        let trimmed = (name as NSString).lastPathComponent
+        let noNul = name.replacingOccurrences(of: "\0", with: "")
+        let leaf = URL(fileURLWithPath: noNul).lastPathComponent
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
             .trimmingCharacters(in: .whitespaces)
-        return trimmed.isEmpty ? "file" : String(trimmed.prefix(120))
+        if leaf.isEmpty || leaf == "." || leaf == ".." { return "file" }
+        return String(leaf.prefix(120))
     }
 }

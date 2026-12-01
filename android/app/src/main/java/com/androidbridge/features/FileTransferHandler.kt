@@ -158,6 +158,7 @@ class FileTransferHandler(
     private var incomingWritten: Long = 0
     private var incomingTarget: OutputStream? = null
     private var incomingFile: File? = null
+    private var incomingTempFile: File? = null
     private var incomingUri: Uri? = null
 
     /** First step of an inbound transfer. */
@@ -172,7 +173,8 @@ class FileTransferHandler(
             when (val target = createTarget(name)) {
                 is FileTarget -> {
                     incomingFile = target.file
-                    incomingTarget = FileOutputStream(target.file)
+                    incomingTempFile = target.tempFile
+                    incomingTarget = FileOutputStream(target.tempFile)
                 }
                 is StreamTarget -> {
                     incomingUri = target.uri
@@ -228,10 +230,17 @@ class FileTransferHandler(
                     Log.w(TAG, "publish failed: ${t.message}")
                 }
             }
-            if (incomingFile != null) {
+            val finalFile = incomingFile
+            val tempFile = incomingTempFile
+            if (finalFile != null && tempFile != null) {
+                val target = nonCollidingFile(finalFile)
+                if (!tempFile.renameTo(target)) {
+                    tempFile.copyTo(target, overwrite = false)
+                    tempFile.delete()
+                }
                 android.media.MediaScannerConnection.scanFile(
                     appContext,
-                    arrayOf(incomingFile?.absolutePath),
+                    arrayOf(target.absolutePath),
                     null,
                     null,
                 )
@@ -242,6 +251,7 @@ class FileTransferHandler(
 
         incomingTarget = null
         incomingFile = null
+        incomingTempFile = null
         incomingUri = null
         incomingName = null
         incomingSize = 0
@@ -254,6 +264,10 @@ class FileTransferHandler(
         } catch (t: Throwable) {
             Log.w(TAG, "abort: ${t.message}")
         }
+        try {
+            incomingTempFile?.delete()
+        } catch (_: Throwable) {
+        }
         incomingUri?.let { uri ->
             try {
                 appContext.contentResolver.delete(uri, null, null)
@@ -263,6 +277,7 @@ class FileTransferHandler(
         }
         incomingTarget = null
         incomingFile = null
+        incomingTempFile = null
         incomingUri = null
         incomingName = null
     }
@@ -327,8 +342,20 @@ class FileTransferHandler(
     // --------------------------------------------------------------- storage
 
     private sealed class Target
-    private class FileTarget(val file: File) : Target()
+    private class FileTarget(val file: File, val tempFile: File) : Target()
     private class StreamTarget(val stream: OutputStream, val uri: Uri) : Target()
+
+    private fun nonCollidingFile(desired: File): File {
+        if (!desired.exists()) return desired
+        val parent = desired.parentFile ?: return desired
+        val base = desired.nameWithoutExtension
+        val ext = desired.extension
+        for (n in 2..999) {
+            val candidate = if (ext.isNotEmpty()) File(parent, "$base ($n).$ext") else File(parent, "$base ($n)")
+            if (!candidate.exists()) return candidate
+        }
+        return File(parent, "${System.currentTimeMillis()}_${desired.name}")
+    }
 
     private fun createTarget(name: String): Target {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -355,7 +382,8 @@ class FileTransferHandler(
                 DOWNLOAD_DIR,
             )
             if (!dir.exists() && !dir.mkdirs()) throw IOException("cannot create $dir")
-            FileTarget(File(dir, name))
+            val temp = File(dir, ".ab_${System.currentTimeMillis()}_$name.part")
+            FileTarget(File(dir, name), temp)
         }
     }
 
@@ -373,13 +401,14 @@ class FileTransferHandler(
     }
 
     private fun sanitize(name: String): String {
-        val cleaned = name
+        val leaf = File(name.replace('\u0000', '_')).name
+        val cleaned = leaf
             .substringAfterLast('/')
             .substringAfterLast('\\')
-            .replace(Regex("[\\r\\n\\t]"), "")
+            .replace(Regex("[\\r\\n\\t\\u0000]"), "")
             .trim()
             .take(MAX_NAME_LENGTH)
-        return cleaned.ifEmpty { "file" }
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file" else cleaned
     }
 
     // --------------------------------------------------------------- routing

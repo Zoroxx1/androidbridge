@@ -19,6 +19,8 @@ object BridgePrefs {
 
     private const val KEY_PENDING_CODE = "pending_pairing_code"
     private const val KEY_PENDING_CODE_EXPIRES = "pending_pairing_code_expires"
+    private const val KEY_PAIR_ATTEMPTS = "pair_code_attempts"
+    private const val MAX_PAIR_ATTEMPTS = 5
 
     private const val KEY_PROJECTION_GRANTED = "mirror_projection_granted"
     private const val KEY_MP_RESULT_CODE = "mp_result_code"
@@ -96,6 +98,7 @@ object BridgePrefs {
         secure(context).edit()
             .putString(KEY_PENDING_CODE, code)
             .putLong(KEY_PENDING_CODE_EXPIRES, System.currentTimeMillis() + 5 * 60_000L)
+            .putInt(KEY_PAIR_ATTEMPTS, 0)
             .apply()
     }
 
@@ -110,6 +113,7 @@ object BridgePrefs {
         secure(context).edit()
             .remove(KEY_PENDING_CODE)
             .remove(KEY_PENDING_CODE_EXPIRES)
+            .remove(KEY_PAIR_ATTEMPTS)
             .apply()
     }
 
@@ -117,7 +121,23 @@ object BridgePrefs {
         val prefs = secure(context)
         val stored = prefs.getString(KEY_PENDING_CODE, "") ?: ""
         val expires = prefs.getLong(KEY_PENDING_CODE_EXPIRES, 0L)
-        if (stored.isEmpty() || stored != code || System.currentTimeMillis() > expires) return false
+        if (stored.isEmpty() || code.isEmpty() || System.currentTimeMillis() > expires) {
+            if (stored.isNotEmpty() && System.currentTimeMillis() > expires) clearPairingCode(context)
+            return false
+        }
+        val matches = java.security.MessageDigest.isEqual(
+            stored.toByteArray(Charsets.UTF_8),
+            code.toByteArray(Charsets.UTF_8),
+        )
+        if (!matches) {
+            val attempts = prefs.getInt(KEY_PAIR_ATTEMPTS, 0) + 1
+            if (attempts >= MAX_PAIR_ATTEMPTS) {
+                clearPairingCode(context)
+            } else {
+                prefs.edit().putInt(KEY_PAIR_ATTEMPTS, attempts).apply()
+            }
+            return false
+        }
         clearPairingCode(context)
         return true
     }
