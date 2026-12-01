@@ -1007,9 +1007,9 @@ final class CastControlsHUD: NSObject {
     private var batteryLabel: NSTextField?
     private var batteryCancellables = Set<AnyCancellable>()
 
-    private static let expandedWidth: CGFloat = 284
-    private static let collapsedWidth: CGFloat = 28
-    private static let stripHeight: CGFloat = 22
+    private static let expandedWidth: CGFloat = 312
+    private static let collapsedWidth: CGFloat = 38
+    private static let stripHeight: CGFloat = 32
 
     private override init() { super.init() }
 
@@ -1083,32 +1083,42 @@ final class CastControlsHUD: NSObject {
         }
     }
 
-    /// BAT-04 / STAGE 1: Event-driven AXObserver + NSWorkspace activation notifications (zero timer polling).
+    /// Event-driven AXObserver (.commonModes) + active-session .common RunLoop sync so live SDL2
+    /// window drags/resizes track smoothly with zero lag.
     private func startObservingScrcpy() {
         stopObservingScrcpy()
         guard scrcpyPID > 0 else { return }
 
-        if AXIsProcessTrusted(), let (observer, appEl) = Self.makeAXObserver(pid: scrcpyPID) {
-            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-            axObserver = observer
-            observedAppElement = appEl
-        } else {
-            NSLog("[MirrorClickGuard] AXObserver unavailable for scrcpyPID=\(scrcpyPID); enabling active-cast window sync")
-            fallbackSyncTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
-                Task { @MainActor in
-                    self?.syncToScrcpyWindow()
+        attachAXObserverIfPossible()
+
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.scrcpyPID > 0 else { return }
+                if self.axObserver == nil {
+                    self.attachAXObserverIfPossible()
                 }
+                self.syncToScrcpyWindow()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        fallbackSyncTimer = timer
 
         activateObserver = Self.installActivateObserver()
+    }
+
+    private func attachAXObserverIfPossible() {
+        guard axObserver == nil, scrcpyPID > 0, AXIsProcessTrusted(),
+              let (observer, appEl) = Self.makeAXObserver(pid: scrcpyPID) else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        axObserver = observer
+        observedAppElement = appEl
     }
 
     private func stopObservingScrcpy() {
         fallbackSyncTimer?.invalidate()
         fallbackSyncTimer = nil
         if let obs = axObserver {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
             axObserver = nil
         }
         observedAppElement = nil
@@ -1204,15 +1214,56 @@ final class CastControlsHUD: NSObject {
         }
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900
-        let cocoaTopY = primaryHeight - cgRect.origin.y
-        let isFullscreen = (cgRect.origin.y <= 1 && cgRect.height >= primaryHeight - 2)
+        let appKitWinRect = NSRect(
+            x: cgRect.origin.x,
+            y: primaryHeight - (cgRect.origin.y + cgRect.height),
+            width: cgRect.width,
+            height: cgRect.height
+        )
+        let hostScreen = NSScreen.screens.max(by: {
+            $0.frame.intersection(appKitWinRect).width * $0.frame.intersection(appKitWinRect).height <
+                $1.frame.intersection(appKitWinRect).width * $1.frame.intersection(appKitWinRect).height
+        }) ?? NSScreen.main
+        let screenFrame = hostScreen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: primaryHeight)
+        let visibleFrame = hostScreen?.visibleFrame ?? screenFrame
+        let isFullscreen = (cgRect.width >= screenFrame.width - 2 && cgRect.height >= screenFrame.height - 2)
         let titlebarH: CGFloat = isFullscreen ? 0 : 28
 
         let pillW = isCollapsed ? Self.collapsedWidth : Self.expandedWidth
         let pillH = Self.stripHeight
-        let targetX = cgRect.origin.x + (isFullscreen ? 10 : 76)
-        let targetY = cocoaTopY - (isFullscreen ? pillH + 6 : 25)
-        let targetFrame = NSRect(x: targetX, y: targetY, width: pillW, height: pillH)
+        let centeredX = min(
+            max(appKitWinRect.midX - pillW * 0.5, visibleFrame.minX + 6),
+            visibleFrame.maxX - pillW - 6
+        )
+
+        let targetOrigin: NSPoint
+        if isFullscreen {
+            // Fullscreen DeX / Cast: top-center floating Liquid Glass capsule
+            targetOrigin = NSPoint(
+                x: screenFrame.midX - pillW * 0.5,
+                y: visibleFrame.maxY - pillH - 6
+            )
+        } else if appKitWinRect.maxY + 6 + pillH <= visibleFrame.maxY {
+            // Preferred windowed position: docked 6pt ABOVE scrcpy window so 0px of titlebar/video is covered
+            targetOrigin = NSPoint(x: centeredX, y: appKitWinRect.maxY + 6)
+        } else if appKitWinRect.minY - pillH - 6 >= visibleFrame.minY {
+            // Window pushed up against menu bar: dock 6pt BELOW scrcpy window
+            targetOrigin = NSPoint(x: centeredX, y: appKitWinRect.minY - pillH - 6)
+        } else if appKitWinRect.maxX + 8 + pillW <= visibleFrame.maxX {
+            // Tall portrait window spanning menu bar to Dock: dock 8pt outside top-right edge
+            targetOrigin = NSPoint(x: appKitWinRect.maxX + 8, y: min(appKitWinRect.maxY - pillH, visibleFrame.maxY - pillH - 4))
+        } else if appKitWinRect.minX - 8 - pillW >= visibleFrame.minX {
+            targetOrigin = NSPoint(x: appKitWinRect.minX - 8 - pillW, y: min(appKitWinRect.maxY - pillH, visibleFrame.maxY - pillH - 4))
+        } else {
+            targetOrigin = NSPoint(x: centeredX, y: visibleFrame.maxY - pillH - 4)
+        }
+
+        let targetFrame = NSRect(
+            x: round(targetOrigin.x),
+            y: round(targetOrigin.y),
+            width: pillW,
+            height: pillH
+        )
 
         if panel.frame != targetFrame {
             panel.setFrame(targetFrame, display: true)
@@ -1252,12 +1303,12 @@ final class CastControlsHUD: NSObject {
             defer: false
         )
         p.isFloatingPanel = true
-        p.level = .floating
+        p.level = .statusBar
         p.hidesOnDeactivate = false
         p.isOpaque = false
         p.backgroundColor = .clear
-        p.hasShadow = false
-        p.collectionBehavior = [.moveToActiveSpace]
+        p.hasShadow = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         let inner = NSView(frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight))
         inner.autoresizingMask = [.width, .height]
@@ -1294,15 +1345,13 @@ final class CastControlsHUD: NSObject {
 
         inner.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: inner.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: inner.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: inner.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: inner.bottomAnchor),
+            stack.centerXAnchor.constraint(equalTo: inner.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: inner.centerYAnchor),
         ])
 
         let container = LiquidGlassAppKit.makeGlassContainer(
             frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight),
-            cornerRadius: 6,
+            cornerRadius: Self.stripHeight * 0.5,
             contentView: inner
         )
         p.contentView = container
@@ -1339,8 +1388,11 @@ final class CastControlsHUD: NSObject {
             btn.isHidden = isCollapsed
         }
         updateBatteryBadge()
+        if isCollapsed {
+            batteryLabel?.isHidden = true
+        }
         collapseButton?.image = NSImage(
-            systemSymbolName: isCollapsed ? "chevron.right" : "chevron.left.2",
+            systemSymbolName: isCollapsed ? "slider.horizontal.3" : "chevron.compact.left",
             accessibilityDescription: isCollapsed ? "Expand Controls" : "Collapse Controls"
         )
         collapseButton?.toolTip = isCollapsed ? "Expand Cast Controls" : "Collapse Cast Controls"
@@ -1427,27 +1479,45 @@ final class CastControlsHUD: NSObject {
         }
     }
 
-    @objc private func tapBack() { sendKeyEvent("KEYCODE_BACK") }
-    @objc private func tapHome() { sendKeyEvent("KEYCODE_HOME") }
-    @objc private func tapRecents() { sendKeyEvent("KEYCODE_APP_SWITCH") }
-    @objc private func tapApps() { sendKeyEvent("KEYCODE_ALL_APPS") }
-    @objc private func tapPower() { sendKeyEvent("KEYCODE_POWER", targetVirtualDisplay: false) }
-
-    @objc private func openPhoneFiles() {
-        PhoneFilesWindow.shared.show()
+    @objc nonisolated private func tapBack() {
+        MainActor.assumeIsolated { sendKeyEvent("KEYCODE_BACK") }
+    }
+    @objc nonisolated private func tapHome() {
+        MainActor.assumeIsolated { sendKeyEvent("KEYCODE_HOME") }
+    }
+    @objc nonisolated private func tapRecents() {
+        MainActor.assumeIsolated { sendKeyEvent("KEYCODE_APP_SWITCH") }
+    }
+    @objc nonisolated private func tapApps() {
+        MainActor.assumeIsolated { sendKeyEvent("KEYCODE_ALL_APPS") }
+    }
+    @objc nonisolated private func tapPower() {
+        MainActor.assumeIsolated { sendKeyEvent("KEYCODE_POWER", targetVirtualDisplay: false) }
     }
 
-    @objc private func toggleCastMode() {
-        ScreenMirrorWindow.shared.requestStartAndShow(dexMode: !isDexMode, hidInputMode: isHidMode)
+    @objc nonisolated private func openPhoneFiles() {
+        MainActor.assumeIsolated {
+            PhoneFilesWindow.shared.show()
+        }
     }
 
-    @objc private func toggleHidMode() {
-        ScreenMirrorWindow.shared.requestStartAndShow(dexMode: isDexMode, hidInputMode: !isHidMode)
+    @objc nonisolated private func toggleCastMode() {
+        MainActor.assumeIsolated {
+            ScreenMirrorWindow.shared.requestStartAndShow(dexMode: !isDexMode, hidInputMode: isHidMode)
+        }
     }
 
-    @objc private func toggleCollapse() {
-        isCollapsed.toggle()
-        updateButtonStates()
-        syncToScrcpyWindow()
+    @objc nonisolated private func toggleHidMode() {
+        MainActor.assumeIsolated {
+            ScreenMirrorWindow.shared.requestStartAndShow(dexMode: isDexMode, hidInputMode: !isHidMode)
+        }
+    }
+
+    @objc nonisolated private func toggleCollapse() {
+        MainActor.assumeIsolated {
+            isCollapsed.toggle()
+            updateButtonStates()
+            syncToScrcpyWindow()
+        }
     }
 }

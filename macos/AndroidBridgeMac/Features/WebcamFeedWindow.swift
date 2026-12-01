@@ -50,8 +50,13 @@ final class WebcamFeedWindow: NSObject {
         }
         WebcamReceiver.shared.feedLayer = displayLayer
         syncFromReceiver()
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        if let win = window {
+            AppVisibilityCoordinator.shared.present(
+                win,
+                autosaveName: "AndroidBridgeWebcamFeedWindow",
+                minSize: NSSize(width: 480, height: 300)
+            )
+        }
         showControlsTemporarily()
 
         if !WebcamReceiver.shared.isStreaming {
@@ -166,7 +171,14 @@ final class WebcamFeedWindow: NSObject {
         win.hasShadow = true
         win.isMovableByWindowBackground = true
         win.collectionBehavior = [.fullScreenPrimary]
+        win.isReleasedWhenClosed = false
+        win.minSize = NSSize(width: 480, height: 300)
         win.center()
+        AppVisibilityCoordinator.shared.register(
+            win,
+            autosaveName: "AndroidBridgeWebcamFeedWindow",
+            minSize: NSSize(width: 480, height: 300)
+        )
 
         let container = FeedContainerView(frame: NSRect(origin: .zero, size: initialRect.size))
         container.wantsLayer = true

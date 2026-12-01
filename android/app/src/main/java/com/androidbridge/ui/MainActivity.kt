@@ -162,6 +162,12 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         BridgeAgentService.instance?.ensureDragOverlays()
         refreshStatus()
         refreshPairingCard()
+        if (notificationsAccessGranted() &&
+            !BridgePrefs.hasExplicitFeature(this, Feature.NOTIFICATIONS)
+        ) {
+            BridgePrefs.setFeatureEnabled(this, Feature.NOTIFICATIONS, true)
+            com.androidbridge.features.NotificationHandler.ensureBoundAndSync(this, initialSync = true)
+        }
         refreshNotificationBanner()
         refreshRows()
         if (awaitingAccessibilityForMirror &&
@@ -785,6 +791,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             .setTitle(getString(R.string.explain_title, Feature.NOTIFICATIONS.label))
             .setMessage("AndroidBridge needs Notification Access in Android Settings to mirror your phone notifications to your Mac.")
             .setPositiveButton(R.string.grant) { _, _ ->
+                BridgePrefs.setFeatureEnabled(this, Feature.NOTIFICATIONS, true)
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             }
             .setNegativeButton(R.string.cancel) { _, _ -> refreshRows() }
@@ -802,6 +809,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
                 openNotificationAccessDialog()
             } else {
                 commitFeature(feature, statusView)
+                com.androidbridge.features.NotificationHandler.ensureBoundAndSync(this, initialSync = true)
             }
             return
         }

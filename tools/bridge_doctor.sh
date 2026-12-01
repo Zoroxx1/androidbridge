@@ -74,25 +74,10 @@ run_offline() {
   SIGN_EC=1
   SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo '26.0')"
   SIGN_ID="-"
-  if echo "$SIGN_RAW" | grep -q 'AndroidBridge Local Dev'; then
+  "$REPO_ROOT/tools/build_macos_app.sh" >"$MAC_LOG" 2>&1
+  MAC_EC=$?
+  if security find-identity -v -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -q 'AndroidBridge Local Dev'; then
     SIGN_ID="AndroidBridge Local Dev"
-  fi
-  if [ -d /tmp/ab_mac_build ] && [ -f /tmp/ab_mac_build/Package.swift ]; then
-    (
-      set -o pipefail
-      cd /tmp/ab_mac_build && \
-      swift build --disable-sandbox --cache-path /tmp/spm-cache --config-path /tmp/spm-config --security-path /tmp/spm-sec -c release \
-        -Xlinker -platform_version -Xlinker macos -Xlinker 13.0 -Xlinker "$SDK_VER" && \
-      cp .build/release/AndroidBridgeMac "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app/Contents/MacOS/AndroidBridgeMac" && \
-      codesign --force --deep --options runtime --entitlements "$REPO_ROOT/macos/AndroidBridgeMac/AndroidBridgeMac.entitlements" --sign "$SIGN_ID" "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app"
-    ) >"$MAC_LOG" 2>&1
-    MAC_EC=$?
-  else
-    (
-      cd "$REPO_ROOT/macos" && \
-      xcodebuild -scheme AndroidBridgeMac -configuration Release SWIFT_STRICT_CONCURRENCY=complete build
-    ) >"$MAC_LOG" 2>&1
-    MAC_EC=$?
   fi
   if [ $MAC_EC -eq 0 ] && [ -d "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app" ]; then
     codesign --verify --deep --strict "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app" >>"$MAC_LOG" 2>&1

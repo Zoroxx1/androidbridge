@@ -1,76 +1,70 @@
-# AndroidBridgeMac — XcodeGen specification.
-#
-#   brew install xcodegen && xcodegen generate
-#
-# Produces AndroidBridgeMac.xcodeproj with:
-#   - macOS 13.0+ deployment target
-#   - LSUIElement = YES  (menu bar app: no Dock icon, no main window)
-#   - Swift 6 language mode with strict concurrency checking
-#   - Starscream (WebSocket) and WebRTC (XCFramework) as its only two dependencies
-#   - Resources/ (the TLS material) copied into the app bundle
-name: AndroidBridgeMac
-
+name: AndroidBridge
 options:
   bundleIdPrefix: com.androidbridge
   deploymentTarget:
-    macOS: "13.0"
+    macOS: "15.0"
+  xcodeVersion: "16.0"
   createIntermediateGroups: true
-  groupSortPosition: top
 
 packages:
   Starscream:
-    url: https://github.com/daltoniam/Starscream
-    from: 4.0.6
-  # stasel/WebRTC ships a prebuilt WebRTC.xcframework through SwiftPM — the
-  # webrtc-sdk/Webrtc repository is a C++ source fork and cannot be consumed
-  # as a package, so it is deliberately not used here. 158.0.0 is the current
-  # milestone release; bump this value to move to a newer WebRTC build.
+    url: https://github.com/daltoniam/Starscream.git
+    exactVersion: 4.0.6
   WebRTC:
-    url: https://github.com/stasel/WebRTC
-    from: "158.0.0"
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 125.0.0
 
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MACOSX_DEPLOYMENT_TARGET: "13.0"
-    CODE_SIGN_STYLE: Automatic
-    ENABLE_HARDENED_RUNTIME: YES
     SWIFT_STRICT_CONCURRENCY: complete
-    GCC_TREAT_WARNINGS_AS_ERRORS: YES
-    CLANG_WARN_DOCUMENTATION_COMMENTS: YES
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
 
 targets:
   AndroidBridgeMac:
     type: application
     platform: macOS
+    deploymentTarget: "15.0"
     sources:
       - path: AndroidBridgeMac
         excludes:
-          - "Info.plist"
-          - "AndroidBridgeMac.entitlements"
-    dependencies:
-      - package: Starscream
-      - package: WebRTC
+          - "**/*.entitlements"
+    entitlements:
+      path: AndroidBridgeMac/AndroidBridgeMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.network.client: true
+        com.apple.security.device.audio-input: true
+        com.apple.security.files.downloads.read-write: true
+        com.apple.security.files.user-selected.read-write: true
     info:
       path: AndroidBridgeMac/Info.plist
       properties:
-        LSUIElement: true
-        CFBundleName: AndroidBridge
         CFBundleDisplayName: AndroidBridge
-        NSHumanReadableCopyright: "Free and open source. No accounts, no servers."
-        NSAppleEventsUsageDescription: "AndroidBridge reads the active browser tab URL only when you click Send Tab to open it on your Android phone."
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "15.0"
+        LSUIElement: true
+        NSMicrophoneUsageDescription: "AndroidBridge streams your Mac's microphone during mirrored phone calls."
+        NSLocalNetworkUsageDescription: "AndroidBridge discovers your paired Android phone on the local Wi-Fi network."
+        NSBonjourServices:
+          - _androidbridge._tcp
+        NSAppleEventsUsageDescription: "AndroidBridge reads the active browser tab URL to hand it off to your phone."
+    dependencies:
+      - package: Starscream
+      - package: WebRTC
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.androidbridge.mac
-        INFOPLIST_KEY_LSUIElement: true
-        ENABLE_APP_SANDBOX: false
-        CODE_SIGN_ENTITLEMENTS: AndroidBridgeMac/AndroidBridgeMac.entitlements
-        SWIFT_VERSION: "6.0"
-        SWIFT_STRICT_CONCURRENCY: complete
+        PRODUCT_NAME: AndroidBridgeMac
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: YES
 
   AndroidBridgeCamera:
     type: bundle
     platform: macOS
+    deploymentTarget: "15.0"
     sources:
       - path: AndroidBridgeCamera
         excludes:
@@ -79,6 +73,10 @@ targets:
       path: AndroidBridgeCamera/Info.plist
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.androidbridge.camera
+        PRODUCT_BUNDLE_IDENTIFIER: com.androidbridge.camera.dal
+        PRODUCT_NAME: AndroidBridgeCamera
         WRAPPER_EXTENSION: plugin
-        SWIFT_VERSION: "6.0"
+        MACH_O_TYPE: mh_bundle
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        INSTALL_PATH: /Library/CoreMediaIO/Plug-Ins/DAL

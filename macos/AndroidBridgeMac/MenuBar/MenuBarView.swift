@@ -16,6 +16,7 @@ struct MenuBarView: View {
     @ObservedObject private var callState = CallState.shared
     @ObservedObject private var handoff = HandoffState.shared
     @ObservedObject private var battery = BatteryStore.shared
+    @ObservedObject private var notifStore = NotificationHandler.shared
 
     @AppStorage("sms") private var sms = true
     @AppStorage("calls") private var calls = true
@@ -56,6 +57,7 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 300)
+        .abLiquidGlassWindow()
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(
@@ -297,8 +299,8 @@ struct MenuBarView: View {
 
             HStack(spacing: 8) {
                 actionButton(
-                    title: "Notifications",
-                    symbol: "bell.fill",
+                    title: notifStore.entries.isEmpty ? "Notifications" : "Alerts (\(notifStore.entries.count))",
+                    symbol: notifStore.entries.isEmpty ? "bell.fill" : "bell.badge.fill",
                     color: Color(red: 0.416, green: 0.106, blue: 0.604) // #6A1B9A
                 ) {
                     menuBar.closePopover()

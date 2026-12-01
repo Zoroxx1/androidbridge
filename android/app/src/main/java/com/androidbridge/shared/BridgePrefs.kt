@@ -227,6 +227,9 @@ object BridgePrefs {
 
     // --------------------------------------------------------------- features
 
+    fun hasExplicitFeature(context: Context, feature: Feature): Boolean =
+        toggles(context).contains(feature.prefKey)
+
     fun featureEnabled(context: Context, feature: Feature): Boolean =
         toggles(context).getBoolean(feature.prefKey, feature.defaultOn)
 

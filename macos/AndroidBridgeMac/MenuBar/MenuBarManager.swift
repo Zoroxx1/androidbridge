@@ -102,15 +102,17 @@ final class MenuBarManager: NSObject, ObservableObject {
         }
     }
 
-    @objc private func togglePopover(_ sender: Any?) {
-        guard let button = statusItem?.button else { return }
-        if popover.isShown {
-            popover.performClose(sender)
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            DispatchQueue.main.async { [weak self] in
-                self?.popover.contentViewController?.view.window?.makeKey()
+    @objc nonisolated private func togglePopover(_ sender: Any?) {
+        MainActor.assumeIsolated {
+            guard let button = statusItem?.button else { return }
+            if popover.isShown {
+                popover.performClose(nil)
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+                DispatchQueue.main.async { [weak self] in
+                    self?.popover.contentViewController?.view.window?.makeKey()
+                }
             }
         }
     }

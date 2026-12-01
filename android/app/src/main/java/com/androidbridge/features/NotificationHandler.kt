@@ -1,6 +1,8 @@
 package com.androidbridge.features
 
+import android.app.ActivityOptions
 import android.app.Notification
+import android.app.PendingIntent
 import android.app.RemoteInput
 import android.content.ComponentName
 import android.content.Context
@@ -9,242 +11,472 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.Bundle
+import android.os.Parcelable
+import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Base64
 import android.util.Log
+import com.androidbridge.service.BridgeAgentService
 import com.androidbridge.service.BridgeService
 import com.androidbridge.shared.BridgePrefs
 import com.androidbridge.shared.Feature
 import com.androidbridge.shared.Packet
 import com.google.gson.JsonObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
- * Notification mirroring — Android side.
+ * Mirrors active and newly posted Android notifications to the paired Mac over BOTH:
+ *  - TLS WebSocket (`BridgeService` / `Packet.Sink`)
+ *  - USB/ADB v2 framed socket (`BridgeAgentService.broadcastRawJson`)
  *
- * This IS the NotificationListenerService declared in the manifest; the system binds
- * it once the user flips the Notifications toggle and grants notification access.
- *
- * Every posted notification leaves as
- *   {"type":"notification","app":"WhatsApp","appIcon":"<base64 64x64 PNG>",
- *    "title":"Ravi","body":"Hey bro","id":"notif_123","actions":["Reply"]}
- * with `actions` as a real JSON array — the Mac iterates it to build its buttons.
- * Removals leave as {"type":"notif_removed","id":"notif_123"}.
- *
- * Inbound:
- *   {"type":"notif_action"}  replays the action on the live notification
- *   {"type":"notif_removed"} cancels it on the phone, so dismissing on the Mac
- *                            dismisses on Android (bidirectional, both ways).
+ * Also hydrates pre-existing shade notifications on `onListenerConnected()` and
+ * whenever a Mac transport authenticates (`ensureBoundAndSync`), while marking
+ * initial hydration frames `"initial_sync": true` so the Mac populates its
+ * Notifications window without flooding macOS Notification Center with toast banners.
  */
 class NotificationHandler : NotificationListenerService() {
 
     companion object {
-        private const val TAG = "AndroidBridge/notif"
-        private const val ICON_SIZE = 64
+        private const val TAG = "AndroidBridge/Notif"
+        private const val ICON_PX = 64
+        private const val MAX_HYDRATED = 80
 
-        /** Bound instance so the packet router can reach the service. */
         @Volatile
         var instance: NotificationHandler? = null
+
+        fun isAccessGranted(context: Context): Boolean {
+            val flat = Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners",
+            ) ?: return false
+            if (flat.isBlank()) return false
+            val pkg = context.packageName
+            return flat.split(':').any { token ->
+                val cn = ComponentName.unflattenFromString(token)
+                cn?.packageName == pkg || token.startsWith("$pkg/")
+            }
+        }
+
+        /**
+         * Returns true when OS Notification Listener access is granted AND the user has
+         * not explicitly toggled Notifications OFF. Automatically seeds the preference
+         * to `true` on first OS permission grant (including via Android Settings or ADB).
+         */
+        fun isMirroringEnabled(context: Context): Boolean {
+            if (!isAccessGranted(context)) return false
+            if (!BridgePrefs.hasExplicitFeature(context, Feature.NOTIFICATIONS)) {
+                BridgePrefs.setFeatureEnabled(context, Feature.NOTIFICATIONS, true)
+                return true
+            }
+            return BridgePrefs.featureEnabled(context, Feature.NOTIFICATIONS)
+        }
+
+        fun buildStatusJson(context: Context): String =
+            Packet.build(
+                Packet.TYPE to Packet.NOTIF_STATUS,
+                "access_granted" to isAccessGranted(context),
+                "enabled" to isMirroringEnabled(context),
+                "listener_bound" to (instance != null),
+            )
+
+        fun broadcastStatus(context: Context) {
+            val raw = buildStatusJson(context)
+            instance?.sink?.sendPacket(raw) ?: BridgeService.instance?.sendRawJson(raw)
+            BridgeAgentService.instance?.broadcastRawJson(raw)
+        }
+
+        fun ensureBoundAndSync(context: Context, initialSync: Boolean = true) {
+            broadcastStatus(context)
+            if (!isAccessGranted(context)) return
+            val active = instance
+            if (active != null) {
+                active.syncActiveNotifications(initialSync = initialSync)
+            } else {
+                try {
+                    requestRebind(ComponentName(context, NotificationHandler::class.java))
+                } catch (t: Throwable) {
+                    Log.w(TAG, "requestRebind failed: ${t.message}")
+                }
+            }
+        }
     }
 
-    /** Sink installed by BridgeService; looked up dynamically when late-bound. */
     @Volatile
     var sink: Packet.Sink? = null
 
-    private val enabled: () -> Boolean = {
-        BridgePrefs.featureEnabled(applicationContext, Feature.NOTIFICATIONS)
-    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val cachedByKey = ConcurrentHashMap<String, StatusBarNotification>()
+    private val iconCache = ConcurrentHashMap<String, String>()
 
-    /**
-     * The listener can connect before or after BridgeService starts, so the sink is
-     * resolved lazily instead of being captured once.
-     */
-    private fun channel(): Packet.Sink? {
-        sink?.let { return it }
-        BridgeService.instance?.packetSink()?.let {
-            sink = it
-            return it
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        BridgeService.instance?.let { service ->
+            // Bind sink immediately if BridgeService is already running.
+            service.rebindNotifications()
         }
-        return null
     }
 
     override fun onListenerConnected() {
+        super.onListenerConnected()
         instance = this
-        Log.i(TAG, "listener connected")
-        // Replay anything already on the status bar so the Mac starts in sync.
-        activeNotifications?.forEach { post(it) }
+        BridgeService.instance?.rebindNotifications()
+        Log.i(TAG, "NotificationListenerService connected; hydrating active shade notifications")
+        broadcastStatus(this)
+        syncActiveNotifications(initialSync = true)
     }
 
     override fun onListenerDisconnected() {
-        if (instance === this) instance = null
-        Log.i(TAG, "listener disconnected")
+        if (instance === this) {
+            instance = null
+        }
+        broadcastStatus(this)
+        if (isAccessGranted(this)) {
+            try {
+                requestRebind(ComponentName(this, NotificationHandler::class.java))
+            } catch (_: Throwable) {
+            }
+        }
+        super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
-        if (instance === this) instance = null
+        if (instance === this) {
+            instance = null
+        }
+        scope.cancel()
         super.onDestroy()
     }
 
+    fun syncActiveNotifications(initialSync: Boolean = true) {
+        if (!isMirroringEnabled(this)) {
+            broadcastStatus(this)
+            return
+        }
+        scope.launch {
+            val snapshot: Array<StatusBarNotification> = try {
+                activeNotifications ?: emptyArray()
+            } catch (t: Throwable) {
+                Log.w(TAG, "getActiveNotifications failed: ${t.message}")
+                emptyArray()
+            }
+            if (snapshot.isEmpty()) return@launch
+
+            val nonSummaryGroups = snapshot
+                .filter { (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0 }
+                .mapNotNull { it.groupKey }
+                .toSet()
+
+            // Sort oldest-first when hydrating so Mac inserts newest on top deterministically.
+            val ordered = snapshot
+                .sortedBy { it.postTime }
+                .takeLast(MAX_HYDRATED)
+
+            for (sbn in ordered) {
+                emitNotification(
+                    sbn = sbn,
+                    initialSync = initialSync,
+                    nonSummaryGroups = nonSummaryGroups,
+                )
+            }
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn == null || !enabled()) return
-        post(sbn)
+        val current = sbn ?: return
+        if (!isMirroringEnabled(this)) return
+        scope.launch {
+            val nonSummaryGroups: Set<String> = try {
+                (activeNotifications ?: emptyArray())
+                    .filter { (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0 }
+                    .mapNotNull { it.groupKey }
+                    .toSet()
+            } catch (_: Throwable) {
+                emptySet()
+            }
+            emitNotification(
+                sbn = current,
+                initialSync = false,
+                nonSummaryGroups = nonSummaryGroups,
+            )
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        if (sbn == null) return
-        channel()?.sendPacket(
-            Packet.build(
-                Packet.TYPE to Packet.NOTIF_REMOVED,
-                "id" to sbn.key,
-            ),
+        val removed = sbn ?: return
+        val key = removed.key ?: return
+        cachedByKey.remove(key)
+        if (!isMirroringEnabled(this)) return
+        val frame = Packet.build(
+            Packet.TYPE to Packet.NOTIF_REMOVED,
+            "id" to key,
         )
+        dispatchEverywhere(frame)
     }
 
-    private fun post(sbn: StatusBarNotification) {
-        val channel = channel() ?: return
-        // 1. Skip notifications from AndroidBridge itself to prevent loops.
-        if (sbn.packageName == "com.androidbridge" || sbn.packageName == packageName) return
+    private fun emitNotification(
+        sbn: StatusBarNotification,
+        initialSync: Boolean,
+        nonSummaryGroups: Set<String>,
+    ) {
+        if (sbn.packageName == packageName) return
+        if (sbn.isOngoing) return
 
         val notification = sbn.notification ?: return
-        // 2. Skip ongoing/persistent live notifications (battery monitors, media progress, etc.).
-        if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+        val isSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+        if (isSummary && sbn.groupKey != null && nonSummaryGroups.contains(sbn.groupKey)) {
+            return
+        }
 
-        // 3. Skip group summary notifications.
-        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        val extras = notification.extras ?: Bundle.EMPTY
+        val title = extractTitle(extras)
+        val body = extractBody(extras)
+        if (title.isEmpty() && body.isEmpty()) return
 
-        val extras = notification.extras
-        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
-            ?: extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
-            ?: ""
-        val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val key = sbn.key ?: "${sbn.packageName}:${sbn.id}:${sbn.postTime}"
+        cachedByKey[key] = sbn
 
-        // 4. Skip notifications with no title AND no body.
-        if (title.isBlank() && body.isBlank()) return
+        val appLabel = resolveAppLabel(sbn.packageName)
+        val iconB64 = resolveAppIconBase64(sbn.packageName)
+        val actionTitles = mutableListOf<String>()
+        var hasReply = false
 
-        val actions = notification.actions
-            ?.mapNotNull { it.title?.toString() }
-            ?.filter { it.isNotBlank() }
-            ?.take(4)
-            ?: emptyList()
+        notification.actions?.forEach { action ->
+            val label = action.title?.toString()?.trim().orEmpty()
+            val remoteInputs = action.remoteInputs
+            if (!remoteInputs.isNullOrEmpty()) {
+                hasReply = true
+            }
+            if (label.isNotEmpty() && actionTitles.size < 4) {
+                actionTitles.add(label)
+            }
+        }
 
-        // 5. Send full notification detail including timestamp and packageName.
-        val label = appLabel(sbn.packageName)
-        channel.sendPacket(
-            Packet.build(
-                Packet.TYPE to Packet.NOTIFICATION,
-                "app" to label,
-                "appIcon" to iconBase64(sbn),
-                "title" to title,
-                "body" to body,
-                "id" to sbn.key,
-                "actions" to actions,
-                "timestamp" to sbn.postTime,
-                "packageName" to sbn.packageName,
-            ),
+        val frame = Packet.build(
+            Packet.TYPE to Packet.NOTIFICATION,
+            "id" to key,
+            "app" to appLabel,
+            "packageName" to sbn.packageName,
+            "title" to title,
+            "body" to body,
+            "appIcon" to iconB64,
+            "actions" to actionTitles,
+            "has_reply" to hasReply,
+            "initial_sync" to initialSync,
+            "timestamp" to (if (sbn.postTime > 0L) sbn.postTime else System.currentTimeMillis()),
         )
-        BridgeService.instance?.recordActivity("Last notification: $label")
+        dispatchEverywhere(frame)
     }
 
-    /** Handles every inbound frame addressed to this feature. */
+    private fun dispatchEverywhere(rawJson: String) {
+        val sentWs = sink
+        if (sentWs != null) {
+            sentWs.sendPacket(rawJson)
+        } else {
+            BridgeService.instance?.sendRawJson(rawJson)
+        }
+        BridgeAgentService.instance?.broadcastRawJson(rawJson)
+    }
+
     fun handlePacket(json: JsonObject) {
         when (Packet.type(json)) {
-            Packet.NOTIF_ACTION -> {
-                val actionTitle = Packet.string(json, "action")
-                if (actionTitle.equals("dismiss", ignoreCase = true)) {
-                    val key = Packet.string(json, "id")
-                    if (key.isNotEmpty()) {
-                        try {
-                            cancelNotification(key)
-                            Log.i(TAG, "dismissed $key from Mac")
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "dismiss failed: ${t.message}")
-                        }
-                    }
-                } else {
-                    replayAction(json)
-                }
-            }
+            Packet.SYNC_NOTIFICATIONS -> syncActiveNotifications(initialSync = true)
             Packet.NOTIF_REMOVED -> {
-                val key = Packet.string(json, "id")
-                if (key.isNotEmpty()) {
-                    try {
-                        cancelNotification(key)
-                        Log.i(TAG, "cancelled $key from Mac")
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "cancel failed: ${t.message}")
-                    }
-                }
+                val id = Packet.string(json, "id")
+                if (id.isNotEmpty()) performAction(id, "dismiss", "")
+            }
+            Packet.NOTIF_ACTION -> {
+                val id = Packet.string(json, "id")
+                val action = Packet.string(json, "action")
+                val replyText = Packet.string(json, "reply_text")
+                    .ifEmpty { Packet.string(json, "text") }
+                performAction(id, action, replyText)
             }
         }
     }
 
-    /** Executes an action the user clicked on the Mac, e.g. Reply with typed text. */
-    private fun replayAction(json: JsonObject) {
-        val key = Packet.string(json, "id")
-        val actionTitle = Packet.string(json, "action")
-        val text = Packet.string(json, "text")
-        val sbn = activeNotifications?.firstOrNull { it.key == key } ?: return
-        val notification = sbn.notification ?: return
-
-        val action = notification.actions?.firstOrNull {
-            it.title?.toString()?.equals(actionTitle, ignoreCase = true) == true
-        } ?: return
-
-        // Remote-input results ride on a fill-in Intent that the action's
-        // PendingIntent merges in — that is how a typed reply reaches the app.
-        val fillInIntent = Intent()
-        val reply = action.remoteInputs?.firstOrNull()
-        if (reply != null && text.isNotEmpty()) {
-            val results = Bundle().apply { putCharSequence(reply.resultKey, text) }
-            RemoteInput.addResultsToIntent(arrayOf(reply), fillInIntent, results)
+    fun performAction(id: String, action: String, replyText: String = "") {
+        if (action == "dismiss_all") {
+            try {
+                val keys = cachedByKey.keys().toList()
+                keys.forEach { cancelNotification(it) }
+                cachedByKey.clear()
+            } catch (t: Throwable) {
+                Log.w(TAG, "dismiss_all failed: ${t.message}")
+            }
+            return
         }
 
+        if (id.isEmpty()) return
+
+        if (action.equals("dismiss", ignoreCase = true) || action.equals("mark_read", ignoreCase = true) && lookupSbn(id)?.notification?.actions.isNullOrEmpty()) {
+            cachedByKey.remove(id)
+            try {
+                cancelNotification(id)
+            } catch (t: Throwable) {
+                Log.w(TAG, "cancelNotification($id) failed: ${t.message}")
+            }
+            return
+        }
+
+        val sbn = lookupSbn(id) ?: return
+        val notif = sbn.notification ?: return
+
+        if (action.equals("open", ignoreCase = true)) {
+            val pi = notif.contentIntent ?: return
+            sendPendingIntentSafely(pi, null)
+            return
+        }
+
+        if (action.equals("reply", ignoreCase = true) && replyText.isNotBlank()) {
+            val replyAction = notif.actions?.firstOrNull { !it.remoteInputs.isNullOrEmpty() } ?: return
+            val fillIntent = Intent()
+            val bundle = Bundle()
+            for (ri in replyAction.remoteInputs.orEmpty()) {
+                bundle.putCharSequence(ri.resultKey, replyText)
+            }
+            RemoteInput.addResultsToIntent(replyAction.remoteInputs, fillIntent, bundle)
+            sendPendingIntentSafely(replyAction.actionIntent, fillIntent)
+            return
+        }
+
+        val matched = notif.actions?.firstOrNull { act ->
+            val label = act.title?.toString()?.trim().orEmpty()
+            label.equals(action, ignoreCase = true) ||
+                (action.equals("mark_read", ignoreCase = true) && label.contains("read", ignoreCase = true))
+        }
+        if (matched?.actionIntent != null) {
+            sendPendingIntentSafely(matched.actionIntent, null)
+            if (action.equals("mark_read", ignoreCase = true)) {
+                try {
+                    cancelNotification(id)
+                } catch (_: Throwable) {
+                }
+            }
+        } else if (action.equals("mark_read", ignoreCase = true)) {
+            try {
+                cancelNotification(id)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun lookupSbn(key: String): StatusBarNotification? {
+        cachedByKey[key]?.let { return it }
+        return try {
+            activeNotifications?.firstOrNull { it.key == key }?.also { cachedByKey[key] = it }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun sendPendingIntentSafely(pi: PendingIntent, fillIn: Intent?) {
         try {
-            action.actionIntent?.send(applicationContext, 0, fillInIntent)
-            // Replying or marking read implies the notification was handled.
-            cancelNotification(key)
-            Log.i(TAG, "replayed $actionTitle on $key")
+            if (Build.VERSION.SDK_INT >= 34) {
+                val opts = ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                    )
+                    .toBundle()
+                pi.send(this, 0, fillIn, null, null, null, opts)
+            } else {
+                pi.send(this, 0, fillIn)
+            }
         } catch (t: Throwable) {
-            Log.w(TAG, "action failed: ${t.message}")
+            Log.w(TAG, "PendingIntent send failed: ${t.message}")
         }
     }
 
-    /** Package label, e.g. "com.whatsapp" -> "WhatsApp". */
-    private fun appLabel(packageName: String): String = try {
-        val manager = packageManager
-        manager.getApplicationLabel(manager.getApplicationInfo(packageName, 0)).toString()
-    } catch (t: Throwable) {
-        packageName.substringAfterLast('.')
+    private fun extractTitle(extras: Bundle): String {
+        val conv = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+        val std = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val big = extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString()?.trim().orEmpty()
+        return when {
+            conv.isNotEmpty() && std.isNotEmpty() && conv != std -> "$conv · $std"
+            std.isNotEmpty() -> std
+            big.isNotEmpty() -> big
+            else -> conv
+        }
     }
 
-    /** App icon scaled to 64×64 and encoded as a base64 PNG. */
-    private fun iconBase64(sbn: StatusBarNotification): String = try {
-        val drawable = packageManager.getApplicationIcon(sbn.packageName)
-        val bitmap = drawableToBitmap(drawable)
-        val scaled = Bitmap.createScaledBitmap(bitmap, ICON_SIZE, ICON_SIZE, true)
-        val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.PNG, 90, out)
-        if (scaled !== bitmap) bitmap.recycle()
-        scaled.recycle()
-        Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-    } catch (t: Throwable) {
-        ""
+    private fun extractBody(extras: Bundle): String {
+        extractLatestMessagingLine(extras)?.takeIf { it.isNotBlank() }?.let { return it }
+
+        val big = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        if (big.isNotEmpty()) return big
+
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        if (text.isNotEmpty()) return text
+
+        val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+            .orEmpty()
+        if (lines.isNotEmpty()) return lines.joinToString("\n")
+
+        val summary = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()?.trim().orEmpty()
+        if (summary.isNotEmpty()) return summary
+
+        return extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
     }
 
-    private fun drawableToBitmap(drawable: Drawable): Bitmap {
-        if (drawable is BitmapDrawable && drawable.bitmap != null) return drawable.bitmap
-        val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 96
-        val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 96
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    private fun extractLatestMessagingLine(extras: Bundle): String? {
+        val raw: Array<Parcelable> = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            }
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+
+        val lastBundle = raw.lastOrNull() as? Bundle ?: return null
+        val text = lastBundle.getCharSequence("text")?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val sender = lastBundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
+        return if (sender.isNotEmpty()) "$sender: $text" else text
+    }
+
+    private fun resolveAppLabel(pkg: String): String = try {
+        val info = packageManager.getApplicationInfo(pkg, 0)
+        packageManager.getApplicationLabel(info).toString()
+    } catch (_: Throwable) {
+        pkg.substringAfterLast('.')
+    }
+
+    private fun resolveAppIconBase64(pkg: String): String {
+        iconCache[pkg]?.let { return it }
+        return try {
+            val drawable = packageManager.getApplicationIcon(pkg)
+            val bmp = drawableToBitmap(drawable, ICON_PX)
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
+            val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            iconCache[pkg] = encoded
+            encoded
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
+        if (drawable is BitmapDrawable && drawable.bitmap != null) {
+            return Bitmap.createScaledBitmap(drawable.bitmap, sizePx, sizePx, true)
+        }
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        drawable.setBounds(0, 0, canvas.width, canvas.height)
+        drawable.setBounds(0, 0, sizePx, sizePx)
         drawable.draw(canvas)
         return bitmap
     }
-
-    /** Component the settings screen opens for the notification-access grant. */
-    fun accessComponent(): ComponentName =
-        ComponentName(this, NotificationHandler::class.java)
 }

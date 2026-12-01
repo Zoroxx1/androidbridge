@@ -202,6 +202,7 @@ private struct ActiveCallHUDView: View {
         }
         .padding(12)
         .frame(width: 290)
+        .abLiquidGlass(cornerRadius: 14)
     }
 
     private var statusLine: String {
@@ -483,7 +484,7 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
 
     static let shared = DialerPanel()
 
-    private var panel: NSPanel?
+    private var panel: NSWindow?
     private let recentsTable = NSTableView()
     private let contactsTable = NSTableView()
     private let contactSearchField = NSSearchField()
@@ -509,11 +510,19 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         if ContactsStore.shared.contacts.isEmpty && ContactsStore.shared.callLogs.isEmpty {
             ConnectionManager.shared.send(type: .syncContacts)
         }
-        panel?.orderFrontRegardless()
+        if let win = panel {
+            AppVisibilityCoordinator.shared.present(
+                win,
+                autosaveName: "AndroidBridgeDialerWindow",
+                minSize: NSSize(width: 340, height: 460)
+            )
+        }
     }
 
-    @objc private func handleContactsUpdated() {
-        reloadAll()
+    @objc nonisolated private func handleContactsUpdated() {
+        MainActor.assumeIsolated {
+            reloadAll()
+        }
     }
 
     private func reloadAll() {
@@ -535,19 +544,21 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     private func buildPanel() {
-        let p = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 440),
-            styleMask: [.titled, .closable, .nonactivatingPanel],
+        let initialRect = NSRect(x: 0, y: 0, width: 380, height: 500)
+        let p = NSWindow(
+            contentRect: initialRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         p.title = "Calls"
-        p.isFloatingPanel = true
-        p.level = .floating
-        p.hidesOnDeactivate = false
+        p.titlebarAppearsTransparent = true
+        p.minSize = NSSize(width: 340, height: 460)
+        p.collectionBehavior = [.fullScreenPrimary]
+        p.isReleasedWhenClosed = false
         p.center()
 
-        let tabView = NSTabView(frame: NSRect(x: 0, y: 0, width: 340, height: 440))
+        let tabView = NSTabView(frame: initialRect.insetBy(dx: 8, dy: 8))
         tabView.autoresizingMask = [.width, .height]
 
         let recentsTab = NSTabViewItem(identifier: "recents")
@@ -566,7 +577,12 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         tabView.addTabViewItem(contactsTab)
         tabView.addTabViewItem(keypadTab)
 
-        p.contentView = tabView
+        p.contentView = LiquidGlassAppKit.makeWindowBackground(frame: initialRect, contentView: tabView)
+        AppVisibilityCoordinator.shared.register(
+            p,
+            autosaveName: "AndroidBridgeDialerWindow",
+            minSize: NSSize(width: 340, height: 460)
+        )
         panel = p
     }
 
@@ -575,6 +591,8 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("recent"))
         col.width = 310
         recentsTable.addTableColumn(col)
+        recentsTable.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        recentsTable.backgroundColor = .clear
         recentsTable.headerView = nil
         recentsTable.rowHeight = 46
         recentsTable.dataSource = self
@@ -600,6 +618,8 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("contact"))
         col.width = 300
         contactsTable.addTableColumn(col)
+        contactsTable.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        contactsTable.backgroundColor = .clear
         contactsTable.headerView = nil
         contactsTable.rowHeight = 46
         contactsTable.dataSource = self
@@ -705,35 +725,45 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         return container
     }
 
-    @objc private func keypadDigitTapped(_ sender: NSButton) {
-        keypadDisplay.stringValue += sender.title
-    }
-
-    @objc private func keypadDelete() {
-        let current = keypadDisplay.stringValue
-        if !current.isEmpty {
-            keypadDisplay.stringValue = String(current.dropLast())
+    @objc nonisolated private func keypadDigitTapped(_ sender: NSButton) {
+        MainActor.assumeIsolated {
+            keypadDisplay.stringValue += sender.title
         }
     }
 
-    @objc private func keypadCallTapped() {
-        let number = keypadDisplay.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !number.isEmpty else { return }
-        CallHandler.dialOut(number: number)
+    @objc nonisolated private func keypadDelete() {
+        MainActor.assumeIsolated {
+            let current = keypadDisplay.stringValue
+            if !current.isEmpty {
+                keypadDisplay.stringValue = String(current.dropLast())
+            }
+        }
     }
 
-    @objc private func recentRowClicked() {
-        let row = recentsTable.clickedRow
-        guard row >= 0, row < ContactsStore.shared.callLogs.count else { return }
-        let entry = ContactsStore.shared.callLogs[row]
-        CallHandler.dialOut(number: entry.number)
+    @objc nonisolated private func keypadCallTapped() {
+        MainActor.assumeIsolated {
+            let number = keypadDisplay.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !number.isEmpty else { return }
+            CallHandler.dialOut(number: number)
+        }
     }
 
-    @objc private func contactRowClicked() {
-        let row = contactsTable.clickedRow
-        guard row >= 0, row < filteredContacts.count else { return }
-        let entry = filteredContacts[row]
-        CallHandler.dialOut(number: entry.number)
+    @objc nonisolated private func recentRowClicked() {
+        MainActor.assumeIsolated {
+            let row = recentsTable.clickedRow
+            guard row >= 0, row < ContactsStore.shared.callLogs.count else { return }
+            let entry = ContactsStore.shared.callLogs[row]
+            CallHandler.dialOut(number: entry.number)
+        }
+    }
+
+    @objc nonisolated private func contactRowClicked() {
+        MainActor.assumeIsolated {
+            let row = contactsTable.clickedRow
+            guard row >= 0, row < filteredContacts.count else { return }
+            let entry = filteredContacts[row]
+            CallHandler.dialOut(number: entry.number)
+        }
     }
 
     func controlTextDidChange(_ obj: Notification) {

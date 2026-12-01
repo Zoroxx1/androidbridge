@@ -107,11 +107,10 @@ final class DragBridgeController: NSObject {
     }
 
     func activate() {
-        if !AXIsProcessTrusted() && !didPromptAccessibilityThisLaunch {
-            didPromptAccessibilityThisLaunch = true
-            let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(opts)
-            ConnectionManager.shared.recordActivity("Grant Accessibility permission to AndroidBridge in System Settings for Mirror/DeX drag")
+        // Silent startup check: never pop macOS "Device Control and Data Access" dialog on launch!
+        // Users can trigger the system prompt explicitly from Settings -> System & Permissions.
+        if !AXIsProcessTrusted() {
+            NSLog("AndroidBridge/DragBridge: Accessibility not yet granted — silent startup check")
         }
         TransferEngine.shared.onDragStarted = { dragId, mimeTypes, count, normX, normY, dispId, dispW, dispH in
             Task { @MainActor in

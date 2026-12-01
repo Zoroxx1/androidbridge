@@ -378,6 +378,8 @@ class BridgeService : Service() {
         notifyStatus()
         statusListener?.onStatusChanged(true, description)
         battery.sendCurrent(force = true)
+        bindNotificationSink()
+        NotificationHandler.ensureBoundAndSync(this, initialSync = true)
         if (feature(Feature.SMS)) sms.loadHistory()
         contacts.syncAll()
         mainHandler.removeCallbacks(contactsResyncTask)
@@ -400,6 +402,16 @@ class BridgeService : Service() {
 
     private fun bindNotificationSink() {
         NotificationHandler.instance?.let { it.sink = connection }
+    }
+
+    fun rebindNotifications() {
+        bindNotificationSink()
+    }
+
+    fun sendRawJson(rawJson: String) {
+        if (connected) {
+            connection.sendPacket(rawJson)
+        }
     }
 
     private fun publishTransferProgress(name: String, done: Long, total: Long) {
@@ -439,10 +451,24 @@ class BridgeService : Service() {
                 }
             }
 
-            Packet.NOTIFICATION, Packet.NOTIF_ACTION, Packet.NOTIF_REMOVED ->
-                if (feature(Feature.NOTIFICATIONS)) {
+            Packet.NOTIFICATION, Packet.NOTIF_ACTION, Packet.NOTIF_REMOVED,
+            Packet.SYNC_NOTIFICATIONS -> {
+                if (type == Packet.SYNC_NOTIFICATIONS) {
+                    NotificationHandler.ensureBoundAndSync(this, initialSync = true)
+                } else if (NotificationHandler.isMirroringEnabled(this)) {
                     NotificationHandler.instance?.handlePacket(json)
                 }
+            }
+
+            Packet.OPEN_NOTIF_SETTINGS -> {
+                try {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                } catch (_: Throwable) {
+                }
+            }
 
             Packet.CLIPBOARD -> {
                 if (feature(Feature.CLIPBOARD)) {

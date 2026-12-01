@@ -1,18 +1,30 @@
 import AppKit
 import Foundation
+import SwiftUI
 import UserNotifications
 
 /// In-memory notification record kept on Mac (up to 200 most recent).
-struct NotificationEntry: Identifiable {
+struct NotificationEntry: Identifiable, Equatable {
     let id: String
     let app: String
     let appIcon: NSImage?
     let title: String
     let body: String
     let actions: [String]
+    let hasReply: Bool
     let timestamp: Date
+    let timestampMs: Int64
     let packageName: String
+    let otp: String?
     var dismissedOnPhone: Bool = false
+
+    static func == (lhs: NotificationEntry, rhs: NotificationEntry) -> Bool {
+        lhs.id == rhs.id &&
+            lhs.timestampMs == rhs.timestampMs &&
+            lhs.title == rhs.title &&
+            lhs.body == rhs.body &&
+            lhs.dismissedOnPhone == rhs.dismissedOnPhone
+    }
 }
 
 /// Shared notification router and delegate for calls, mirrored notifications, SMS,
@@ -116,6 +128,14 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
@@ -129,31 +149,42 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
             replyText: (response as? UNTextInputNotificationResponse)?.userText ?? ""
         )
         let finish = SendableCompletion(completionHandler)
+
         Task { @MainActor in
-            self.handle(payload)
+            Self.shared.routeAction(payload)
             finish.call()
         }
     }
 
-    nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification,
-        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
-    ) {
-        completionHandler([.banner, .sound])
-    }
-
-    @MainActor
-    private func handle(_ payload: NotificationActionPayload) {
+    private func routeAction(_ payload: NotificationActionPayload) {
         let bridgeID = payload.bridgeID
-
         switch payload.actionIdentifier {
-
         case Self.acceptActionID:
             CallHandler.perform(action: "accept")
 
         case Self.declineActionID:
             CallHandler.perform(action: "decline")
+
+        case Self.copyOtpActionID:
+            if let otp = payload.bridgeOTP, !otp.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(otp, forType: .string)
+            }
+
+        case Self.replyActionID:
+            if !bridgeID.isEmpty, !payload.replyText.isEmpty {
+                NotificationHandler.shared.sendAction(id: bridgeID, action: "reply", replyText: payload.replyText)
+            }
+
+        case Self.markReadActionID:
+            if !bridgeID.isEmpty {
+                NotificationHandler.shared.sendAction(id: bridgeID, action: "mark_read")
+            }
+
+        case Self.openActionID:
+            if !bridgeID.isEmpty {
+                NotificationHandler.shared.sendAction(id: bridgeID, action: "open")
+            }
 
         case Self.showInFinderActionID:
             if let path = payload.filePath, !path.isEmpty {
@@ -165,40 +196,23 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
                 NSWorkspace.shared.open(url)
             }
 
-        case Self.replyActionID:
-            ConnectionManager.shared.send(
-                type: .notifAction,
-                fields: ["id": bridgeID, "action": "Reply", "text": payload.replyText]
-            )
-            ConnectionManager.shared.send(type: .notifRemoved, fields: ["id": bridgeID])
-
-        case Self.markReadActionID:
-            ConnectionManager.shared.send(
-                type: .notifAction,
-                fields: ["id": bridgeID, "action": "Mark as read", "text": ""]
-            )
-            ConnectionManager.shared.send(type: .notifRemoved, fields: ["id": bridgeID])
-
-        case Self.copyOtpActionID:
-            if let otp = payload.bridgeOTP {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(otp, forType: .string)
+        case UNNotificationDismissActionIdentifier:
+            if !bridgeID.isEmpty {
+                NotificationHandler.shared.dismissFromMac(id: bridgeID)
             }
 
-        case Self.openActionID, UNNotificationDefaultActionIdentifier,
-             UNNotificationDismissActionIdentifier:
-            if let urlStr = payload.handoffURL, let url = URL(string: urlStr),
-               payload.actionIdentifier == UNNotificationDefaultActionIdentifier {
+        case UNNotificationDefaultActionIdentifier:
+            if let urlStr = payload.handoffURL, let url = URL(string: urlStr) {
                 NSWorkspace.shared.open(url)
                 return
             }
-            if let path = payload.filePath, !path.isEmpty,
-               payload.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            if let path = payload.filePath, !path.isEmpty {
                 NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
                 return
             }
             if !bridgeID.isEmpty {
-                ConnectionManager.shared.send(type: .notifRemoved, fields: ["id": bridgeID])
+                NotificationsPanel.shared.show()
+                NotificationHandler.shared.sendAction(id: bridgeID, action: "open")
             }
 
         default:
@@ -207,7 +221,8 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
     }
 }
 
-/// Phone notifications store (up to 200 entries) + macOS banner display.
+/// Phone notifications store (up to 200 entries), dual-transport sync (TLS WebSocket + ADB socket),
+/// deduplication, and macOS banner display.
 @MainActor
 final class NotificationHandler: ObservableObject {
 
@@ -215,15 +230,54 @@ final class NotificationHandler: ObservableObject {
     static let maxEntries = 200
 
     @Published private(set) var entries: [NotificationEntry] = []
+    @Published private(set) var phoneAccessGranted: Bool = true
+    @Published private(set) var phoneMirroringEnabled: Bool = true
+    @Published private(set) var lastHydratedAt: Date?
+
+    /// Tracks `(id -> lastSeenTimestampMs)` so receiving the same frame over both Wi-Fi WebSocket
+    /// and USB/ADB socket never duplicates banners or list items.
+    private var seenKeys: [String: Int64] = [:]
 
     private init() {}
 
     func activate() {
         NotificationRouter.activate()
+        NotificationCenter.default.addObserver(
+            forName: TransferEngine.connectionStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            let connected = (note.userInfo?["connected"] as? Bool) ?? false
+            guard connected else { return }
+            Task { @MainActor in
+                TransferEngine.shared.requestNotificationSync()
+            }
+        }
     }
 
-    @MainActor
+    func handleStatus(_ json: [String: Any]) {
+        if let granted = json["access_granted"] as? Bool {
+            phoneAccessGranted = granted
+        }
+        if let enabled = json["enabled"] as? Bool {
+            phoneMirroringEnabled = enabled
+        }
+    }
+
+    func requestSyncNow() {
+        _ = ConnectionManager.shared.send(type: .syncNotifications)
+        TransferEngine.shared.requestNotificationSync()
+        lastHydratedAt = Date()
+    }
+
+    func openPhoneNotificationSettings() {
+        _ = ConnectionManager.shared.send(type: .openNotifSettings)
+        TransferEngine.shared.openPhoneNotificationSettings()
+    }
+
     func handle(_ json: [String: Any]) {
+        guard FeatureToggle.notifications else { return }
+
         let rawId = Packet.string(json, "id")
         let id = rawId.isEmpty ? UUID().uuidString : rawId
         let app = Packet.string(json, "app")
@@ -231,12 +285,22 @@ final class NotificationHandler: ObservableObject {
         let body = Packet.string(json, "body")
         let iconBase64 = Packet.string(json, "appIcon")
         let packageName = Packet.string(json, "packageName")
-        let tsMs = Packet.int64(json, "timestamp")
-        let timestamp = tsMs > 0 ? Date(timeIntervalSince1970: Double(tsMs) / 1000.0) : Date()
+        let rawTs = Packet.int64(json, "timestamp")
+        let tsMs = rawTs > 0 ? rawTs : Int64(Date().timeIntervalSince1970 * 1000.0)
+        let timestamp = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
         let actions = (json["actions"] as? [String]) ?? []
+        let hasReply = (json["has_reply"] as? Bool) ?? actions.contains { $0.localizedCaseInsensitiveContains("reply") }
+        let initialSync = (json["initial_sync"] as? Bool) ?? false
 
-        NSLog("AndroidBridge: showing notification from \(app): \(title)")
-        if !app.isEmpty {
+        if let prevTs = seenKeys[id], prevTs == tsMs,
+           let existing = entries.first(where: { $0.id == id }),
+           existing.title == title, existing.body == body, !existing.dismissedOnPhone {
+            return
+        }
+        seenKeys[id] = tsMs
+        phoneAccessGranted = true
+
+        if !initialSync, !app.isEmpty {
             ConnectionManager.shared.recordActivity("Notification · \(app)")
         }
 
@@ -244,79 +308,116 @@ final class NotificationHandler: ObservableObject {
         if !iconBase64.isEmpty, let data = Data(base64Encoded: iconBase64) {
             iconImage = NSImage(data: data)
         } else {
-            iconImage = nil
+            iconImage = entries.first(where: { $0.packageName == packageName })?.appIcon
         }
 
+        let otp = Self.extractOTP(from: "\(title) \(body)")
         let entry = NotificationEntry(
             id: id,
-            app: app,
+            app: app.isEmpty ? "Phone" : app,
             appIcon: iconImage,
             title: title,
             body: body,
             actions: actions,
+            hasReply: hasReply,
             timestamp: timestamp,
+            timestampMs: tsMs,
             packageName: packageName,
+            otp: otp,
             dismissedOnPhone: false
         )
 
         entries.removeAll { $0.id == id }
-        entries.insert(entry, at: 0)
+        entries.append(entry)
+        entries.sort { $0.timestampMs > $1.timestampMs }
         if entries.count > Self.maxEntries {
             entries = Array(entries.prefix(Self.maxEntries))
         }
+        lastHydratedAt = Date()
         NotificationsPanel.shared.reloadIfVisible()
 
+        // Hydrated pre-existing notifications populate the window silently without banner storm.
+        guard !initialSync else { return }
+        guard BridgeSettingsStore.shared.notificationsEnabled else { return }
+
         let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? app : title
+        content.title = title.isEmpty ? entry.app : title
         content.body = body
-        content.subtitle = app
-        content.sound = .default
+        content.subtitle = entry.app
+        if BridgeSettingsStore.shared.notifBannerSound {
+            content.sound = .default
+        }
         content.categoryIdentifier = NotificationRouter.notificationCategoryID
-        content.userInfo = ["bridge_id": id]
+        var info: [String: Any] = ["bridge_id": id]
+        if let otp { info["bridge_otp"] = otp }
+        content.userInfo = info
 
         if let attachment = iconAttachment(base64: iconBase64) {
             content.attachments = [attachment]
         }
 
         let request = UNNotificationRequest(
-            identifier: "phone-\(id)",
+            identifier: "phone-\(id.hashValue)",
             content: content,
             trigger: nil
         )
         UNUserNotificationCenter.current().add(request) { error in
             if let error {
-                NSLog("AndroidBridge: notification failed: \(error.localizedDescription)")
+                NSLog("AndroidBridge: notification banner failed: \(error.localizedDescription)")
             }
         }
     }
 
-    /// Marks the notification as dismissed on phone without removing it from Mac's panel.
-    @MainActor
+    /// Marks the notification as dismissed on phone without deleting history if panel is open,
+    /// or removes delivered macOS banner.
     func remove(id: String) {
+        guard !id.isEmpty else { return }
+        UNUserNotificationCenter.current()
+            .removeDeliveredNotifications(withIdentifiers: ["phone-\(id.hashValue)", "phone-\(id)"])
         if let idx = entries.firstIndex(where: { $0.id == id }) {
-            entries[idx].dismissedOnPhone = true
+            entries.remove(at: idx)
+            seenKeys.removeValue(forKey: id)
             NotificationsPanel.shared.reloadIfVisible()
         }
     }
 
-    /// Dismisses a notification card from Mac and sends dismiss to Android.
-    @MainActor
+    func sendAction(id: String, action: String, replyText: String = "") {
+        var fields: [String: Any] = ["id": id, "action": action]
+        if !replyText.isEmpty {
+            fields["reply_text"] = replyText
+        }
+        _ = ConnectionManager.shared.send(type: .notifAction, fields: fields)
+        TransferEngine.shared.sendNotificationAction(id: id, action: action, replyText: replyText)
+    }
+
+    /// Dismisses a notification card from Mac and sends dismiss to Android over both transports.
     func dismissFromMac(id: String) {
         entries.removeAll { $0.id == id }
-        ConnectionManager.shared.send(
-            type: .notifAction,
-            fields: ["id": id, "action": "dismiss"]
-        )
+        seenKeys.removeValue(forKey: id)
+        sendAction(id: id, action: "dismiss")
         UNUserNotificationCenter.current()
-            .removeDeliveredNotifications(withIdentifiers: ["phone-\(id)"])
+            .removeDeliveredNotifications(withIdentifiers: ["phone-\(id.hashValue)", "phone-\(id)"])
         NotificationsPanel.shared.reloadIfVisible()
     }
 
-    /// Clears all cards from the Mac panel only.
-    @MainActor
-    func clearAllLocal() {
+    func clearAllLocal(alsoDismissOnPhone: Bool = false) {
         entries.removeAll()
+        seenKeys.removeAll()
+        if alsoDismissOnPhone {
+            sendAction(id: "*", action: "dismiss_all")
+        }
         NotificationsPanel.shared.reloadIfVisible()
+    }
+
+    private static func extractOTP(from text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: "\\b(\\d{4,8})\\b") else { return nil }
+        let lower = text.lowercased()
+        let looksLikeCode = lower.contains("code") || lower.contains("otp") || lower.contains("verification") || lower.contains("passcode") || lower.contains("pin")
+        guard looksLikeCode else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              let codeRange = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[codeRange])
     }
 
     private func iconAttachment(base64: String) -> UNNotificationAttachment? {
@@ -332,274 +433,386 @@ final class NotificationHandler: ObservableObject {
     }
 }
 
-// MARK: - Notifications NSPanel with Two-Finger Trackpad Swipe to Dismiss
+// MARK: - Standard Resizable / Minimizable / Fullscreen Liquid Glass Notifications Window
 
 @MainActor
 final class NotificationsPanel: NSObject {
 
     static let shared = NotificationsPanel()
 
-    private var panel: NSPanel?
-    private let stackView = NSStackView()
-    private let emptyLabel = NSTextField(labelWithString: "No notifications yet")
+    private var window: NSWindow?
 
     private override init() {
         super.init()
     }
 
     func show() {
-        if panel == nil {
-            buildPanel()
+        if window == nil {
+            buildWindow()
         }
-        reloadCards()
-        panel?.orderFrontRegardless()
+        NotificationHandler.shared.requestSyncNow()
+        if let win = window {
+            AppVisibilityCoordinator.shared.present(
+                win,
+                autosaveName: "AndroidBridgeNotificationsWindow",
+                minSize: NSSize(width: 380, height: 440)
+            )
+        }
+    }
+
+    func toggle() {
+        if let win = window, win.isVisible && !win.isMiniaturized {
+            win.close()
+        } else {
+            show()
+        }
     }
 
     func reloadIfVisible() {
-        guard panel?.isVisible == true else { return }
-        reloadCards()
+        // SwiftUI observes `NotificationHandler.shared` reactive @Published properties automatically.
     }
 
-    private func buildPanel() {
-        let p = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 500),
-            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+    private func buildWindow() {
+        let hosting = NSHostingController(rootView: NotificationsCenterView())
+        let win = NSWindow(contentViewController: hosting)
+        win.title = "Notifications"
+        win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = false
+        win.setContentSize(NSSize(width: 440, height: 580))
+        win.minSize = NSSize(width: 380, height: 440)
+        win.collectionBehavior = [.fullScreenPrimary]
+        win.isReleasedWhenClosed = false
+        win.center()
+        AppVisibilityCoordinator.shared.register(
+            win,
+            autosaveName: "AndroidBridgeNotificationsWindow",
+            minSize: NSSize(width: 380, height: 440)
         )
-        p.title = "Notifications"
-        p.isFloatingPanel = true
-        p.level = .floating
-        p.hidesOnDeactivate = false
-        p.center()
-
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 500))
-
-        let titleLbl = NSTextField(labelWithString: "Notifications")
-        titleLbl.font = .systemFont(ofSize: 15, weight: .bold)
-        titleLbl.translatesAutoresizingMaskIntoConstraints = false
-
-        let clearBtn = NSButton(title: "Clear All", target: self, action: #selector(clearAllTapped))
-        clearBtn.bezelStyle = .rounded
-        clearBtn.controlSize = .small
-        clearBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        let header = NSView()
-        header.translatesAutoresizingMaskIntoConstraints = false
-        header.addSubview(titleLbl)
-        header.addSubview(clearBtn)
-
-        stackView.orientation = .vertical
-        stackView.alignment = .leading
-        stackView.spacing = 10
-        stackView.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
-        stackView.translatesAutoresizingMaskIntoConstraints = false
-
-        let docView = FlippedView()
-        docView.translatesAutoresizingMaskIntoConstraints = false
-        docView.addSubview(stackView)
-
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        scroll.documentView = docView
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.font = .systemFont(ofSize: 13)
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        root.addSubview(header)
-        root.addSubview(scroll)
-        root.addSubview(emptyLabel)
-
-        NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: root.topAnchor),
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 42),
-
-            titleLbl.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 14),
-            titleLbl.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-
-            clearBtn.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -14),
-            clearBtn.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-
-            scroll.topAnchor.constraint(equalTo: header.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-
-            docView.widthAnchor.constraint(equalTo: scroll.widthAnchor),
-            stackView.topAnchor.constraint(equalTo: docView.topAnchor),
-            stackView.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
-            stackView.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
-            stackView.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
-
-            emptyLabel.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: root.centerYAnchor),
-        ])
-
-        p.contentView = root
-        panel = p
+        window = win
     }
-
-    @objc private func clearAllTapped() {
-        NotificationHandler.shared.clearAllLocal()
-    }
-
-    private func reloadCards() {
-        stackView.arrangedSubviews.forEach { view in
-            stackView.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-
-        let entries = NotificationHandler.shared.entries
-        emptyLabel.isHidden = !entries.isEmpty
-
-        for entry in entries {
-            let card = NotificationCardView(entry: entry) { id in
-                NotificationHandler.shared.dismissFromMac(id: id)
-            } onAction: { id, actionTitle in
-                ConnectionManager.shared.send(
-                    type: .notifAction,
-                    fields: ["id": id, "action": actionTitle, "text": ""]
-                )
-            }
-            stackView.addArrangedSubview(card)
-            card.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -24).isActive = true
-        }
-    }
-}
-
-private final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
 }
 
 @MainActor
-private final class NotificationCardView: NSView {
-    private let entry: NotificationEntry
-    private let onDismiss: (String) -> Void
-    private let onAction: (String, String) -> Void
-    private var dismissed = false
-    private var accumulatedDeltaX: CGFloat = 0
+private final class NotificationsCenterUIState: ObservableObject {
+    @Published var searchText: String = ""
+    @Published var replyingID: String?
+    @Published var replyDraft: String = ""
+    @Published var copiedOTPForID: String?
+}
 
-    init(
-        entry: NotificationEntry,
-        onDismiss: @escaping (String) -> Void,
-        onAction: @escaping (String, String) -> Void
-    ) {
-        self.entry = entry
-        self.onDismiss = onDismiss
-        self.onAction = onAction
-        super.init(frame: .zero)
-        setupUI()
-    }
+@MainActor
+private struct NotificationsCenterView: View {
+    @ObservedObject private var store = NotificationHandler.shared
+    @ObservedObject private var connection = ConnectionManager.shared
+    @StateObject private var ui = NotificationsCenterUIState()
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    private func setupUI() {
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-        layer?.cornerRadius = 10
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
-        translatesAutoresizingMaskIntoConstraints = false
-
-        let iconView = NSImageView()
-        iconView.image = entry.appIcon ?? NSImage(systemSymbolName: "bell.fill", accessibilityDescription: "Notification")
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.wantsLayer = true
-        iconView.layer?.cornerRadius = 6
-        iconView.layer?.masksToBounds = true
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-
-        let formatter = DateFormatter()
-        formatter.timeStyle = .short
-        let appLineText = entry.dismissedOnPhone
-            ? "\(entry.app) · \(formatter.string(from: entry.timestamp)) · cleared on phone"
-            : "\(entry.app) · \(formatter.string(from: entry.timestamp))"
-
-        let appLabel = NSTextField(labelWithString: appLineText)
-        appLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        appLabel.textColor = .secondaryLabelColor
-        appLabel.lineBreakMode = .byTruncatingTail
-
-        let titleLabel = NSTextField(labelWithString: entry.title.isEmpty ? entry.app : entry.title)
-        titleLabel.font = .systemFont(ofSize: 13, weight: .bold)
-        titleLabel.lineBreakMode = .byTruncatingTail
-
-        let bodyLabel = NSTextField(wrappingLabelWithString: entry.body)
-        bodyLabel.font = .systemFont(ofSize: 12)
-        bodyLabel.textColor = .secondaryLabelColor
-        bodyLabel.maximumNumberOfLines = 2
-        bodyLabel.lineBreakMode = .byTruncatingTail
-
-        let textStack = NSStackView(views: [appLabel, titleLabel, bodyLabel])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-        textStack.translatesAutoresizingMaskIntoConstraints = false
-
-        if !entry.actions.isEmpty {
-            let btnRow = NSStackView()
-            btnRow.orientation = .horizontal
-            btnRow.spacing = 6
-            for act in entry.actions.prefix(3) {
-                let btn = NSButton(title: act, target: self, action: #selector(actionButtonTapped(_:)))
-                btn.bezelStyle = .rounded
-                btn.controlSize = .mini
-                btnRow.addArrangedSubview(btn)
-            }
-            textStack.addArrangedSubview(btnRow)
+    private var filteredEntries: [NotificationEntry] {
+        let q = ui.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return store.entries }
+        return store.entries.filter {
+            $0.app.localizedCaseInsensitiveContains(q) ||
+                $0.title.localizedCaseInsensitiveContains(q) ||
+                $0.body.localizedCaseInsensitiveContains(q)
         }
-
-        addSubview(iconView)
-        addSubview(textStack)
-
-        NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            iconView.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            iconView.widthAnchor.constraint(equalToConstant: 32),
-            iconView.heightAnchor.constraint(equalToConstant: 32),
-
-            textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
-            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            textStack.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            textStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-        ])
     }
 
-    @objc private func actionButtonTapped(_ sender: NSButton) {
-        onAction(entry.id, sender.title)
-    }
-
-    /// Two-finger trackpad swipe left (`deltaX > 30`): slide card out right and dismiss on Android.
-    override func scrollWheel(with event: NSEvent) {
-        guard !dismissed else { return }
-        let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.deltaX * 10
-        if dx > 0 {
-            accumulatedDeltaX += dx
-            if accumulatedDeltaX > 30 {
-                dismissed = true
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.22
-                    self.animator().frame.origin.x += self.bounds.width + 40
-                    self.animator().alphaValue = 0
-                }, completionHandler: { [weak self] in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        self.onDismiss(self.entry.id)
+    var body: some View {
+        LiquidGlassContainer {
+            VStack(spacing: 12) {
+                headerBar
+                if !store.phoneAccessGranted {
+                    permissionBanner
+                }
+                searchBar
+                if filteredEntries.isEmpty {
+                    emptyState
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(filteredEntries) { entry in
+                                notificationCard(entry)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 16)
                     }
-                })
-                return
+                }
             }
-        } else if event.phase == .ended || event.phase == .cancelled {
-            accumulatedDeltaX = 0
+            .padding(.top, 8)
+            .frame(minWidth: 380, minHeight: 440)
+            .abLiquidGlassWindow()
         }
-        super.scrollWheel(with: event)
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "bell.badge.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            Text("Phone Notifications")
+                .font(.system(size: 15, weight: .semibold))
+            if !store.entries.isEmpty {
+                Text("\(store.entries.count)")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .accentColor.opacity(0.45))
+            }
+            Spacer()
+            Button {
+                store.requestSyncNow()
+            } label: {
+                Label("Sync", systemImage: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+            }
+            .buttonStyle(.plain)
+            .help("Sync active notifications from phone")
+
+            if !store.entries.isEmpty {
+                Button {
+                    store.clearAllLocal(alsoDismissOnPhone: true)
+                } label: {
+                    Text("Clear All")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private var permissionBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Notification Access Needed on Phone")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("Enable AndroidBridge in Android Notification Access to mirror active & incoming alerts.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Open Phone Settings") {
+                store.openPhoneNotificationSettings()
+            }
+            .controlSize(.small)
+        }
+        .abLiquidGlassCard(cornerRadius: 12, padding: 10, tint: .orange.opacity(0.22))
+        .padding(.horizontal, 14)
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            TextField("Filter by app, sender, or message…", text: $ui.searchText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+            if !ui.searchText.isEmpty {
+                Button {
+                    ui.searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .abLiquidGlass(cornerRadius: 10)
+        .padding(.horizontal, 14)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            Image(systemName: "bell.slash")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(.secondary)
+            Text(ui.searchText.isEmpty ? "All caught up" : "No matching notifications")
+                .font(.system(size: 14, weight: .semibold))
+            Text(
+                TransferEngine.shared.hasActiveDevice || isWifiConnected
+                    ? "Active phone notifications sync here automatically."
+                    : "Waiting for paired phone over Wi-Fi or USB…"
+            )
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            Button("Sync Active Notifications") {
+                store.requestSyncNow()
+            }
+            .controlSize(.small)
+            .padding(.top, 4)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    private func notificationCard(_ entry: NotificationEntry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                if let icon = entry.appIcon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    Image(systemName: "app.badge.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 34, height: 34)
+                        .abLiquidGlass(cornerRadius: 8)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(entry.app)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(Self.relativeTime(entry.timestamp))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        Button {
+                            store.dismissFromMac(id: entry.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss on Mac and Phone")
+                    }
+
+                    if !entry.title.isEmpty {
+                        Text(entry.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(2)
+                    }
+                    if !entry.body.isEmpty {
+                        Text(entry.body)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                if let otp = entry.otp {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(otp, forType: .string)
+                        ui.copiedOTPForID = entry.id
+                    } label: {
+                        Label(ui.copiedOTPForID == entry.id ? "Copied \(otp)" : "Copy \(otp)", systemImage: "key.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .green.opacity(0.45), interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    store.sendAction(id: entry.id, action: "open")
+                } label: {
+                    Text("Open")
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                }
+                .buttonStyle(.plain)
+
+                if entry.hasReply {
+                    Button {
+                        if ui.replyingID == entry.id {
+                            ui.replyingID = nil
+                        } else {
+                            ui.replyingID = entry.id
+                            ui.replyDraft = ""
+                        }
+                    } label: {
+                        Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(entry.actions.filter { !$0.localizedCaseInsensitiveContains("reply") }.prefix(2), id: \.self) { act in
+                    Button {
+                        store.sendAction(id: entry.id, action: act)
+                    } label: {
+                        Text(act)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+
+            if ui.replyingID == entry.id {
+                HStack(spacing: 8) {
+                    TextField("Reply on phone…", text: $ui.replyDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                        .onSubmit {
+                            submitReply(for: entry.id)
+                        }
+                    Button("Send") {
+                        submitReply(for: entry.id)
+                    }
+                    .controlSize(.small)
+                    .disabled(ui.replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .abLiquidGlassCard(cornerRadius: 14, padding: 12)
+    }
+
+    private func submitReply(for id: String) {
+        let trimmed = ui.replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.sendAction(id: id, action: "reply", replyText: trimmed)
+        ui.replyDraft = ""
+        ui.replyingID = nil
+    }
+
+    private var isWifiConnected: Bool {
+        if case .connected = connection.state { return true }
+        return false
+    }
+
+    private static func relativeTime(_ date: Date) -> String {
+        let delta = max(0, Int(Date().timeIntervalSince(date)))
+        if delta < 60 { return "now" }
+        if delta < 3600 { return "\(delta / 60)m" }
+        if delta < 86_400 { return "\(delta / 3600)h" }
+        return "\(delta / 86_400)d"
     }
 }

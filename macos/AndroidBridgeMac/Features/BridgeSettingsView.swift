@@ -47,8 +47,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         BridgeSettingsStore.shared.refreshPermissions()
 
         if let existing = window {
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
+            AppVisibilityCoordinator.shared.present(
+                existing,
+                autosaveName: "AndroidBridgeSettingsWindow",
+                minSize: NSSize(width: 680, height: 460)
+            )
             return
         }
 
@@ -57,6 +60,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let win = NSWindow(contentViewController: hosting)
         win.title = "AndroidBridge Settings"
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        win.collectionBehavior = [.fullScreenPrimary]
         win.titlebarAppearsTransparent = true
         win.setContentSize(NSSize(width: 780, height: 540))
         win.minSize = NSSize(width: 680, height: 460)
@@ -65,8 +69,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.delegate = self
 
         self.window = win
-        NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
+        AppVisibilityCoordinator.shared.present(
+            win,
+            autosaveName: "AndroidBridgeSettingsWindow",
+            minSize: NSSize(width: 680, height: 460)
+        )
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -107,6 +114,7 @@ struct BridgeSettingsView: View {
                     .padding(22)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .abLiquidGlassWindow()
 
                 if !settings.statusBanner.isEmpty {
                     Divider()
@@ -422,9 +430,19 @@ struct BridgeSettingsView: View {
                     HStack {
                         Text("Accessibility (Drag dead-zone & window tracking)")
                         Spacer()
-                        Text(settings.accessibilityGranted ? "Granted" : "Missing")
+                        Text(settings.accessibilityGranted ? "Granted" : "Not Granted")
                             .foregroundStyle(settings.accessibilityGranted ? .green : .orange)
-                        Button("Open") { settings.openAccessibilitySettings() }
+                        Button(settings.accessibilityGranted ? "Open" : "Grant…") { settings.openAccessibilitySettings() }
+                    }
+                    HStack {
+                        Text("Phone Notification Listener Access")
+                        Spacer()
+                        Text(NotificationHandler.shared.phoneAccessGranted ? "Granted" : "Missing on Phone")
+                            .foregroundStyle(NotificationHandler.shared.phoneAccessGranted ? .green : .orange)
+                        Button("Sync Now") { NotificationHandler.shared.requestSyncNow() }
+                        if !NotificationHandler.shared.phoneAccessGranted {
+                            Button("Open Phone Settings") { NotificationHandler.shared.openPhoneNotificationSettings() }
+                        }
                     }
                     HStack {
                         Text("Login Item (Start at login)")

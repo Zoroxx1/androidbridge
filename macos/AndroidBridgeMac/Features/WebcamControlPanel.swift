@@ -2,20 +2,47 @@ import AppKit
 import AVFoundation
 import Foundation
 
-/// 280pt-wide floating NSPanel for controlling Phone as Webcam (Prompt 14):
-/// - Live 16:9 preview + LIVE/PAUSED badge
-/// - OBS detection status + "Get OBS" button
-/// - Always-visible 4-step OBS Virtual Camera setup guide
-/// - Full-width teal "Open Feed Window" button
-/// - Camera selector, quality selector, torch, mic, 200ms-debounced zoom slider
-/// - Full-width red "Stop Webcam" button
+/// Host view keeping `AVSampleBufferDisplayLayer` 100% crisp on a pure black backing layer
+/// (zero blur or Liquid Glass over video!) while resizing fluidly with the window.
+private final class WebcamPreviewHostView: NSView {
+    let videoLayer: AVSampleBufferDisplayLayer
+    var rotationDegrees: Int = 0
+
+    init(videoLayer: AVSampleBufferDisplayLayer) {
+        self.videoLayer = videoLayer
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        videoLayer.videoGravity = .resizeAspect
+        layer?.addSublayer(videoLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let radians = -CGFloat(rotationDegrees) * .pi / 180.0
+        videoLayer.transform = CATransform3DMakeRotation(radians, 0, 0, 1)
+        videoLayer.frame = bounds
+        CATransaction.commit()
+    }
+}
+
+/// Standard resizable / minimizable / fullscreen `NSWindow` for Phone as Webcam:
+/// - Crisp, unblurred 16:9+ live preview (`AVSampleBufferDisplayLayer` on pure black)
+/// - Liquid Glass controls card underneath (Camera, Quality, Torch, Mic, Zoom, OBS status, Open Feed, Stop)
 @MainActor
 final class WebcamControlPanel: NSObject {
 
     static let shared = WebcamControlPanel()
 
-    private var panel: NSPanel?
-    private let previewContainer = NSView()
+    private var panel: NSWindow?
+    private lazy var previewContainer = WebcamPreviewHostView(videoLayer: displayLayer)
     private let displayLayer = AVSampleBufferDisplayLayer()
     private let liveBadge = NSTextField(labelWithString: " ● LIVE ")
     private let cameraSegment = NSSegmentedControl()
@@ -49,8 +76,13 @@ final class WebcamControlPanel: NSObject {
         }
         WebcamReceiver.shared.previewLayer = displayLayer
         syncFromReceiver()
-        NSApp.activate(ignoringOtherApps: true)
-        panel?.makeKeyAndOrderFront(nil)
+        if let win = panel {
+            AppVisibilityCoordinator.shared.present(
+                win,
+                autosaveName: "AndroidBridgeWebcamControlWindow",
+                minSize: NSSize(width: 360, height: 540)
+            )
+        }
 
         if !WebcamReceiver.shared.isStreaming {
             WebcamReceiver.shared.startWebcam()
@@ -58,12 +90,9 @@ final class WebcamControlPanel: NSObject {
     }
 
     func applyPreviewRotation(degrees: Int) {
-        let radians = -CGFloat(degrees) * .pi / 180.0
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        displayLayer.transform = CATransform3DMakeRotation(radians, 0, 0, 1)
-        displayLayer.frame = previewContainer.bounds
-        CATransaction.commit()
+        previewContainer.rotationDegrees = degrees
+        previewContainer.needsLayout = true
+        previewContainer.layoutSubtreeIfNeeded()
     }
 
     func syncFromReceiver() {
@@ -83,7 +112,6 @@ final class WebcamControlPanel: NSObject {
             liveBadge.isHidden = true
         }
 
-        // Camera selector segments
         let cams = rx.cameras
         if !cams.isEmpty {
             cameraSegment.segmentCount = cams.count
@@ -110,7 +138,6 @@ final class WebcamControlPanel: NSObject {
         zoomSlider.isEnabled = rx.isStreaming
         updateTorchTint()
 
-        // OBS Virtual Camera status check
         if rx.isOBSInstalled {
             obsStatusLabel.stringValue = "✓ OBS detected — Virtual Camera ready"
             obsStatusLabel.textColor = .systemGreen
@@ -126,55 +153,44 @@ final class WebcamControlPanel: NSObject {
     }
 
     private func buildPanel() {
-        let p = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 280, height: 615),
-            styleMask: [.titled, .closable, .miniaturizable, .nonactivatingPanel],
+        let initialRect = NSRect(x: 0, y: 0, width: 420, height: 640)
+        let win = NSWindow(
+            contentRect: initialRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        p.title = "AndroidBridge Webcam"
-        p.isFloatingPanel = true
-        p.level = .floating
-        p.hidesOnDeactivate = false
-        p.center()
+        win.title = "AndroidBridge Webcam"
+        win.titlebarAppearsTransparent = true
+        win.minSize = NSSize(width: 360, height: 540)
+        win.collectionBehavior = [.fullScreenPrimary]
+        win.isReleasedWhenClosed = false
+        win.center()
 
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 10
-        root.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 12, right: 10)
-        root.translatesAutoresizingMaskIntoConstraints = false
+        let contentHost = NSView(frame: initialRect)
+        contentHost.autoresizingMask = [.width, .height]
 
-        // TOP: 260x146 16:9 preview + LIVE/PAUSED badge
-        previewContainer.wantsLayer = true
-        previewContainer.layer?.backgroundColor = NSColor.black.cgColor
-        previewContainer.layer?.cornerRadius = 8
-        previewContainer.layer?.masksToBounds = true
+        // 1. Crisp, unblurred black video preview container (expands flexibly on resize/fullscreen)
         previewContainer.translatesAutoresizingMaskIntoConstraints = false
-
-        displayLayer.frame = NSRect(x: 0, y: 0, width: 260, height: 146)
-        displayLayer.videoGravity = .resizeAspectFill
-        previewContainer.layer?.addSublayer(displayLayer)
 
         liveBadge.font = .systemFont(ofSize: 10, weight: .bold)
         liveBadge.textColor = .white
         liveBadge.wantsLayer = true
         liveBadge.layer?.backgroundColor = NSColor.systemRed.cgColor
-        liveBadge.layer?.cornerRadius = 4
+        liveBadge.layer?.cornerRadius = 5
         liveBadge.layer?.masksToBounds = true
         liveBadge.isHidden = true
         liveBadge.translatesAutoresizingMaskIntoConstraints = false
         previewContainer.addSubview(liveBadge)
 
-        NSLayoutConstraint.activate([
-            previewContainer.widthAnchor.constraint(equalToConstant: 260),
-            previewContainer.heightAnchor.constraint(equalToConstant: 146),
-            liveBadge.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 8),
-            liveBadge.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 8),
-        ])
-        root.addArrangedSubview(previewContainer)
+        // 2. Controls stack inside a Liquid Glass card (strictly below video, never overlapping video)
+        let controlsInner = NSView(frame: .zero)
+        let controlsStack = NSStackView()
+        controlsStack.orientation = .vertical
+        controlsStack.alignment = .width
+        controlsStack.spacing = 10
+        controlsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        // OPEN FEED WINDOW BUTTON (Full-width teal)
         let openFeedBtn = NSButton(title: "Open Feed Window", target: self, action: #selector(openFeedTapped))
         openFeedBtn.bezelStyle = .rounded
         openFeedBtn.contentTintColor = .white
@@ -182,28 +198,22 @@ final class WebcamControlPanel: NSObject {
         openFeedBtn.layer?.backgroundColor = NSColor(srgbRed: 0.0, green: 0.537, blue: 0.482, alpha: 1).cgColor
         openFeedBtn.layer?.cornerRadius = 8
         openFeedBtn.font = .systemFont(ofSize: 13, weight: .bold)
-        root.addArrangedSubview(openFeedBtn)
-        openFeedBtn.widthAnchor.constraint(equalToConstant: 260).isActive = true
         openFeedBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        controlsStack.addArrangedSubview(openFeedBtn)
 
-        // CAMERA SELECTOR
         cameraSegment.trackingMode = .selectOne
         cameraSegment.target = self
         cameraSegment.action = #selector(cameraChanged)
         cameraSegment.segmentStyle = .rounded
-        root.addArrangedSubview(cameraSegment)
-        cameraSegment.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        controlsStack.addArrangedSubview(cameraSegment)
 
-        // QUALITY SELECTOR
         qualitySegment.target = self
         qualitySegment.action = #selector(qualityChanged)
         qualitySegment.segmentStyle = .rounded
         let savedQuality = UserDefaults.standard.string(forKey: "webcam_quality") ?? "hd"
         qualitySegment.selectedSegment = savedQuality == "performance" ? 0 : (savedQuality == "fhd" ? 2 : 1)
-        root.addArrangedSubview(qualitySegment)
-        qualitySegment.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        controlsStack.addArrangedSubview(qualitySegment)
 
-        // CONTROLS ROW (Torch, Mic)
         torchButton.bezelStyle = .rounded
         torchButton.target = self
         torchButton.action = #selector(torchTapped)
@@ -217,22 +227,20 @@ final class WebcamControlPanel: NSObject {
         toggleRow.orientation = .horizontal
         toggleRow.spacing = 8
         toggleRow.distribution = .fillEqually
-        root.addArrangedSubview(toggleRow)
-        toggleRow.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        controlsStack.addArrangedSubview(toggleRow)
 
-        // ZOOM SLIDER
         zoomSlider.isContinuous = true
         zoomSlider.target = self
         zoomSlider.action = #selector(zoomChanged)
         zoomValueLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
         zoomValueLabel.textColor = .secondaryLabelColor
-        let zoomRow = NSStackView(views: [NSTextField(labelWithString: "Zoom"), zoomSlider, zoomValueLabel])
+        let zoomTitle = NSTextField(labelWithString: "Zoom")
+        zoomTitle.font = .systemFont(ofSize: 12, weight: .medium)
+        let zoomRow = NSStackView(views: [zoomTitle, zoomSlider, zoomValueLabel])
         zoomRow.orientation = .horizontal
-        zoomRow.spacing = 6
-        root.addArrangedSubview(zoomRow)
-        zoomRow.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        zoomRow.spacing = 8
+        controlsStack.addArrangedSubview(zoomRow)
 
-        // OBS STATUS LINE + GET OBS BUTTON
         obsStatusLabel.font = .systemFont(ofSize: 11, weight: .medium)
         obsStatusLabel.lineBreakMode = .byWordWrapping
         obsStatusLabel.maximumNumberOfLines = 2
@@ -243,23 +251,17 @@ final class WebcamControlPanel: NSObject {
         let obsRow = NSStackView(views: [obsStatusLabel, getOBSButton])
         obsRow.orientation = .horizontal
         obsRow.spacing = 6
-        root.addArrangedSubview(obsRow)
-        obsRow.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        controlsStack.addArrangedSubview(obsRow)
 
-        // ERROR BANNER
         errorLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         errorLabel.textColor = .systemOrange
         errorLabel.isHidden = true
-        root.addArrangedSubview(errorLabel)
-        errorLabel.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        controlsStack.addArrangedSubview(errorLabel)
 
-        // ALWAYS-VISIBLE 4-STEP HOW TO USE GUIDE
-        howToBox.font = .systemFont(ofSize: 10.5)
+        howToBox.font = .systemFont(ofSize: 11)
         howToBox.textColor = .secondaryLabelColor
-        root.addArrangedSubview(howToBox)
-        howToBox.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        controlsStack.addArrangedSubview(howToBox)
 
-        // STOP WEBCAM BUTTON (Full-width red)
         let stopBtn = NSButton(title: "Stop Webcam", target: self, action: #selector(stopTapped))
         stopBtn.bezelStyle = .rounded
         stopBtn.contentTintColor = .white
@@ -267,84 +269,129 @@ final class WebcamControlPanel: NSObject {
         stopBtn.layer?.backgroundColor = NSColor(srgbRed: 0.78, green: 0.16, blue: 0.16, alpha: 1).cgColor
         stopBtn.layer?.cornerRadius = 8
         stopBtn.font = .systemFont(ofSize: 13, weight: .bold)
-        root.addArrangedSubview(stopBtn)
-        stopBtn.widthAnchor.constraint(equalToConstant: 260).isActive = true
         stopBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        controlsStack.addArrangedSubview(stopBtn)
 
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 615))
-        container.addSubview(root)
+        controlsInner.addSubview(controlsStack)
         NSLayoutConstraint.activate([
-            root.topAnchor.constraint(equalTo: container.topAnchor),
-            root.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            controlsStack.topAnchor.constraint(equalTo: controlsInner.topAnchor, constant: 14),
+            controlsStack.leadingAnchor.constraint(equalTo: controlsInner.leadingAnchor, constant: 14),
+            controlsStack.trailingAnchor.constraint(equalTo: controlsInner.trailingAnchor, constant: -14),
+            controlsStack.bottomAnchor.constraint(equalTo: controlsInner.bottomAnchor, constant: -14),
         ])
 
-        p.contentView = container
-        panel = p
+        let glassControlsCard = LiquidGlassAppKit.makeGlassContainer(
+            frame: .zero,
+            cornerRadius: 14,
+            contentView: controlsInner
+        )
+        glassControlsCard.translatesAutoresizingMaskIntoConstraints = false
+
+        contentHost.addSubview(previewContainer)
+        contentHost.addSubview(glassControlsCard)
+
+        NSLayoutConstraint.activate([
+            liveBadge.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 10),
+            liveBadge.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 10),
+
+            previewContainer.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 12),
+            previewContainer.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
+            previewContainer.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -14),
+            previewContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
+
+            glassControlsCard.topAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: 12),
+            glassControlsCard.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
+            glassControlsCard.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -14),
+            glassControlsCard.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor, constant: -14),
+        ])
+
+        win.contentView = LiquidGlassAppKit.makeWindowBackground(frame: initialRect, contentView: contentHost)
+        AppVisibilityCoordinator.shared.register(
+            win,
+            autosaveName: "AndroidBridgeWebcamControlWindow",
+            minSize: NSSize(width: 360, height: 540)
+        )
+        panel = win
     }
 
     private func updateTorchTint() {
         torchButton.contentTintColor = torchActive ? .systemYellow : nil
     }
 
-    @objc private func openFeedTapped() {
-        WebcamFeedWindow.shared.show()
-    }
-
-    @objc private func cameraChanged() {
-        let idx = cameraSegment.selectedSegment
-        let cams = WebcamReceiver.shared.cameras
-        guard idx >= 0, idx < cams.count else { return }
-        torchActive = false
-        updateTorchTint()
-        WebcamReceiver.shared.selectCamera(id: cams[idx].id)
-        syncFromReceiver()
-        WebcamFeedWindow.shared.syncFromReceiver()
-    }
-
-    @objc private func qualityChanged() {
-        let mode: String
-        switch qualitySegment.selectedSegment {
-        case 0: mode = "performance"
-        case 2: mode = "fhd"
-        default: mode = "hd"
+    @objc nonisolated private func openFeedTapped() {
+        MainActor.assumeIsolated {
+            WebcamFeedWindow.shared.show()
         }
-        WebcamReceiver.shared.setQuality(mode: mode)
     }
 
-    @objc private func torchTapped() {
-        torchActive.toggle()
-        updateTorchTint()
-        WebcamReceiver.shared.setTorch(enabled: torchActive)
+    @objc nonisolated private func cameraChanged() {
+        MainActor.assumeIsolated {
+            let idx = cameraSegment.selectedSegment
+            let cams = WebcamReceiver.shared.cameras
+            guard idx >= 0, idx < cams.count else { return }
+            torchActive = false
+            updateTorchTint()
+            WebcamReceiver.shared.selectCamera(id: cams[idx].id)
+            syncFromReceiver()
+            WebcamFeedWindow.shared.syncFromReceiver()
+        }
     }
 
-    @objc private func micTapped() {
-        micActive.toggle()
-        micButton.title = micActive ? "🎤 Mic" : "🔇 Muted"
-        micButton.contentTintColor = micActive ? .systemGreen : .systemOrange
-        WebcamReceiver.shared.setMic(enabled: micActive)
+    @objc nonisolated private func qualityChanged() {
+        MainActor.assumeIsolated {
+            let mode: String
+            switch qualitySegment.selectedSegment {
+            case 0: mode = "performance"
+            case 2: mode = "fhd"
+            default: mode = "hd"
+            }
+            WebcamReceiver.shared.setQuality(mode: mode)
+        }
     }
 
-    @objc private func zoomChanged() {
-        let val = zoomSlider.doubleValue
-        zoomValueLabel.stringValue = String(format: "%.1fx", val)
-        zoomDebounceTimer?.invalidate()
-        zoomDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { _ in
-            Task { @MainActor in
-                WebcamReceiver.shared.setZoom(level: val)
+    @objc nonisolated private func torchTapped() {
+        MainActor.assumeIsolated {
+            torchActive.toggle()
+            updateTorchTint()
+            WebcamReceiver.shared.setTorch(enabled: torchActive)
+        }
+    }
+
+    @objc nonisolated private func micTapped() {
+        MainActor.assumeIsolated {
+            micActive.toggle()
+            micButton.title = micActive ? "🎤 Mic" : "🔇 Muted"
+            micButton.contentTintColor = micActive ? .systemGreen : .systemOrange
+            WebcamReceiver.shared.setMic(enabled: micActive)
+        }
+    }
+
+    @objc nonisolated private func zoomChanged() {
+        MainActor.assumeIsolated {
+            let val = zoomSlider.doubleValue
+            zoomValueLabel.stringValue = String(format: "%.1fx", val)
+            zoomDebounceTimer?.invalidate()
+            zoomDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { _ in
+                Task { @MainActor in
+                    WebcamReceiver.shared.setZoom(level: val)
+                }
             }
         }
     }
 
-    @objc private func getOBSTapped() {
-        if let url = URL(string: "https://obsproject.com") {
-            NSWorkspace.shared.open(url)
+    @objc nonisolated private func getOBSTapped() {
+        MainActor.assumeIsolated {
+            if let url = URL(string: "https://obsproject.com") {
+                NSWorkspace.shared.open(url)
+            }
         }
     }
 
-    @objc private func stopTapped() {
-        WebcamReceiver.shared.stopWebcam()
-        WebcamFeedWindow.shared.closeWindow()
-        panel?.orderOut(nil)
+    @objc nonisolated private func stopTapped() {
+        MainActor.assumeIsolated {
+            WebcamReceiver.shared.stopWebcam()
+            WebcamFeedWindow.shared.closeWindow()
+            panel?.close()
+        }
     }
 }

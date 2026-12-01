@@ -14,6 +14,7 @@ enum PacketType: String {
     case incomingCall = "incoming_call"
     case notification
     case notifRemoved = "notif_removed"
+    case notifStatus = "notif_status"
     case clipboard
     case fileStart = "file_start"
     case fileEnd = "file_end"
@@ -55,6 +56,8 @@ enum PacketType: String {
     case callAction = "call_action"
     case dialOut = "dial_out"
     case notifAction = "notif_action"
+    case syncNotifications = "sync_notifications"
+    case openNotifSettings = "open_notif_settings"
     case input
     case mirrorControl = "mirror_control"
     case mirrorStart = "mirror_start"

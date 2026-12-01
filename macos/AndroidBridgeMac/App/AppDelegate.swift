@@ -69,8 +69,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    @objc func openSettingsWindow() {
-        SettingsWindowController.shared.show()
+    @objc nonisolated func openSettingsWindow() {
+        MainActor.assumeIsolated {
+            SettingsWindowController.shared.show()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if AppVisibilityCoordinator.shared.restoreMinimizedWindowsIfNeeded() {
+            return false
+        }
+        return true
     }
 
     func setGlobalHotKeyEnabled(_ enabled: Bool) {

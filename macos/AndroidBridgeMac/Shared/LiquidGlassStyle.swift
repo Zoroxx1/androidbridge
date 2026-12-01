@@ -1,12 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// Native macOS 26+ Liquid Glass surface helper (Stage 5).
+/// Native macOS 26+ Tahoe Liquid Glass surface & window lifecycle system.
 ///
 /// - Uses native SwiftUI `.glassEffect` / `GlassEffectContainer` and AppKit `NSGlassEffectView` on macOS 26+.
 /// - Automatically respects macOS Accessibility settings (`Reduce Transparency` and `Increase Contrast`).
-/// - Gracefully falls back to `.ultraThinMaterial` / `NSVisualEffectView` on macOS 13–25.
-/// - NEVER applied over live mirrored video (`MirrorView`, `scrcpy` video, or `WebcamFeedWindow`).
+/// - Gracefully falls back to `.ultraThinMaterial` / `NSVisualEffectView` on macOS 15.
+/// - STRICT VIDEO INVARIANT: Never applied over live mirrored phone video (`scrcpy` / `MirrorView`)
+///   or live webcam preview layers (`AVSampleBufferDisplayLayer`).
 struct LiquidGlassSurfaceModifier: ViewModifier {
     let cornerRadius: CGFloat
     let isCapsule: Bool
@@ -31,7 +32,7 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
             }
         } else if #available(macOS 26.0, *) {
             let baseGlass: Glass = {
-                var g = Glass.regular
+                var g = interactive ? Glass.regular.interactive() : Glass.regular
                 if let tint { g = g.tint(tint) }
                 return g
             }()
@@ -46,21 +47,35 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
             }
         } else {
             if isCapsule {
-                content.background(
-                    ZStack {
-                        Capsule().fill(.ultraThinMaterial)
-                        if let tint { Capsule().fill(tint.opacity(0.32)) }
-                    }
-                )
-            } else {
-                content.background(
-                    ZStack {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(.ultraThinMaterial)
-                        if let tint {
-                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(tint.opacity(0.32))
+                content
+                    .background(
+                        ZStack {
+                            Capsule().fill(.ultraThinMaterial)
+                            if let tint { Capsule().fill(tint.opacity(0.28)) }
                         }
-                    }
-                )
+                    )
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
+            } else {
+                content
+                    .background(
+                        ZStack {
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(.ultraThinMaterial)
+                            if let tint {
+                                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(tint.opacity(0.28))
+                            }
+                        }
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.28), Color.white.opacity(0.08)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.75
+                            )
+                    )
             }
         }
     }
@@ -86,6 +101,46 @@ struct LiquidGlassContainer<Content: View>: View {
     }
 }
 
+/// Translucent behind-window vibrancy backdrop for SwiftUI standard windows (Settings, Messages, Notifications).
+private struct LiquidGlassWindowVisualEffect: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .underWindowBackground
+        v.blendingMode = .behindWindow
+        v.state = .followsWindowActiveState
+        return v
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+struct LiquidGlassWindowBackdropModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background(Color(nsColor: .windowBackgroundColor))
+        } else {
+            content.background(
+                ZStack {
+                    LiquidGlassWindowVisualEffect()
+                        .ignoresSafeArea()
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.05),
+                            Color.accentColor.opacity(0.03),
+                            Color.clear,
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .ignoresSafeArea()
+                }
+            )
+        }
+    }
+}
+
 extension View {
     func abLiquidGlass(
         cornerRadius: CGFloat = 12,
@@ -100,13 +155,23 @@ extension View {
             interactive: interactive
         ))
     }
+
+    func abLiquidGlassCard(cornerRadius: CGFloat = 14, padding: CGFloat = 12, tint: Color? = nil) -> some View {
+        self
+            .padding(padding)
+            .abLiquidGlass(cornerRadius: cornerRadius, tint: tint, interactive: false)
+    }
+
+    func abLiquidGlassWindow() -> some View {
+        modifier(LiquidGlassWindowBackdropModifier())
+    }
 }
 
 @MainActor
 enum LiquidGlassAppKit {
-    /// Wraps `innerContent` inside a native `NSGlassEffectView` (via `.contentView`) on macOS 26+
-    /// when transparency is allowed, an opaque high-contrast view when Reduce Transparency /
-    /// Increase Contrast is active, or an `NSVisualEffectView` on macOS 13–25.
+    /// Wraps `innerContent` inside a native `NSGlassEffectView` on macOS 26+ when transparency is allowed,
+    /// an opaque high-contrast view when Reduce Transparency / Increase Contrast is active, or an
+    /// `NSVisualEffectView` on macOS 15.
     static func makeGlassContainer(frame: NSRect, cornerRadius: CGFloat, contentView innerContent: NSView? = nil) -> NSView {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
             || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
@@ -144,6 +209,8 @@ enum LiquidGlassAppKit {
         vev.wantsLayer = true
         vev.layer?.cornerRadius = cornerRadius
         vev.layer?.masksToBounds = true
+        vev.layer?.borderWidth = 0.75
+        vev.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         vev.autoresizingMask = [.width, .height]
         if let innerContent {
             innerContent.frame = vev.bounds
@@ -151,5 +218,129 @@ enum LiquidGlassAppKit {
             vev.addSubview(innerContent)
         }
         return vev
+    }
+
+    /// Creates a standard behind-window Liquid Glass vibrancy backdrop for AppKit `NSWindow`s
+    /// (never used over live video surfaces).
+    static func makeWindowBackground(frame: NSRect, contentView innerContent: NSView? = nil) -> NSView {
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        if reduce {
+            let plain = NSView(frame: frame)
+            plain.wantsLayer = true
+            plain.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            plain.autoresizingMask = [.width, .height]
+            if let innerContent {
+                innerContent.frame = plain.bounds
+                innerContent.autoresizingMask = [.width, .height]
+                plain.addSubview(innerContent)
+            }
+            return plain
+        }
+        let vev = NSVisualEffectView(frame: frame)
+        vev.material = .underWindowBackground
+        vev.blendingMode = .behindWindow
+        vev.state = .followsWindowActiveState
+        vev.autoresizingMask = [.width, .height]
+        if let innerContent {
+            innerContent.frame = vev.bounds
+            innerContent.autoresizingMask = [.width, .height]
+            vev.addSubview(innerContent)
+        }
+        return vev
+    }
+}
+
+/// Coordinates `LSUIElement` (`.accessory` <-> `.regular`) activation policy across all standard
+/// `NSWindow`s (`NotificationsPanel`, `DialerPanel`, `WebcamControlPanel`, `SmsWindow`,
+/// `PhoneFilesWindow`, `WebcamFeedWindow`, `SettingsWindowController`) so that:
+///  1. Every window supports Close, Yellow Minimize-to-Dock, Zoom/Resize, and Native Fullscreen.
+///  2. `NSApp` remains `.regular` (with a Dock icon) while ANY managed window is visible OR
+///     miniaturized in the Dock — preventing macOS from disabling the yellow minimize button
+///     or stranding minimized windows.
+///  3. `NSApp` cleanly returns to `.accessory` (menu-bar-only) when the last managed window closes.
+@MainActor
+final class AppVisibilityCoordinator: NSObject {
+    static let shared = AppVisibilityCoordinator()
+
+    private let managedWindows = NSHashTable<NSWindow>.weakObjects()
+    private var observedWindowNumbers = Set<Int>()
+
+    private override init() {
+        super.init()
+    }
+
+    func register(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
+        window.styleMask.insert([.titled, .closable, .miniaturizable, .resizable])
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.isReleasedWhenClosed = false
+        if let minSize {
+            window.minSize = minSize
+        }
+        if let autosaveName, !autosaveName.isEmpty {
+            window.setFrameAutosaveName(autosaveName)
+        }
+        managedWindows.add(window)
+
+        let num = window.windowNumber
+        if !observedWindowNumbers.contains(num) {
+            observedWindowNumbers.insert(num)
+            let nc = NotificationCenter.default
+            nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.willCloseNotification, object: window)
+            nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.didMiniaturizeNotification, object: window)
+            nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.didDeminiaturizeNotification, object: window)
+            nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.didBecomeKeyNotification, object: window)
+        }
+    }
+
+    func present(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
+        register(window, autosaveName: autosaveName, minSize: minSize)
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.standardWindowButton(.miniaturizeButton)?.isEnabled = true
+        window.standardWindowButton(.zoomButton)?.isEnabled = true
+    }
+
+    @discardableResult
+    func restoreMinimizedWindowsIfNeeded() -> Bool {
+        let minimized = managedWindows.allObjects.filter { $0.isMiniaturized }
+        guard let target = minimized.first else {
+            if let visible = managedWindows.allObjects.first(where: { $0.isVisible }) {
+                NSApp.activate(ignoringOtherApps: true)
+                visible.makeKeyAndOrderFront(nil)
+                return true
+            }
+            return false
+        }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        target.deminiaturize(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        target.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    func reconcileActivationPolicy() {
+        let anyOpenOrMinimized = managedWindows.allObjects.contains { win in
+            win.isVisible || win.isMiniaturized
+        }
+        let desired: NSApplication.ActivationPolicy = anyOpenOrMinimized ? .regular : .accessory
+        if NSApp.activationPolicy() != desired {
+            NSApp.setActivationPolicy(desired)
+        }
+    }
+
+    @objc nonisolated private func handleWindowLifecycle(_ notification: Notification) {
+        Task { @MainActor in
+            // Delay slightly so `isVisible` / `isMiniaturized` reflect the post-close/minimize state.
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            AppVisibilityCoordinator.shared.reconcileActivationPolicy()
+        }
     }
 }

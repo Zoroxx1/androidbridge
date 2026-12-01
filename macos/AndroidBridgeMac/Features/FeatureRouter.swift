@@ -143,6 +143,9 @@ enum FeatureRouter {
             guard FeatureToggle.notifications else { return }
             NotificationHandler.shared.remove(id: Packet.string(json, "id"))
 
+        case PacketType.notifStatus.rawValue:
+            NotificationHandler.shared.handleStatus(json)
+
         // Clipboard -------------------------------------------------------
         case PacketType.clipboard.rawValue:
             guard FeatureToggle.clipboard else { return }

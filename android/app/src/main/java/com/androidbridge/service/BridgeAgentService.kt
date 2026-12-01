@@ -749,10 +749,19 @@ class BridgeAgentService : Service() {
         return null
     }
 
-    private fun broadcastJson(json: JsonObject) {
+    fun broadcastJson(json: JsonObject) {
         for (client in clients) {
             client.sendJson(json)
         }
+    }
+
+    fun broadcastRawJson(rawJson: String) {
+        val parsed = try {
+            JsonParser.parseString(rawJson).takeIf { it.isJsonObject }?.asJsonObject
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        broadcastJson(parsed)
     }
 
     private fun computeHmacSha256Hex(secret: String, message: String): String {
@@ -995,6 +1004,10 @@ class BridgeAgentService : Service() {
                 clients.add(this)
                 reconcileDragOverlays()
                 sendJson(JsonObject().apply { addProperty("type", "auth_ok") })
+                com.androidbridge.features.NotificationHandler.ensureBoundAndSync(
+                    this@BridgeAgentService,
+                    initialSync = true,
+                )
                 BatteryHandler.readCurrent(this@BridgeAgentService)?.let { snap ->
                     lastBatterySnap = snap
                     sendJson(
@@ -1112,6 +1125,28 @@ class BridgeAgentService : Service() {
                             addProperty("enabled", enabled)
                         },
                     )
+                }
+                "sync_notifications" -> {
+                    com.androidbridge.features.NotificationHandler.ensureBoundAndSync(
+                        this@BridgeAgentService,
+                        initialSync = true,
+                    )
+                }
+                "notif_action" -> {
+                    val notifId = json.get("id")?.asString ?: ""
+                    val action = json.get("action")?.asString ?: ""
+                    val replyText = json.get("reply_text")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                    com.androidbridge.features.NotificationHandler.instance
+                        ?.performAction(notifId, action, replyText)
+                }
+                "open_notif_settings" -> {
+                    try {
+                        startActivity(
+                            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }

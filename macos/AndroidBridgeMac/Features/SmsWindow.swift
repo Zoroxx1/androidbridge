@@ -196,13 +196,26 @@ final class SmsWindow {
             let newWindow = NSWindow(contentViewController: hosting)
             newWindow.title = "Messages"
             newWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            newWindow.setContentSize(NSSize(width: 720, height: 480))
+            newWindow.collectionBehavior = [.fullScreenPrimary]
+            newWindow.titlebarAppearsTransparent = true
+            newWindow.setContentSize(NSSize(width: 740, height: 500))
+            newWindow.minSize = NSSize(width: 640, height: 420)
             newWindow.isReleasedWhenClosed = false
             newWindow.center()
+            AppVisibilityCoordinator.shared.register(
+                newWindow,
+                autosaveName: "AndroidBridgeSmsWindow",
+                minSize: NSSize(width: 640, height: 420)
+            )
             window = newWindow
         }
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        if let win = window {
+            AppVisibilityCoordinator.shared.present(
+                win,
+                autosaveName: "AndroidBridgeSmsWindow",
+                minSize: NSSize(width: 640, height: 420)
+            )
+        }
         if SmsStore.shared.conversations.isEmpty {
             ConnectionManager.shared.send(type: .syncSms)
         }
@@ -262,6 +275,7 @@ struct SmsView: View {
             }
         }
         .frame(minWidth: 640, minHeight: 420)
+        .abLiquidGlassWindow()
     }
 
     private var newMessageBar: some View {
@@ -395,7 +409,7 @@ struct SmsView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .abLiquidGlass(cornerRadius: 0)
                 Divider()
             }
 
@@ -415,7 +429,7 @@ struct SmsView: View {
                     }
                     .padding(12)
                 }
-                .background(Color(nsColor: .textBackgroundColor))
+                .scrollContentBackground(.hidden)
                 .onChange(of: store.conversations) { _ in
                     if let last = selected?.messages.last {
                         proxy.scrollTo(last.id, anchor: .bottom)

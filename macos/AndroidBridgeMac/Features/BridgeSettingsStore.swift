@@ -99,6 +99,9 @@ final class BridgeSettingsStore: ObservableObject {
     @Published var notifMuteDuringFocus: Bool {
         didSet { UserDefaults.standard.set(notifMuteDuringFocus, forKey: "settings_notif_mute_focus") }
     }
+    @Published var notifBannerSound: Bool {
+        didSet { UserDefaults.standard.set(notifBannerSound, forKey: "settings_notif_banner_sound") }
+    }
 
     // Shortcuts
     @Published var phoneFilesHotKeyEnabled: Bool {
@@ -146,6 +149,7 @@ final class BridgeSettingsStore: ObservableObject {
         self.clipboardSyncImages = bool("settings_clipboard_sync_images", default: true)
         self.notifShowQuickActions = bool("settings_notif_quick_actions", default: true)
         self.notifMuteDuringFocus = bool("settings_notif_mute_focus", default: false)
+        self.notifBannerSound = bool("settings_notif_banner_sound", default: true)
         self.phoneFilesHotKeyEnabled = bool("settings_hotkey_phone_files", default: true)
 
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
@@ -183,6 +187,8 @@ final class BridgeSettingsStore: ObservableObject {
     }
 
     func openAccessibilitySettings() {
+        let promptOpts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(promptOpts)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }

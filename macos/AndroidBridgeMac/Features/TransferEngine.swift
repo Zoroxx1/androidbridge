@@ -809,6 +809,7 @@ final class TransferEngine: @unchecked Sendable {
             for frame in queued {
                 connection?.send(content: frame, completion: .idempotent)
             }
+            sendJSON(["type": "sync_notifications"])
             let serialSnap = activeSerial
             onConnectionChanged?(true, serialSnap)
             DispatchQueue.main.async {
@@ -845,6 +846,34 @@ final class TransferEngine: @unchecked Sendable {
                 Task { @MainActor in
                     BatteryStore.shared.update(level: lvl, charging: chg, plugged: plugged)
                 }
+            }
+
+        case "notification":
+            if let data = try? JSONSerialization.data(withJSONObject: json),
+               let str = String(data: data, encoding: .utf8) {
+                Task { @MainActor in
+                    if let d = str.data(using: .utf8), let parsed = PacketRouter.parse(d) {
+                        NotificationHandler.shared.handle(parsed)
+                    }
+                }
+            }
+
+        case "notif_removed":
+            let removedId = json["id"] as? String ?? ""
+            if !removedId.isEmpty {
+                Task { @MainActor in
+                    NotificationHandler.shared.remove(id: removedId)
+                }
+            }
+
+        case "notif_status":
+            let granted = (json["access_granted"] as? Bool) ?? true
+            let enabled = (json["enabled"] as? Bool) ?? true
+            Task { @MainActor in
+                NotificationHandler.shared.handleStatus([
+                    "access_granted": granted,
+                    "enabled": enabled,
+                ])
             }
 
         case "drag_payload":
@@ -1376,5 +1405,21 @@ final class TransferEngine: @unchecked Sendable {
 
     func setFeature(name: String, enabled: Bool) {
         sendJSON(["type": "set_feature", "feature": name, "enabled": enabled])
+    }
+
+    func requestNotificationSync() {
+        sendJSON(["type": "sync_notifications"])
+    }
+
+    func sendNotificationAction(id: String, action: String, replyText: String = "") {
+        var payload: [String: Any] = ["type": "notif_action", "id": id, "action": action]
+        if !replyText.isEmpty {
+            payload["reply_text"] = replyText
+        }
+        sendJSON(payload)
+    }
+
+    func openPhoneNotificationSettings() {
+        sendJSON(["type": "open_notif_settings"])
     }
 }

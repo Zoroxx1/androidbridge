@@ -83,6 +83,8 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             defer: false
         )
         win.title = "AndroidBridge — Phone Files"
+        win.titlebarAppearsTransparent = true
+        win.collectionBehavior = [.fullScreenPrimary]
         win.minSize = NSSize(width: 680, height: 420)
         win.isReleasedWhenClosed = false
         win.center()
@@ -90,6 +92,11 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         super.init(window: win)
         win.delegate = self
         buildUI(in: win)
+        AppVisibilityCoordinator.shared.register(
+            win,
+            autosaveName: "AndroidBridgePhoneFilesWindow",
+            minSize: NSSize(width: 680, height: 420)
+        )
 
         // FIX-RC2-3: Auto-refresh visible Phone Files window the instant TransferEngine authenticates.
         NotificationCenter.default.addObserver(
@@ -113,15 +120,20 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         if let p = initialPath, !p.isEmpty {
             currentPath = p
         }
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        if let win = window {
+            AppVisibilityCoordinator.shared.present(
+                win,
+                autosaveName: "AndroidBridgePhoneFilesWindow",
+                minSize: NSSize(width: 680, height: 420)
+            )
+        }
         loadDirectory(currentPath)
     }
 
     func toggle() {
-        if window?.isVisible == true {
+        if let win = window, win.isVisible && !win.isMiniaturized {
             clearSelectionStageCache()
-            window?.orderOut(nil)
+            win.close()
         } else {
             show()
         }
