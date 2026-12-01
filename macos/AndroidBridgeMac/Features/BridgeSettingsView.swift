@@ -57,6 +57,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let win = NSWindow(contentViewController: hosting)
         win.title = "AndroidBridge Settings"
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        win.titlebarAppearsTransparent = true
         win.setContentSize(NSSize(width: 780, height: 540))
         win.minSize = NSSize(width: 680, height: 460)
         win.center()
@@ -117,8 +118,11 @@ struct BridgeSettingsView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 8)
+                    .abLiquidGlass(cornerRadius: 10)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
                 }
             }
         }

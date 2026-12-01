@@ -1345,11 +1345,12 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        let glassBg = LiquidGlassAppKit.makeGlassContainer(frame: bounds, cornerRadius: 10)
+        addSubview(glassBg, positioned: .below, relativeTo: nil)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(white: 0.11, alpha: 0.94).cgColor
         layer?.cornerRadius = 10
-        layer?.borderWidth = 1.0
-        layer?.borderColor = NSColor.systemTeal.withAlphaComponent(0.75).cgColor
+        layer?.borderWidth = 0.75
+        layer?.borderColor = NSColor.systemTeal.withAlphaComponent(0.55).cgColor
 
         iconView.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)

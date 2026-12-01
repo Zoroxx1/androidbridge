@@ -1232,13 +1232,10 @@ final class CastControlsHUD: NSObject {
         p.hasShadow = false
         p.collectionBehavior = [.moveToActiveSpace]
 
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight))
-        container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor(white: 0.11, alpha: 0.86).cgColor
-        container.layer?.cornerRadius = 6
-        container.layer?.borderWidth = 0.5
-        container.layer?.borderColor = NSColor(white: 1.0, alpha: 0.16).cgColor
-        container.autoresizingMask = [.width, .height]
+        let container = LiquidGlassAppKit.makeGlassContainer(
+            frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight),
+            cornerRadius: 6
+        )
 
         let backBtn = makeIconBtn("chevron.left", tooltip: "Back", action: #selector(tapBack))
         let homeBtn = makeIconBtn("circle", tooltip: "Home", action: #selector(tapHome))

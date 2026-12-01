@@ -172,8 +172,8 @@ struct MenuBarView: View {
             }
         }
         .padding(10)
-        .background(Color.green.opacity(0.14))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .abLiquidGlass(cornerRadius: 10)
     }
 
     private var callStatusSubtitle: String {
@@ -204,9 +204,9 @@ struct MenuBarView: View {
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     }
                     .foregroundStyle(battery.isLow ? .red : (battery.isCharging ? .green : .secondary))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .abLiquidGlass(cornerRadius: 10, isCapsule: true)
                 }
 
                 Text(isConnected ? "● Connected" : "● Searching...")
@@ -395,8 +395,7 @@ struct MenuBarView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Color.secondary.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .abLiquidGlass(cornerRadius: 8)
     }
 
     // ------------------------------------------------------------ FEATURES SECTION
