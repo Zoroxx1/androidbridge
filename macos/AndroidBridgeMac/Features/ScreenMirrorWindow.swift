@@ -975,7 +975,7 @@ final class CastControlsHUD: NSObject {
         DragBridgeController.shared.hide()
     }
 
-    /// BAT-04: Event-driven AXObserver + NSWorkspace activation notifications (zero CGWindowListCopyWindowInfo polling).
+    /// BAT-04: Event-driven AXObserver + NSWorkspace activation notifications (zero CoreGraphics window-list polling).
     private func startObservingScrcpy() {
         stopObservingScrcpy()
         guard scrcpyPID > 0 else { return }
