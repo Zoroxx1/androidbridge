@@ -92,6 +92,9 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         view.onDragFileOut = { [weak self] x, y in
             self?.sendDragFileRequest(x: x, y: y)
         }
+        view.onDropFilesToPhone = { [weak self] urls in
+            self?.handleDroppedFinderURLs(urls)
+        }
         view.isStreamingProvider = { [weak self] in
             self?.isStreaming == true
         }
@@ -201,12 +204,14 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "1"])
             }
 
+            _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", "/sdcard/Download/AndroidBridge"])
             var args = [
                 "-s", chosenSerial,
                 "--window-title", dexMode ? "AndroidBridge — Desktop (DeX)" : "AndroidBridge — Screen Cast",
                 "--video-bit-rate=8M",
                 "--max-fps=60",
                 "--stay-awake",
+                "--push-target=/sdcard/Download/AndroidBridge/",
             ]
             if dexMode {
                 args.append(contentsOf: [
@@ -727,6 +732,30 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         flashStatus("Requesting dragged file from phone…")
     }
 
+    private func handleDroppedFinderURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if TransferEngine.shared.hasActiveDevice {
+            flashStatus("Sending \(urls.count) item(s) to /sdcard/Download/AndroidBridge…")
+            for url in urls {
+                TransferEngine.shared.push(
+                    localURL: url,
+                    toRemoteDir: "/sdcard/Download/AndroidBridge"
+                ) { [weak self] err in
+                    Task { @MainActor in
+                        if let err {
+                            self?.flashStatus("Send failed: \(err.localizedDescription)")
+                        } else {
+                            self?.flashStatus("✓ Sent \(url.lastPathComponent) to phone")
+                        }
+                    }
+                }
+            }
+        } else {
+            flashStatus("Sending \(urls.count) file(s) over Wi-Fi…")
+            FileTransfer.shared.send(urls: urls)
+        }
+    }
+
     // ------------------------------------------------------------ plumbing
 
     private func splitAnnexBNalus(_ data: Data) -> [[UInt8]] {
@@ -821,6 +850,7 @@ final class MirrorView: NSView {
     var onSwipe: ((Double, Double, Double, Double) -> Void)?
     var onKeyDown: ((Int, String) -> Void)?
     var onDragFileOut: ((Double, Double) -> Void)?
+    var onDropFilesToPhone: (([URL]) -> Void)?
     var isStreamingProvider: (() -> Bool)?
 
     private var dragStart: NSPoint?
@@ -828,7 +858,26 @@ final class MirrorView: NSView {
     private var didTriggerDragFile = false
     private var lastScrollSentAt: Date = .distantPast
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
     override var acceptsFirstResponder: Bool { true }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !urls.isEmpty else { return false }
+        onDropFilesToPhone?(urls)
+        return true
+    }
 
     override func layout() {
         super.layout()

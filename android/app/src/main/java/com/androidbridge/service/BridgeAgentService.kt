@@ -23,6 +23,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.provider.DocumentsContract
@@ -502,18 +503,19 @@ class BridgeAgentService : Service() {
                 DragEvent.ACTION_DROP -> {
                     val dragId = activeDragId.ifEmpty { UUID.randomUUID().toString() }
                     val clip = event.clipData
-                    val uris = mutableListOf<Pair<Int, Uri>>()
+                    val pending = mutableListOf<PendingDropUri>()
                     if (clip != null) {
                         for (i in 0 until clip.itemCount) {
                             val uri = clip.getItemAt(i)?.uri ?: continue
-                            uris.add(i to uri)
+                            // FIX-P1-A: Acquire fast metadata + kernel ParcelFileDescriptor synchronously
+                            // BEFORE onDragEvent(ACTION_DROP) returns so transient URI grants cannot be revoked.
+                            pending.add(capturePendingDropUri(i, uri))
                         }
                     }
                     setExpanded(expanded = false)
-                    if (uris.isNotEmpty()) {
-                        // SMOOTH-01: Offload ContentResolver queries & staging off the main thread.
-                        serviceScope.launch {
-                            val resolved = uris.map { (idx, uri) -> resolveDroppedUri(dragId, idx, uri) }
+                    if (pending.isNotEmpty()) {
+                        serviceScope.launch(Dispatchers.IO) {
+                            val resolved = pending.map { finalizePendingDropUri(dragId, it) }
                             if (resolved.isNotEmpty()) {
                                 registerDragPayload(dragId, null, resolved)
                             }
@@ -539,12 +541,24 @@ class BridgeAgentService : Service() {
         }
     }
 
-    private fun resolveDroppedUri(dragId: String, index: Int, uri: Uri): DragItemEntry {
+    private data class PendingDropUri(
+        val index: Int,
+        val uri: Uri,
+        val name: String,
+        val mime: String,
+        val size: Long,
+        val isDir: Boolean,
+        val localFile: File?,
+        val openPfd: ParcelFileDescriptor?,
+    )
+
+    private fun capturePendingDropUri(index: Int, uri: Uri): PendingDropUri {
         var name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "file_$index"
         var size = 0L
         var mime = try { contentResolver.getType(uri) } catch (_: Throwable) { null } ?: "application/octet-stream"
         var isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
         var localFile: File? = resolveUriToLocalFile(uri)
+        var openPfd: ParcelFileDescriptor? = null
 
         if (localFile != null && localFile.exists()) {
             name = localFile.name
@@ -579,30 +593,47 @@ class BridgeAgentService : Service() {
             }
 
             if (localFile == null && !isDir) {
-                try {
-                    val stageDir = File(cacheDir, "drag_stage/$dragId").apply { mkdirs() }
-                    val safeName = name.replace(Regex("[\\/:*?\"<>|]"), "_")
-                    val staged = File(stageDir, "${index}_$safeName")
-                    contentResolver.openInputStream(uri)?.use { ins ->
-                        FileOutputStream(staged).use { fos -> ins.copyTo(fos) }
-                    }
-                    if (staged.exists() && staged.length() > 0L) {
-                        localFile = staged
-                        size = staged.length()
-                    }
+                openPfd = try {
+                    contentResolver.openFileDescriptor(uri, "r")
                 } catch (t: Throwable) {
-                    Log.w(TAG, "Immediate URI stage failed for $uri: ${t.message}")
+                    Log.w(TAG, "FIX-P1-A openFileDescriptor failed for $uri: ${t.message}")
+                    null
                 }
             }
         }
 
+        return PendingDropUri(index, uri, name, mime, size, isDir, localFile, openPfd)
+    }
+
+    private fun finalizePendingDropUri(dragId: String, p: PendingDropUri): DragItemEntry {
+        var localFile = p.localFile
+        var size = p.size
+        val pfd = p.openPfd
+        if (pfd != null) {
+            try {
+                val stageDir = File(cacheDir, "drag_stage/$dragId").apply { mkdirs() }
+                val safeName = p.name.replace(Regex("[\\/:*?\"<>|]"), "_")
+                val staged = File(stageDir, "${p.index}_$safeName")
+                ParcelFileDescriptor.AutoCloseInputStream(pfd).use { ins ->
+                    FileOutputStream(staged).use { fos -> ins.copyTo(fos) }
+                }
+                if (staged.exists() && staged.length() > 0L) {
+                    localFile = staged
+                    size = staged.length()
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "FIX-P1-A PFD stage failed for ${p.uri}: ${t.message}")
+                try { pfd.close() } catch (_: Throwable) {}
+            }
+        }
+
         return DragItemEntry(
-            index = index,
-            uri = uri,
-            name = name,
-            mime = mime,
+            index = p.index,
+            uri = p.uri,
+            name = p.name,
+            mime = p.mime,
             size = size,
-            isDir = isDir,
+            isDir = p.isDir,
             localPath = localFile?.canonicalPath,
         )
     }

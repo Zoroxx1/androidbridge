@@ -56,9 +56,17 @@ final class TransferEngine: @unchecked Sendable {
     private var readBuffer = Data()
     private var isConnected = false
     private var isAuthenticated = false
+    private var pendingJSONFrames: [Data] = []
     private var activeSerial: String = ""
     private var activeForwardPort: UInt16 = 0
     private var pendingBootstrapToken: String = ""
+
+    var hasActiveDevice: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _hasActiveDevice
+    }
+    private var _hasActiveDevice = false
     private var trackerConnection: NWConnection?
     private var trackerBuffer = Data()
     private var trackerExpectingOKAY = true
@@ -278,11 +286,13 @@ final class TransferEngine: @unchecked Sendable {
             return String(parts[0])
         }
         if online.isEmpty {
+            stateLock.lock(); _hasActiveDevice = false; stateLock.unlock()
             if isConnected {
                 connection?.cancel()
             }
             return
         }
+        stateLock.lock(); _hasActiveDevice = true; stateLock.unlock()
         let chosen = (!activeSerial.isEmpty && online.contains(activeSerial)) ? activeSerial : online[0]
         if !isConnected {
             ensureConnected(explicitSerial: chosen)
@@ -430,6 +440,7 @@ final class TransferEngine: @unchecked Sendable {
         let wasConnected = isConnected
         isConnected = false
         isAuthenticated = false
+        pendingJSONFrames.removeAll(keepingCapacity: false)
         connection = nil
         cleanupActiveForward()
         if wasConnected {
@@ -464,7 +475,7 @@ final class TransferEngine: @unchecked Sendable {
         return nextRequestId
     }
 
-    private func sendJSON(_ dict: [String: Any]) {
+    private func sendJSON(_ dict: [String: Any], allowPreAuth: Bool = false) {
         guard let payload = try? JSONSerialization.data(withJSONObject: dict) else { return }
         var frame = Data(capacity: 5 + payload.count)
         frame.append(Self.frameJSON)
@@ -473,7 +484,12 @@ final class TransferEngine: @unchecked Sendable {
         frame.append(payload)
         let immutableFrame = frame
         ioQueue.async { [weak self] in
-            self?.connection?.send(content: immutableFrame, completion: .idempotent)
+            guard let self else { return }
+            if !allowPreAuth && !self.isAuthenticated {
+                self.pendingJSONFrames.append(immutableFrame)
+                return
+            }
+            self.connection?.send(content: immutableFrame, completion: .idempotent)
         }
     }
 
@@ -550,34 +566,38 @@ final class TransferEngine: @unchecked Sendable {
 
         switch type {
         case "hello":
+            // FIX-P1-D: Strictly require non-empty challenge nonce; never allow unauthenticated fallback.
             let nonce = json["nonce"] as? String ?? ""
-            if !nonce.isEmpty {
-                let mode: String
-                let secret: String
-                if !pendingBootstrapToken.isEmpty {
-                    mode = "usb_bootstrap"
-                    secret = pendingBootstrapToken
-                    pendingBootstrapToken = ""
-                } else if let paired = KeychainManager.load(), !paired.isEmpty {
-                    mode = "paired"
-                    secret = paired
-                } else {
-                    connection?.cancel()
-                    return
-                }
-                let hmac = Self.hmacSha256Hex(key: secret, message: nonce)
-                sendJSON(["type": "auth", "mode": mode, "hmac": hmac])
-            } else {
-                isConnected = true
-                isAuthenticated = true
-                let name = json["device_name"] as? String ?? "Android"
-                onConnectionChanged?(true, name)
+            guard !nonce.isEmpty else {
+                connection?.cancel()
+                return
             }
+            let mode: String
+            let secret: String
+            if !pendingBootstrapToken.isEmpty {
+                mode = "usb_bootstrap"
+                secret = pendingBootstrapToken
+                pendingBootstrapToken = ""
+            } else if let paired = KeychainManager.load(), !paired.isEmpty {
+                mode = "paired"
+                secret = paired
+            } else {
+                connection?.cancel()
+                return
+            }
+            let hmac = Self.hmacSha256Hex(key: secret, message: nonce)
+            sendJSON(["type": "auth", "mode": mode, "hmac": hmac], allowPreAuth: true)
 
         case "auth_ok":
             isConnected = true
             isAuthenticated = true
+            stateLock.lock(); _hasActiveDevice = true; stateLock.unlock()
             NSLog("AndroidBridge/TransferEngine: authenticated v2 session on ephemeral port \(activeForwardPort)")
+            let queued = pendingJSONFrames
+            pendingJSONFrames.removeAll(keepingCapacity: false)
+            for frame in queued {
+                connection?.send(content: frame, completion: .idempotent)
+            }
             onConnectionChanged?(true, activeSerial)
 
         case "drag_started":
@@ -875,7 +895,8 @@ final class TransferEngine: @unchecked Sendable {
         progress.fileURL = destinationURL
         progress.publish()
 
-        transferWorkQueue.async {
+        transferWorkQueue.async { [weak self] in
+            guard let self else { return }
             self.transferSemaphore.wait()
             let id = self.allocateId()
 

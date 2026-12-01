@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
 ///   showing a progress bar + Cancel button.
 /// - Accessible from Menu Bar, Cast Controls strip, and `Cmd+Shift+P`.
 @MainActor
-final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
+final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
 
     static let shared = PhoneFilesWindow()
 
@@ -55,6 +55,8 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
     private var quickLookURL: URL?
     private var springLoadTimer: Timer?
     private var springLoadTargetPath: String?
+    private var stagedSelectionPaths: [String: URL] = [:]
+    private var selectionStageGeneration: Int = 0
 
     // UI controls
     private let sidebarTable = NSTableView()
@@ -105,9 +107,55 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
 
     func toggle() {
         if window?.isVisible == true {
+            clearSelectionStageCache()
             window?.orderOut(nil)
         } else {
             show()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        clearSelectionStageCache()
+    }
+
+    private static func selectionStageRoot() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/com.androidbridge.mac/DragStaging/PhoneFilesSelection", isDirectory: true)
+    }
+
+    private func clearSelectionStageCache() {
+        selectionStageGeneration += 1
+        stagedSelectionPaths.removeAll()
+        try? FileManager.default.removeItem(at: Self.selectionStageRoot())
+    }
+
+    private func preStageSelectedItems(_ selected: [AgentFileItem]) {
+        clearSelectionStageCache()
+        let regular = selected.filter { !$0.isDir && $0.size > 0 }
+        guard !regular.isEmpty, regular.count <= 10 else { return }
+        let totalBytes = regular.reduce(Int64(0)) { $0 + $1.size }
+        guard totalBytes <= 25 * 1024 * 1024 else { return }
+        let gen = selectionStageGeneration
+        let root = Self.selectionStageRoot()
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+        for (idx, item) in regular.enumerated() {
+            let slotDir = root.appendingPathComponent("\(idx)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: slotDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+            let safeName = URL(fileURLWithPath: item.name).lastPathComponent
+            let dest = slotDir.appendingPathComponent(safeName.isEmpty ? "file_\(idx)" : safeName)
+            let remotePath = item.path
+            TransferEngine.shared.fetch(
+                source: .path(remotePath),
+                isDir: false,
+                expectedSize: item.size,
+                to: dest
+            ) { [weak self] err in
+                guard err == nil else { return }
+                Task { @MainActor in
+                    guard let self, self.selectionStageGeneration == gen else { return }
+                    self.stagedSelectionPaths[remotePath] = dest
+                }
+            }
         }
     }
 
@@ -167,7 +215,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         sidebarTable.addTableColumn(sideCol)
         sidebarTable.headerView = nil
         sidebarTable.rowHeight = 28
-        sidebarTable.selectionHighlightStyle = .sourceList
+        sidebarTable.style = .sourceList
         sidebarTable.dataSource = self
         sidebarTable.delegate = self
 
@@ -639,9 +687,22 @@ extension PhoneFilesWindow: NSCollectionViewDataSource, NSCollectionViewDelegate
         return cell
     }
 
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
+        let selected = collectionView.selectionIndexPaths.compactMap { $0.item < items.count ? items[$0.item] : nil }
+        preStageSelectedItems(selected)
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) {
+        let selected = collectionView.selectionIndexPaths.compactMap { $0.item < items.count ? items[$0.item] : nil }
+        preStageSelectedItems(selected)
+    }
+
     func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> (any NSPasteboardWriting)? {
         guard indexPath.item < items.count else { return nil }
         let item = items[indexPath.item]
+        if let staged = stagedSelectionPaths[item.path], FileManager.default.fileExists(atPath: staged.path) {
+            return staged as NSURL
+        }
         let uti: String = item.isDir
             ? UTType.folder.identifier
             : (UTType(mimeType: item.mime)?.identifier ?? UTType.data.identifier)
@@ -800,6 +861,11 @@ extension PhoneFilesWindow: NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if let tv = notification.object as? NSTableView, tv === listTable {
+            let selected = listTable.selectedRowIndexes.compactMap { $0 < items.count ? items[$0] : nil }
+            preStageSelectedItems(selected)
+            return
+        }
         guard (notification.object as? NSTableView) === sidebarTable else { return }
         let row = sidebarTable.selectedRow
         guard row >= 0, row < sidebarEntries.count else { return }
@@ -809,6 +875,9 @@ extension PhoneFilesWindow: NSTableViewDataSource, NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
         guard tableView === listTable, row < items.count else { return nil }
         let item = items[row]
+        if let staged = stagedSelectionPaths[item.path], FileManager.default.fileExists(atPath: staged.path) {
+            return staged as NSURL
+        }
         let uti: String = item.isDir
             ? UTType.folder.identifier
             : (UTType(mimeType: item.mime)?.identifier ?? UTType.data.identifier)
