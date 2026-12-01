@@ -49,6 +49,7 @@ import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import com.androidbridge.R
+import com.androidbridge.features.BatteryHandler
 import com.androidbridge.shared.BridgePrefs
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -145,6 +146,8 @@ class BridgeAgentService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val overlayHosts = ConcurrentHashMap<Int, DragOverlayHost>()
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var batteryReceiver: android.content.BroadcastReceiver? = null
+    @Volatile private var lastBatterySnap: BatteryHandler.Snapshot? = null
 
     @Volatile
     private var serverSocket: LocalServerSocket? = null
@@ -164,6 +167,7 @@ class BridgeAgentService : Service() {
         startForegroundNotification()
         startServer()
         registerDisplayWatcher()
+        registerBatteryWatcher()
         reconcileDragOverlays()
     }
 
@@ -185,6 +189,7 @@ class BridgeAgentService : Service() {
 
     override fun onDestroy() {
         running = false
+        unregisterBatteryWatcher()
         unregisterDisplayWatcher()
         removeAllDragOverlays()
         try {
@@ -386,6 +391,48 @@ class BridgeAgentService : Service() {
             getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener)
         } catch (_: Throwable) {
         }
+    }
+
+    private fun registerBatteryWatcher() {
+        if (batteryReceiver != null) return
+        val r = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action != Intent.ACTION_BATTERY_CHANGED) return
+                val snap = BatteryHandler.parse(intent) ?: return
+                if (snap == lastBatterySnap) return
+                lastBatterySnap = snap
+                broadcastBatterySnapshot(snap)
+            }
+        }
+        batteryReceiver = r
+        val filter = android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(r, filter)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterBatteryWatcher() {
+        val r = batteryReceiver ?: return
+        batteryReceiver = null
+        try { unregisterReceiver(r) } catch (_: Throwable) {}
+    }
+
+    fun broadcastBatterySnapshot(snap: BatteryHandler.Snapshot) {
+        lastBatterySnap = snap
+        val msg = JsonObject().apply {
+            addProperty("type", "battery")
+            addProperty("level", snap.level)
+            addProperty("charging", snap.charging)
+            addProperty("plugged", snap.plugged)
+            addProperty("tsMs", System.currentTimeMillis())
+        }
+        broadcastJson(msg)
     }
 
     private inner class DragOverlayHost(private val display: Display) {
@@ -945,6 +992,18 @@ class BridgeAgentService : Service() {
                 clients.add(this)
                 reconcileDragOverlays()
                 sendJson(JsonObject().apply { addProperty("type", "auth_ok") })
+                BatteryHandler.readCurrent(this@BridgeAgentService)?.let { snap ->
+                    lastBatterySnap = snap
+                    sendJson(
+                        JsonObject().apply {
+                            addProperty("type", "battery")
+                            addProperty("level", snap.level)
+                            addProperty("charging", snap.charging)
+                            addProperty("plugged", snap.plugged)
+                            addProperty("tsMs", System.currentTimeMillis())
+                        },
+                    )
+                }
 
                 while (!closed.get() && running) {
                     val type = input.readByte()

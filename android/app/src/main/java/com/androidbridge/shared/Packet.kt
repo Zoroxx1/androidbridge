@@ -49,6 +49,7 @@ object Packet {
     const val WEBCAM_ERROR = "webcam_error"
     const val WEBCAM_ROTATION = "webcam_rotation"
     const val DRAG_FILES_RESOLVED = "drag_files_resolved"
+    const val BATTERY = "battery"
 
     // Mac -> Android
     const val SEND_SMS = "send_sms"

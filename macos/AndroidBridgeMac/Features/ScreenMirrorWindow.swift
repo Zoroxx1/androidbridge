@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import Combine
 import CoreMedia
 import Foundation
 import VideoToolbox
@@ -989,8 +990,10 @@ final class CastControlsHUD: NSObject {
     private var modeButton: NSButton?
     private var hidButton: NSButton?
     private var collapseButton: NSButton?
+    private var batteryLabel: NSTextField?
+    private var batteryCancellables = Set<AnyCancellable>()
 
-    private static let expandedWidth: CGFloat = 242
+    private static let expandedWidth: CGFloat = 284
     private static let collapsedWidth: CGFloat = 28
     private static let stripHeight: CGFloat = 22
 
@@ -1005,7 +1008,9 @@ final class CastControlsHUD: NSObject {
         self.bootstrapRetryCount = 0
         if panel == nil {
             buildPanel()
+            observeBattery()
         }
+        updateBatteryBadge()
         TransferEngine.shared.updatePreferredSerial(serial)
         DragBridgeController.shared.ensurePhoneAgentReady(serial: serial)
         updateButtonStates()
@@ -1245,12 +1250,20 @@ final class CastControlsHUD: NSObject {
         let hidBtn = makeIconBtn("keyboard", tooltip: "Hardware UHID Touchpad & Keyboard (restarts cast)", action: #selector(toggleHidMode))
         let toggleBtn = makeIconBtn("chevron.left.to.line", tooltip: "Collapse Controls", action: #selector(toggleCollapse))
 
+        let batLabel = NSTextField(labelWithString: "")
+        batLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        batLabel.textColor = NSColor(white: 0.92, alpha: 1.0)
+        batLabel.alignment = .center
+        batLabel.lineBreakMode = .byClipping
+        batLabel.isHidden = true
+        batteryLabel = batLabel
+
         actionButtons = [backBtn, homeBtn, recentsBtn, appsBtn, filesBtn, powerBtn, modeBtn, hidBtn]
         modeButton = modeBtn
         hidButton = hidBtn
         collapseButton = toggleBtn
 
-        let stack = NSStackView(views: actionButtons + [toggleBtn])
+        let stack = NSStackView(views: actionButtons + [batLabel, toggleBtn])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 2
@@ -1298,11 +1311,41 @@ final class CastControlsHUD: NSObject {
         for btn in actionButtons {
             btn.isHidden = isCollapsed
         }
+        updateBatteryBadge()
         collapseButton?.image = NSImage(
             systemSymbolName: isCollapsed ? "chevron.right" : "chevron.left.to.line",
             accessibilityDescription: isCollapsed ? "Expand Controls" : "Collapse Controls"
         )
         collapseButton?.toolTip = isCollapsed ? "Expand Cast Controls" : "Collapse Cast Controls"
+    }
+
+    private func observeBattery() {
+        guard batteryCancellables.isEmpty else { return }
+        BatteryStore.shared.$level
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in Task { @MainActor in self?.updateBatteryBadge() } }
+            .store(in: &batteryCancellables)
+        BatteryStore.shared.$isCharging
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in Task { @MainActor in self?.updateBatteryBadge() } }
+            .store(in: &batteryCancellables)
+    }
+
+    private func updateBatteryBadge() {
+        guard let lbl = batteryLabel else { return }
+        if isCollapsed {
+            lbl.isHidden = true
+            return
+        }
+        let bat = BatteryStore.shared
+        if let txt = bat.compactText {
+            lbl.stringValue = txt
+            lbl.textColor = bat.isLow ? .systemRed : (bat.isCharging ? .systemGreen : NSColor(white: 0.92, alpha: 1.0))
+            lbl.toolTip = "Phone Battery: \(bat.statusDescription)"
+            lbl.isHidden = false
+        } else {
+            lbl.isHidden = true
+        }
     }
 
     /// Sends an Android keyevent. In DeX mode, caches the virtual secondary display ID per session

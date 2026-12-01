@@ -15,6 +15,7 @@ struct MenuBarView: View {
     @ObservedObject private var connection = ConnectionManager.shared
     @ObservedObject private var callState = CallState.shared
     @ObservedObject private var handoff = HandoffState.shared
+    @ObservedObject private var battery = BatteryStore.shared
 
     @AppStorage("sms") private var sms = true
     @AppStorage("calls") private var calls = true
@@ -194,6 +195,19 @@ struct MenuBarView: View {
                     .lineLimit(1)
 
                 Spacer()
+
+                if let pctText = battery.compactText {
+                    HStack(spacing: 3) {
+                        Image(systemName: battery.sfSymbolName)
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(pctText)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundStyle(battery.isLow ? .red : (battery.isCharging ? .green : .secondary))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                }
 
                 Text(isConnected ? "● Connected" : "● Searching...")
                     .font(.system(size: 11, weight: .semibold))

@@ -3,11 +3,8 @@ import Combine
 import SwiftUI
 
 /// The status item: a circle that is green while the bridge is up and grey while it
-/// searches, opening an NSPopover (not a window) with the full control surface.
-///
-/// The dot is driven by Combine on `ConnectionManager.shared.state`, so opening the
-/// popover can never replace this subscription — `MenuBarView` observes the same
-/// published state instead of installing its own callback.
+/// searches, optionally paired with the live phone battery percentage (Stage 3),
+/// opening an NSPopover with the full control surface.
 @MainActor
 final class MenuBarManager: NSObject, ObservableObject {
 
@@ -16,8 +13,9 @@ final class MenuBarManager: NSObject, ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     func start() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = Self.makeIcon(connected: false)
+        item.button?.imagePosition = .imageLeft
         item.button?.toolTip = "AndroidBridge"
         item.button?.action = #selector(togglePopover(_:))
         item.button?.target = self
@@ -35,11 +33,39 @@ final class MenuBarManager: NSObject, ObservableObject {
         ConnectionManager.shared.$state
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
-                Task { @MainActor in self?.render(state) }
+                Task { @MainActor in
+                    if case .connected = state {
+                        // keep live battery
+                    } else if !TransferEngine.shared.hasActiveDevice {
+                        BatteryStore.shared.clear()
+                    }
+                    self?.render(state)
+                }
             }
             .store(in: &cancellables)
 
         WebcamReceiver.shared.$isStreaming
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.render(ConnectionManager.shared.state) }
+            }
+            .store(in: &cancellables)
+
+        BatteryStore.shared.$level
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.render(ConnectionManager.shared.state) }
+            }
+            .store(in: &cancellables)
+
+        BatteryStore.shared.$isCharging
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.render(ConnectionManager.shared.state) }
+            }
+            .store(in: &cancellables)
+
+        BatteryStore.shared.$showInMenuBar
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 Task { @MainActor in self?.render(ConnectionManager.shared.state) }
@@ -79,16 +105,40 @@ final class MenuBarManager: NSObject, ObservableObject {
         }
     }
 
-    /// Green = connected, grey = searching. No other states, no badges, no dialogs.
     private func render(_ state: ConnectionManager.State) {
-        let connected: Bool
+        let wifiConnected: Bool
         switch state {
         case .connected:
-            connected = true
+            wifiConnected = true
         case .idle, .searching:
-            connected = false
+            wifiConnected = false
         }
-        statusItem?.button?.image = Self.makeIcon(connected: connected, webcamActive: WebcamReceiver.shared.isStreaming)
+        let anyConnected = wifiConnected || TransferEngine.shared.hasActiveDevice
+        guard let button = statusItem?.button else { return }
+        button.image = Self.makeIcon(connected: wifiConnected, webcamActive: WebcamReceiver.shared.isStreaming)
+
+        let battery = BatteryStore.shared
+        if anyConnected, battery.showInMenuBar, let text = battery.compactText {
+            let color: NSColor
+            if battery.isLow {
+                color = .systemRed
+            } else if battery.isCharging {
+                color = .systemGreen
+            } else {
+                color = .labelColor
+            }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: color,
+                .baselineOffset: 0.5,
+            ]
+            button.attributedTitle = NSAttributedString(string: " \(text)", attributes: attrs)
+            button.toolTip = "AndroidBridge · Phone Battery \(battery.statusDescription)"
+        } else {
+            button.attributedTitle = NSAttributedString(string: "")
+            button.title = ""
+            button.toolTip = "AndroidBridge"
+        }
     }
 
     /// Draws the circle in code so the icon needs no asset catalog.
@@ -102,7 +152,6 @@ final class MenuBarManager: NSObject, ObservableObject {
             color.setFill()
             NSBezierPath(ovalIn: inset).fill()
 
-            // A hollow ring when searching reads as "still looking" at a glance.
             if !connected {
                 NSColor.white.withAlphaComponent(0.9).setStroke()
                 let ring = NSBezierPath(ovalIn: inset.insetBy(dx: 3.5, dy: 3.5))
@@ -110,7 +159,6 @@ final class MenuBarManager: NSObject, ObservableObject {
                 ring.stroke()
             }
             if webcamActive {
-                // Green camera badge dot in top-right corner when Phone as Webcam is active.
                 NSColor.systemGreen.setFill()
                 NSBezierPath(ovalIn: NSRect(x: size.width - 5.5, y: size.height - 5.5, width: 5, height: 5)).fill()
             }

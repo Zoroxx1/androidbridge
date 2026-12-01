@@ -214,6 +214,10 @@ enum FeatureRouter {
         case PacketType.handoff.rawValue, PacketType.handoffFromAndroid.rawValue:
             HandoffHandler.shared.handleFromAndroid(json)
 
+        // Phone battery telemetry ------------------------------------------
+        case PacketType.battery.rawValue:
+            BatteryStore.shared.update(from: json)
+
         default:
             break
         }

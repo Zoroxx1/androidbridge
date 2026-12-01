@@ -18,6 +18,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import com.androidbridge.R
+import com.androidbridge.features.BatteryHandler
 import com.androidbridge.features.CallHandler
 import com.androidbridge.features.CameraStreamHandler
 import com.androidbridge.features.ClipboardHandler
@@ -110,6 +111,7 @@ class BridgeService : Service() {
     private lateinit var handoff: HandoffHandler
     private lateinit var contacts: ContactsHandler
     private lateinit var webcam: CameraStreamHandler
+    private lateinit var battery: BatteryHandler
     @OptIn(ExperimentalCoroutinesApi::class)
     private val fileScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
@@ -297,6 +299,9 @@ class BridgeService : Service() {
             notifyStatus()
             if (active) recordActivity("Webcam active")
         }
+        battery = BatteryHandler(this, connection) { snap ->
+            BridgeAgentService.instance?.broadcastBatterySnapshot(snap)
+        }
 
         val mirrorFilter = IntentFilter().apply {
             addAction(ACTION_START_MIRROR)
@@ -321,6 +326,7 @@ class BridgeService : Service() {
         connection.start()
         webRtc.start()
         handoff.register()
+        battery.register()
         applyFeatureState()
         bindNotificationSink()
 
@@ -346,6 +352,7 @@ class BridgeService : Service() {
         }
         webcam.stop()
         mirror.stop()
+        battery.unregister()
         handoff.unregister()
         clipboard.unregister()
         sms.unregister()
@@ -370,6 +377,7 @@ class BridgeService : Service() {
         wakeFromIdle()
         notifyStatus()
         statusListener?.onStatusChanged(true, description)
+        battery.sendCurrent(force = true)
         if (feature(Feature.SMS)) sms.loadHistory()
         contacts.syncAll()
         mainHandler.removeCallbacks(contactsResyncTask)

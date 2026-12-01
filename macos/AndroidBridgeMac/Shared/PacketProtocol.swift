@@ -46,6 +46,7 @@ enum PacketType: String {
     case webcamError = "webcam_error"
     case webcamRotation = "webcam_rotation"
     case dragFilesResolved = "drag_files_resolved"
+    case battery = "battery"
 
     // Mac -> Android
     case sendSms = "send_sms"

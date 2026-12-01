@@ -628,6 +628,13 @@ final class TransferEngine: @unchecked Sendable {
             onConnectionChanged?(false, "")
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": false, "serial": ""])
+                Task { @MainActor in
+                    if case .connected = ConnectionManager.shared.state {
+                        // Wi-Fi bridge still active
+                    } else {
+                        BatteryStore.shared.clear()
+                    }
+                }
             }
         }
         let err = NSError(domain: "AndroidBridge.Agent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Phone agent disconnected"])
@@ -826,6 +833,16 @@ final class TransferEngine: @unchecked Sendable {
         case "agent_status":
             let canDraw = (json["canDrawOverlays"] as? Bool) ?? true
             onAgentStatus?(canDraw)
+
+        case "battery":
+            if let num = json["level"] as? NSNumber {
+                let lvl = num.intValue
+                let chg = (json["charging"] as? Bool) ?? ((json["charging"] as? NSNumber)?.boolValue ?? false)
+                let plugged = (json["plugged"] as? String) ?? "none"
+                Task { @MainActor in
+                    BatteryStore.shared.update(level: lvl, charging: chg, plugged: plugged)
+                }
+            }
 
         case "drag_payload":
             let dragId = json["dragId"] as? String ?? ""
