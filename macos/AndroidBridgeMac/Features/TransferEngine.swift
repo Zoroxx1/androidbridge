@@ -59,7 +59,15 @@ final class TransferEngine: @unchecked Sendable {
     private var activeSerial: String = ""
     private var activeForwardPort: UInt16 = 0
     private var pendingBootstrapToken: String = ""
-    private var reconnectTimer: DispatchSourceTimer?
+    private var trackerConnection: NWConnection?
+    private var trackerBuffer = Data()
+    private var trackerExpectingOKAY = true
+    private var trackerRetryWork: DispatchWorkItem?
+    private var trackerBackoffIndex = 0
+    private var didKickAdbServer = false
+    private var isStarted = false
+    private var isAsleep = false
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var nextRequestId: Int32 = 100
 
     private let stateLock = NSLock()
@@ -119,14 +127,10 @@ final class TransferEngine: @unchecked Sendable {
 
     func start() {
         ioQueue.async {
-            if self.reconnectTimer != nil { return }
-            let timer = DispatchSource.makeTimerSource(queue: self.ioQueue)
-            timer.schedule(deadline: .now(), repeating: .seconds(4))
-            timer.setEventHandler { [weak self] in
-                self?.ensureConnected()
-            }
-            timer.resume()
-            self.reconnectTimer = timer
+            guard !self.isStarted else { return }
+            self.isStarted = true
+            self.installSleepWakeObservers()
+            self.startAdbDeviceTracker()
         }
     }
 
@@ -135,8 +139,8 @@ final class TransferEngine: @unchecked Sendable {
             guard !serial.isEmpty else { return }
             if self.activeSerial != serial {
                 self.activeSerial = serial
-                if !self.isConnected {
-                    self.ensureConnected()
+                if !self.isConnected && !self.isAsleep {
+                    self.ensureConnected(explicitSerial: serial)
                 }
             }
         }
@@ -144,17 +148,169 @@ final class TransferEngine: @unchecked Sendable {
 
     func stop() {
         ioQueue.async {
-            self.reconnectTimer?.cancel()
-            self.reconnectTimer = nil
+            self.isStarted = false
+            self.removeSleepWakeObservers()
+            self.trackerRetryWork?.cancel()
+            self.trackerRetryWork = nil
+            self.trackerConnection?.cancel()
+            self.trackerConnection = nil
             self.connection?.cancel()
             self.connection = nil
             self.cleanupActiveForward()
         }
     }
 
-    private func ensureConnected() {
+    private func installSleepWakeObservers() {
+        guard workspaceObservers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        let sleepObs = ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.ioQueue.async {
+                guard let self else { return }
+                self.isAsleep = true
+                self.trackerRetryWork?.cancel()
+                self.trackerRetryWork = nil
+                self.trackerConnection?.cancel()
+                self.trackerConnection = nil
+            }
+        }
+        let wakeObs = ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.ioQueue.async {
+                guard let self else { return }
+                self.isAsleep = false
+                self.trackerBackoffIndex = 0
+                if self.isStarted {
+                    self.startAdbDeviceTracker()
+                }
+            }
+        }
+        workspaceObservers = [sleepObs, wakeObs]
+    }
+
+    private func removeSleepWakeObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { ws.removeObserver(obs) }
+        workspaceObservers.removeAll()
+    }
+
+    /// BAT-03: Event-driven ADB device tracking over persistent TCP 127.0.0.1:5037 (`host:track-devices`),
+    /// eliminating 4-second `adb devices` process spawning.
+    private func startAdbDeviceTracker() {
+        guard isStarted, !isAsleep else { return }
+        trackerRetryWork?.cancel()
+        trackerRetryWork = nil
+        trackerConnection?.cancel()
+        trackerBuffer.removeAll(keepingCapacity: true)
+        trackerExpectingOKAY = true
+
+        guard let port = NWEndpoint.Port(rawValue: 5037) else { return }
+        let conn = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        trackerConnection = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.trackerBackoffIndex = 0
+                self.didKickAdbServer = false
+                let cmd = Data("0012host:track-devices".utf8)
+                conn.send(content: cmd, completion: .contentProcessed { [weak self] err in
+                    if err != nil {
+                        self?.scheduleTrackerReconnect()
+                    } else {
+                        self?.receiveTrackerNext(conn)
+                    }
+                })
+            case .failed, .cancelled:
+                if self.trackerConnection === conn {
+                    self.trackerConnection = nil
+                    self.scheduleTrackerReconnect()
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: ioQueue)
+    }
+
+    private func receiveTrackerNext(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+            guard let self, self.trackerConnection === conn else { return }
+            if let data, !data.isEmpty {
+                self.trackerBuffer.append(data)
+                self.drainTrackerBuffer()
+            }
+            if isComplete || error != nil {
+                conn.cancel()
+            } else {
+                self.receiveTrackerNext(conn)
+            }
+        }
+    }
+
+    private func drainTrackerBuffer() {
+        if trackerExpectingOKAY {
+            guard trackerBuffer.count >= 4 else { return }
+            let status = String(data: trackerBuffer.prefix(4), encoding: .utf8) ?? ""
+            trackerBuffer.removeFirst(4)
+            trackerExpectingOKAY = false
+            guard status == "OKAY" else {
+                trackerConnection?.cancel()
+                return
+            }
+        }
+        while trackerBuffer.count >= 4 {
+            let lenHex = String(data: trackerBuffer.prefix(4), encoding: .utf8) ?? ""
+            guard let payloadLen = Int(lenHex, radix: 16), payloadLen >= 0 else {
+                trackerConnection?.cancel()
+                return
+            }
+            guard trackerBuffer.count >= 4 + payloadLen else { break }
+            let payload = Data(trackerBuffer.dropFirst(4).prefix(payloadLen))
+            trackerBuffer.removeFirst(4 + payloadLen)
+            let text = String(data: payload, encoding: .utf8) ?? ""
+            handleTrackedDevicesPayload(text)
+        }
+    }
+
+    private func handleTrackedDevicesPayload(_ text: String) {
+        let online = text.split(separator: "\n").compactMap { line -> String? in
+            let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+            guard parts.count >= 2, parts[1] == "device" else { return nil }
+            return String(parts[0])
+        }
+        if online.isEmpty {
+            if isConnected {
+                connection?.cancel()
+            }
+            return
+        }
+        let chosen = (!activeSerial.isEmpty && online.contains(activeSerial)) ? activeSerial : online[0]
+        if !isConnected {
+            ensureConnected(explicitSerial: chosen)
+        }
+    }
+
+    private func scheduleTrackerReconnect() {
+        guard isStarted, !isAsleep else { return }
+        if !didKickAdbServer {
+            didKickAdbServer = true
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                _ = self?.runAdb(["start-server"])
+            }
+        }
+        let delays: [TimeInterval] = [2, 5, 15, 60]
+        let delay = delays[min(trackerBackoffIndex, delays.count - 1)]
+        trackerBackoffIndex = min(trackerBackoffIndex + 1, delays.count - 1)
+        trackerRetryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.startAdbDeviceTracker()
+        }
+        trackerRetryWork = work
+        ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func ensureConnected(explicitSerial: String? = nil) {
         if isConnected { return }
-        guard let serial = resolveOnlineSerial() else { return }
+        guard let serial = explicitSerial ?? resolveOnlineSerial() else { return }
         activeSerial = serial
         guard let port = establishAdbForward(serial: serial) else { return }
         openTCPConnection(port: port)

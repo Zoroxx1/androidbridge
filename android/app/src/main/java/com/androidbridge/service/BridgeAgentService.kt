@@ -62,10 +62,16 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -131,10 +137,10 @@ class BridgeAgentService : Service() {
     )
 
     private val dragSessions = ConcurrentHashMap<String, ActiveDragSession>()
+    private val dragExpiryJobs = ConcurrentHashMap<String, Job>()
     private val clients = CopyOnWriteArrayList<ClientSession>()
-    private val acceptExecutor = Executors.newSingleThreadExecutor()
-    private val workerExecutor = Executors.newCachedThreadPool()
-    private val cleanupScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(6))
     private val mainHandler = Handler(Looper.getMainLooper())
     private val overlayHosts = ConcurrentHashMap<Int, DragOverlayHost>()
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -157,8 +163,7 @@ class BridgeAgentService : Service() {
         startForegroundNotification()
         startServer()
         registerDisplayWatcher()
-        ensureDragOverlays()
-        cleanupScheduler.scheduleAtFixedRate(::pruneExpiredDrags, 1, 1, TimeUnit.MINUTES)
+        reconcileDragOverlays()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -171,7 +176,7 @@ class BridgeAgentService : Service() {
         }
         startForegroundNotification()
         if (!running) startServer()
-        ensureDragOverlays()
+        reconcileDragOverlays()
         return START_STICKY
     }
 
@@ -188,6 +193,8 @@ class BridgeAgentService : Service() {
         serverSocket = null
         for (c in clients) c.close()
         clients.clear()
+        for (job in dragExpiryJobs.values) job.cancel()
+        dragExpiryJobs.clear()
         for (s in dragSessions.values) {
             try {
                 s.permissions?.release()
@@ -195,9 +202,7 @@ class BridgeAgentService : Service() {
             }
         }
         dragSessions.clear()
-        acceptExecutor.shutdownNow()
-        workerExecutor.shutdownNow()
-        cleanupScheduler.shutdownNow()
+        serviceScope.cancel()
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -239,6 +244,11 @@ class BridgeAgentService : Service() {
             }
         }
         dragSessions[dragId] = ActiveDragSession(dragId, permissions, items)
+        dragExpiryJobs.remove(dragId)?.cancel()
+        dragExpiryJobs[dragId] = serviceScope.launch {
+            delay(TimeUnit.MINUTES.toMillis(5))
+            releaseDragSession(dragId)
+        }
 
         val arr = JsonArray()
         for (item in items) {
@@ -273,6 +283,7 @@ class BridgeAgentService : Service() {
     }
 
     fun releaseDragSession(dragId: String) {
+        dragExpiryJobs.remove(dragId)?.cancel()
         val removed = dragSessions.remove(dragId) ?: return
         try {
             removed.permissions?.release()
@@ -284,10 +295,26 @@ class BridgeAgentService : Service() {
         }
     }
 
-    // ------------------------------------------------------------- Always-On-Top Drag Overlay (Samsung-Safe)
+    // ------------------------------------------------------------- Dynamic Drag Overlay (BAT-02)
+
+    private fun shouldAttachOverlays(): Boolean =
+        clients.isNotEmpty() || BridgeService.instance?.isScreenMirrorRunning() == true
+
+    fun reconcileDragOverlays() {
+        if (shouldAttachOverlays()) {
+            ensureDragOverlays()
+        } else {
+            removeAllDragOverlays()
+        }
+    }
 
     fun ensureDragOverlays() {
         mainHandler.post {
+            if (!shouldAttachOverlays()) {
+                for ((_, host) in overlayHosts) host.detach()
+                overlayHosts.clear()
+                return@post
+            }
             if (!Settings.canDrawOverlays(this)) return@post
             val dm = getSystemService(DisplayManager::class.java) ?: return@post
             val activeIds = mutableSetOf<Int>()
@@ -590,15 +617,6 @@ class BridgeAgentService : Service() {
         return null
     }
 
-    private fun pruneExpiredDrags() {
-        val cutoff = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5)
-        for ((id, session) in dragSessions) {
-            if (session.createdAt < cutoff) {
-                releaseDragSession(id)
-            }
-        }
-    }
-
     private fun broadcastJson(json: JsonObject) {
         for (client in clients) {
             client.sendJson(json)
@@ -648,7 +666,7 @@ class BridgeAgentService : Service() {
 
     private fun startServer() {
         running = true
-        acceptExecutor.execute {
+        serviceScope.launch(Dispatchers.IO) {
             try {
                 val ss = LocalServerSocket(ABSTRACT_SOCKET_NAME)
                 serverSocket = ss
@@ -666,7 +684,7 @@ class BridgeAgentService : Service() {
                         continue
                     }
                     val session = ClientSession(socket)
-                    workerExecutor.execute { session.runLoop() }
+                    serviceScope.launch { session.runLoop() }
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "agent server failed: ${t.message}")
@@ -798,6 +816,7 @@ class BridgeAgentService : Service() {
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             clients.remove(this)
+            reconcileDragOverlays()
             for (push in activePushes.values) push.abort()
             activePushes.clear()
             try {
@@ -841,6 +860,7 @@ class BridgeAgentService : Service() {
                 authenticated = true
                 socket.soTimeout = 0
                 clients.add(this)
+                reconcileDragOverlays()
                 sendJson(JsonObject().apply { addProperty("type", "auth_ok") })
 
                 while (!closed.get() && running) {
@@ -890,11 +910,11 @@ class BridgeAgentService : Service() {
                 "hello" -> {
                     Log.i(TAG, "hello from Mac: ${json.get("device_name")?.asString}")
                 }
-                "list" -> workerExecutor.execute { handleList(id, json) }
-                "thumb" -> workerExecutor.execute { handleThumb(id, json) }
-                "fetch" -> workerExecutor.execute { handleFetch(id, json) }
-                "fetch_dir" -> workerExecutor.execute { handleFetchDir(id, json) }
-                "search" -> workerExecutor.execute { handleSearch(id, json) }
+                "list" -> serviceScope.launch { handleList(id, json) }
+                "thumb" -> serviceScope.launch { handleThumb(id, json) }
+                "fetch" -> serviceScope.launch { handleFetch(id, json) }
+                "fetch_dir" -> serviceScope.launch { handleFetchDir(id, json) }
+                "search" -> serviceScope.launch { handleSearch(id, json) }
                 "push" -> handlePushStart(id, json)
                 "push_done" -> handlePushFinish(id)
                 "cancel" -> {

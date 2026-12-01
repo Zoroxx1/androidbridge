@@ -31,8 +31,13 @@ import com.androidbridge.shared.BridgePrefs
 import com.androidbridge.shared.Feature
 import com.androidbridge.shared.Packet
 import com.androidbridge.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.security.SecureRandom
-import java.util.concurrent.Executors
 
 /**
  * Foreground service owning the TLS socket, discovery lanes, contacts/call-log sync,
@@ -105,7 +110,8 @@ class BridgeService : Service() {
     private lateinit var handoff: HandoffHandler
     private lateinit var contacts: ContactsHandler
     private lateinit var webcam: CameraStreamHandler
-    private val fileExecutor = Executors.newSingleThreadExecutor()
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val fileScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     @Volatile
     private var lastProgressNotifyAt = 0L
@@ -119,14 +125,18 @@ class BridgeService : Service() {
         }
     }
 
-    private val idleCheckTask = object : Runnable {
-        override fun run() {
-            val idleMs = System.currentTimeMillis() - lastTrafficAt
-            if (!lowPowerMode && idleMs >= IDLE_TIMEOUT_MS) {
-                enterLowPowerMode()
-            }
-            mainHandler.postDelayed(this, 15_000L)
+    private val idleCheckTask = Runnable {
+        val idleMs = System.currentTimeMillis() - lastTrafficAt
+        if (!lowPowerMode && idleMs >= IDLE_TIMEOUT_MS) {
+            enterLowPowerMode()
+        } else if (!lowPowerMode) {
+            armIdleTimer((IDLE_TIMEOUT_MS - idleMs).coerceAtLeast(1_000L))
         }
+    }
+
+    private fun armIdleTimer(delayMs: Long = IDLE_TIMEOUT_MS) {
+        mainHandler.removeCallbacks(idleCheckTask)
+        mainHandler.postDelayed(idleCheckTask, delayMs)
     }
 
     private val mirrorActionReceiver = object : BroadcastReceiver() {
@@ -178,6 +188,7 @@ class BridgeService : Service() {
 
     fun recordActivity(label: String) {
         lastTrafficAt = System.currentTimeMillis()
+        armIdleTimer()
         BridgePrefs.storeLastActivity(this, label, lastTrafficAt)
         notifyStatus()
     }
@@ -188,6 +199,7 @@ class BridgeService : Service() {
 
     fun wakeFromIdle() {
         lastTrafficAt = System.currentTimeMillis()
+        armIdleTimer()
         if (!lowPowerMode) return
         lowPowerMode = false
         mdns.registerService()
@@ -263,7 +275,10 @@ class BridgeService : Service() {
             context = this,
             sink = connection,
             enabled = { feature(Feature.SCREEN_MIRROR) },
-            onStopped = { notifyStatus() },
+            onStopped = {
+                BridgeAgentService.instance?.reconcileDragOverlays()
+                notifyStatus()
+            },
             onRequestCapturePermission = {
                 val intent = Intent(this, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -271,7 +286,7 @@ class BridgeService : Service() {
                 startActivity(intent)
             },
             onSendDraggedFile = { file ->
-                fileExecutor.execute {
+                fileScope.launch {
                     files.sendLocalFile(file, destination = "desktop")
                 }
             },
@@ -309,8 +324,7 @@ class BridgeService : Service() {
         applyFeatureState()
         bindNotificationSink()
 
-        mainHandler.removeCallbacks(idleCheckTask)
-        mainHandler.postDelayed(idleCheckTask, 15_000L)
+        armIdleTimer()
 
         notifyStatus()
         return START_STICKY
@@ -339,6 +353,7 @@ class BridgeService : Service() {
         connection.stop()
         webRtc.stop()
         mdns.unregisterService()
+        fileScope.cancel()
 
         NotificationHandler.instance?.let { it.sink = null }
         instance = null
@@ -511,18 +526,19 @@ class BridgeService : Service() {
             }
         }
         mirror.start(resultCode, data)
+        BridgeAgentService.instance?.reconcileDragOverlays()
     }
 
     fun sendFile(uri: Uri, displayName: String, size: Long) {
         wakeFromIdle()
-        fileExecutor.execute {
+        fileScope.launch {
             files.sendFile(uri, displayName, size)
         }
     }
 
     fun sendFiles(uris: List<Uri>) {
         wakeFromIdle()
-        fileExecutor.execute {
+        fileScope.launch {
             for (uri in uris) {
                 files.sendFile(uri)
             }

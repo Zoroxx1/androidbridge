@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import AVFoundation
 import CoreMedia
 import Foundation
@@ -22,8 +23,9 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
 
     private var displayLayer: AVSampleBufferDisplayLayer?
     private var formatDescription: CMVideoFormatDescription?
-    private var decompressionSession: VTDecompressionSession?
-    private var latestPixelBuffer: CVPixelBuffer?
+    /// BAT-04: Lightweight encoded AVCC GOP ring buffer (reset on IDR NAL type 5) decoded ONLY on "Save Frame" click.
+    private var gopRingBuffer: [Data] = []
+    private static let maxGopFrames = 120
 
     private var audioEngine: AVAudioEngine?
     private var audioPlayerNode: AVAudioPlayerNode?
@@ -285,12 +287,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         isStreaming = false
         formatApplied = false
         formatDescription = nil
-        latestPixelBuffer = nil
+        gopRingBuffer.removeAll(keepingCapacity: false)
         stopMirrorAudio()
-        if let session = decompressionSession {
-            VTDecompressionSessionInvalidate(session)
-            decompressionSession = nil
-        }
         statusLabel.stringValue = "Waiting for phone screen capture…"
         statusLabel.isHidden = false
         ConnectionManager.shared.send(
@@ -516,7 +514,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         }
 
         formatDescription = description
-        rebuildDecompressionSession(for: description)
+        gopRingBuffer.removeAll(keepingCapacity: true)
         formatApplied = true
         isStreaming = true
         statusLabel.isHidden = true
@@ -596,57 +594,101 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         if displayLayer.isReadyForMoreMediaData {
             displayLayer.enqueue(sample)
         }
-        decodeFrameForCapture(sample)
+        recordGopFrame(avcc)
     }
 
-    // ------------------------------------------------------------- VideoToolbox capture
+    // ------------------------------------------------------------- On-Demand VideoToolbox Capture (BAT-04)
 
-    private func rebuildDecompressionSession(for description: CMVideoFormatDescription) {
-        if let old = decompressionSession {
-            VTDecompressionSessionInvalidate(old)
-            decompressionSession = nil
+    private func recordGopFrame(_ avcc: Data) {
+        if containsIDRNal(avcc) {
+            gopRingBuffer.removeAll(keepingCapacity: true)
         }
-        let attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-        ]
-        var session: VTDecompressionSession?
-        let status = VTDecompressionSessionCreate(
+        if gopRingBuffer.count >= Self.maxGopFrames {
+            gopRingBuffer.removeFirst()
+        }
+        gopRingBuffer.append(avcc)
+    }
+
+    private func containsIDRNal(_ avcc: Data) -> Bool {
+        var idx = 0
+        while idx + 4 < avcc.count {
+            let len = Int(avcc[idx]) << 24 | Int(avcc[idx + 1]) << 16 | Int(avcc[idx + 2]) << 8 | Int(avcc[idx + 3])
+            idx += 4
+            guard len > 0, idx + len <= avcc.count else { break }
+            if (avcc[idx] & 0x1F) == 5 { return true }
+            idx += len
+        }
+        return false
+    }
+
+    private func makeSampleBuffer(avcc: Data, description: CMVideoFormatDescription) -> CMSampleBuffer? {
+        var blockBuffer: CMBlockBuffer?
+        var status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: avcc.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: avcc.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr, let buffer = blockBuffer else { return nil }
+        status = avcc.withUnsafeBytes { rawBuffer -> OSStatus in
+            guard let base = rawBuffer.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: buffer, offsetIntoDestination: 0, dataLength: avcc.count)
+        }
+        guard status == noErr else { return nil }
+        var sampleBuffer: CMSampleBuffer?
+        var sampleSize = avcc.count
+        status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: buffer,
+            formatDescription: description,
+            sampleCount: 1,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        return status == noErr ? sampleBuffer : nil
+    }
+
+    private final class PixelBufferBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer: CVPixelBuffer?
+        func set(_ b: CVPixelBuffer) { lock.lock(); buffer = b; lock.unlock() }
+        func get() -> CVPixelBuffer? { lock.lock(); defer { lock.unlock() }; return buffer }
+    }
+
+    private func latestFramePNGData() -> Data? {
+        guard let description = formatDescription, !gopRingBuffer.isEmpty else { return nil }
+        let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA]
+        var sessionOut: VTDecompressionSession?
+        guard VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             formatDescription: description,
             decoderSpecification: nil,
             imageBufferAttributes: attrs as CFDictionary,
             outputCallback: nil,
-            decompressionSessionOut: &session
-        )
-        if status == noErr {
-            decompressionSession = session
-        }
-    }
+            decompressionSessionOut: &sessionOut
+        ) == noErr, let session = sessionOut else { return nil }
+        defer { VTDecompressionSessionInvalidate(session) }
 
-    private final class SendableImageBuffer: @unchecked Sendable {
-        let buffer: CVImageBuffer
-        init(_ buffer: CVImageBuffer) { self.buffer = buffer }
-    }
-
-    private func decodeFrameForCapture(_ sample: CMSampleBuffer) {
-        guard let session = decompressionSession else { return }
-        var infoFlags = VTDecodeInfoFlags()
-        VTDecompressionSessionDecodeFrame(
-            session,
-            sampleBuffer: sample,
-            flags: [],
-            infoFlagsOut: &infoFlags
-        ) { [weak self] status, _, imageBuffer, _, _ in
-            guard status == noErr, let imageBuffer else { return }
-            let box = SendableImageBuffer(imageBuffer)
-            Task { @MainActor in
-                self?.latestPixelBuffer = box.buffer
+        let box = PixelBufferBox()
+        for avcc in gopRingBuffer {
+            guard let sample = makeSampleBuffer(avcc: avcc, description: description) else { continue }
+            var infoFlags = VTDecodeInfoFlags()
+            VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: &infoFlags) { status, _, imageBuffer, _, _ in
+                if status == noErr, let imageBuffer {
+                    box.set(imageBuffer)
+                }
             }
         }
-    }
-
-    private func latestFramePNGData() -> Data? {
-        guard let pixelBuffer = latestPixelBuffer else { return nil }
+        VTDecompressionSessionWaitForAsynchronousFrames(session)
+        guard let pixelBuffer = box.get() else { return nil }
         var cgImageOut: CGImage?
         let status = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImageOut)
         guard status == noErr, let cgImage = cgImageOut else { return nil }
@@ -886,12 +928,16 @@ final class CastControlsHUD: NSObject {
     static let shared = CastControlsHUD()
 
     private var panel: NSPanel?
-    private var trackingTimer: Timer?
+    private var axObserver: AXObserver?
+    private var observedAppElement: AXUIElement?
+    private var activateObserver: NSObjectProtocol?
+    private var bootstrapRetryCount = 0
     private var serial: String = ""
     private var isDexMode: Bool = false
     private var isHidMode: Bool = false
     private var isCollapsed: Bool = false
     private var scrcpyPID: pid_t = 0
+    private var cachedDexDisplayId: String?
 
     private var actionButtons: [NSButton] = []
     private var modeButton: NSButton?
@@ -909,31 +955,105 @@ final class CastControlsHUD: NSObject {
         self.isDexMode = dexMode
         self.isHidMode = hidInputMode
         self.scrcpyPID = scrcpyPID
+        self.cachedDexDisplayId = nil
+        self.bootstrapRetryCount = 0
         if panel == nil {
             buildPanel()
         }
         TransferEngine.shared.updatePreferredSerial(serial)
         DragBridgeController.shared.ensurePhoneAgentReady(serial: serial)
         updateButtonStates()
-        startTracking()
+        startObservingScrcpy()
         syncToScrcpyWindow()
     }
 
     func hide() {
-        trackingTimer?.invalidate()
-        trackingTimer = nil
+        stopObservingScrcpy()
         scrcpyPID = 0
+        cachedDexDisplayId = nil
         panel?.orderOut(nil)
         DragBridgeController.shared.hide()
     }
 
-    private func startTracking() {
-        trackingTimer?.invalidate()
-        trackingTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+    /// BAT-04: Event-driven AXObserver + NSWorkspace activation notifications (zero CGWindowListCopyWindowInfo polling).
+    private func startObservingScrcpy() {
+        stopObservingScrcpy()
+        guard scrcpyPID > 0 else { return }
+
+        var obs: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, _ in
+            Task { @MainActor in
+                CastControlsHUD.shared.syncToScrcpyWindow()
+            }
+        }
+        if AXObserverCreate(scrcpyPID, callback, &obs) == .success, let observer = obs {
+            let appEl = AXUIElementCreateApplication(scrcpyPID)
+            let notes: [CFString] = [
+                kAXMovedNotification as CFString,
+                kAXResizedNotification as CFString,
+                kAXMainWindowChangedNotification as CFString,
+                kAXFocusedWindowChangedNotification as CFString,
+                kAXUIElementDestroyedNotification as CFString,
+                kAXWindowCreatedNotification as CFString,
+            ]
+            for n in notes {
+                AXObserverAddNotification(observer, appEl, n, nil)
+            }
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            axObserver = observer
+            observedAppElement = appEl
+        }
+
+        activateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             Task { @MainActor in
                 self?.syncToScrcpyWindow()
             }
         }
+    }
+
+    private func stopObservingScrcpy() {
+        if let obs = axObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            axObserver = nil
+        }
+        observedAppElement = nil
+        if let act = activateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(act)
+            activateObserver = nil
+        }
+    }
+
+    private func queryScrcpyWindowRect() -> CGRect? {
+        guard let appEl = observedAppElement else { return nil }
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
+            var windowsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+               let list = windowsRef as? [AXUIElement], let first = list.first {
+                winRef = first
+            }
+        }
+        guard let winCF = winRef, CFGetTypeID(winCF) == AXUIElementGetTypeID() else { return nil }
+        let winEl = unsafeDowncast(winCF, to: AXUIElement.self)
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(winEl, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(winEl, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posCF = posRef, let sizeCF = sizeRef,
+              CFGetTypeID(posCF) == AXValueGetTypeID(),
+              CFGetTypeID(sizeCF) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        AXValueGetValue(unsafeDowncast(posCF, to: AXValue.self), .cgPoint, &pt)
+        AXValueGetValue(unsafeDowncast(sizeCF, to: AXValue.self), .cgSize, &sz)
+        guard sz.height > 100 else { return nil }
+        return CGRect(origin: pt, size: sz)
     }
 
     /// Anchors the minimal strip into the top-left titlebar of the scrcpy window
@@ -942,30 +1062,19 @@ final class CastControlsHUD: NSObject {
     private func syncToScrcpyWindow() {
         guard scrcpyPID > 0, let panel else { return }
 
-        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        guard let cgRect = queryScrcpyWindowRect() else {
             panel.orderOut(nil)
             DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
-            return
-        }
-
-        var scrcpyRect: CGRect?
-        for info in windowList {
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
-                  ownerPID == scrcpyPID,
-                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  rect.height > 100 else {
-                continue
+            // One-time bounded bootstrap retry while scrcpy creates its initial window.
+            if bootstrapRetryCount < 15 {
+                bootstrapRetryCount += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.syncToScrcpyWindow()
+                }
             }
-            scrcpyRect = rect
-            break
-        }
-
-        guard let cgRect = scrcpyRect else {
-            panel.orderOut(nil)
-            DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
             return
         }
+        bootstrapRetryCount = 15
 
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let selfPID = ProcessInfo.processInfo.processIdentifier
