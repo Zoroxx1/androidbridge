@@ -1,0 +1,1155 @@
+import AppKit
+import AVFoundation
+import CoreMedia
+import Foundation
+import VideoToolbox
+
+/// Screen mirror — Mac side.
+///
+/// - Handles `mirror_permission_needed` alert ("Tap 'Start Now' on your phone to begin mirroring.")
+/// - Handles `video_rotation` (width/height aspect-preserving resize keeping same area)
+/// - Plays forwarded system audio via AVAudioEngine + AVAudioPlayerNode
+/// - Sends tap, drag-swipe, scrollWheel swipe (0.3 scale), keyDown keyCode, and >500ms hold-drag file requests
+/// - Toolbar includes "Samsung DeX" toggle button and handles `dex_unavailable` alert
+@MainActor
+final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+
+    static let shared = ScreenMirrorWindow()
+
+    private static let toolbarIdentifier = NSToolbar.Identifier("ScreenMirrorToolbar")
+    private static let saveFrameItemIdentifier = NSToolbarItem.Identifier("SaveFrame")
+    private static let dexItemIdentifier = NSToolbarItem.Identifier("SamsungDeX")
+
+    private var displayLayer: AVSampleBufferDisplayLayer?
+    private var formatDescription: CMVideoFormatDescription?
+    private var decompressionSession: VTDecompressionSession?
+    private var latestPixelBuffer: CVPixelBuffer?
+
+    private var audioEngine: AVAudioEngine?
+    private var audioPlayerNode: AVAudioPlayerNode?
+    private var audioFormat: AVAudioFormat?
+
+    private let mirrorView: MirrorView
+    private let statusLabel = NSTextField(labelWithString: "Waiting for phone screen capture…")
+
+    private var formatApplied = false
+
+    private(set) var isStreaming = false
+
+    private init() {
+        let view = MirrorView(frame: NSRect(x: 0, y: 0, width: 420, height: 780))
+        mirrorView = view
+
+        let window = NSWindow(
+            contentRect: view.frame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "AndroidBridge — Screen"
+        window.contentView = view
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        super.init(window: window)
+        window.delegate = self
+
+        let toolbar = NSToolbar(identifier: Self.toolbarIdentifier)
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        window.toolbar = toolbar
+
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+
+        let layer = AVSampleBufferDisplayLayer()
+        layer.frame = view.bounds
+        layer.videoGravity = .resizeAspect
+        view.layer?.addSublayer(layer)
+        displayLayer = layer
+
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .center
+        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(statusLabel)
+        NSLayoutConstraint.activate([
+            statusLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            statusLabel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -16),
+        ])
+
+        view.onTap = { [weak self] x, y in
+            self?.sendTap(x: x, y: y)
+        }
+        view.onSwipe = { [weak self] x1, y1, x2, y2 in
+            self?.sendSwipe(x1: x1, y1: y1, x2: x2, y2: y2)
+        }
+        view.onKeyDown = { [weak self] keyCode, text in
+            self?.sendKey(keyCode: keyCode, text: text)
+        }
+        view.onDragFileOut = { [weak self] x, y in
+            self?.sendDragFileRequest(x: x, y: y)
+        }
+        view.isStreamingProvider = { [weak self] in
+            self?.isStreaming == true
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    private var scrcpyProcess: Process?
+
+    /// Launches direct zero-prompt screen cast via scrcpy (USB or wireless ADB).
+    /// Set `dexMode: true` to open a 1920x1080 virtual desktop display (Samsung DeX style).
+    private var activeCastSerial: String?
+    private var activeDexMode: Bool = false
+    private var activeHidInputMode: Bool = false
+
+    func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool = false) {
+        if let existing = scrcpyProcess, existing.isRunning {
+            existing.terminate()
+            scrcpyProcess = nil
+        }
+
+        let scrcpyPath = "/opt/homebrew/bin/scrcpy"
+        let adbPath = "/opt/homebrew/bin/adb"
+
+        guard FileManager.default.isExecutableFile(atPath: scrcpyPath) else {
+            show()
+            ConnectionManager.shared.send(type: .mirrorStart)
+            return
+        }
+
+        let rawHost = ConnectionManager.shared.connectedHost ?? ""
+        let phoneIP = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            env["ADB"] = adbPath
+
+            func runAdb(_ args: [String]) -> String {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: adbPath)
+                p.arguments = args
+                p.environment = env
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                p.standardOutput = outPipe
+                p.standardError = errPipe
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                } catch {
+                    return error.localizedDescription
+                }
+                let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                return out + err
+            }
+
+            func onlineSerials() -> [String] {
+                let out = runAdb(["devices"])
+                return out.split(separator: "\n").dropFirst().compactMap { line in
+                    let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                    guard parts.count >= 2, parts[1] == "device" else { return nil }
+                    return String(parts[0])
+                }
+            }
+
+            var serials = onlineSerials()
+            var targetSerial: String? = serials.first
+
+            // Prefer an already-connected wireless/USB device; if none, connect via TCP/IP 5555.
+            if targetSerial == nil, !phoneIP.isEmpty {
+                let target = "\(phoneIP):5555"
+                _ = runAdb(["connect", target])
+                serials = onlineSerials()
+                targetSerial = serials.first(where: { $0 == target }) ?? serials.first
+            }
+
+            guard let chosenSerial = targetSerial else {
+                let hint = phoneIP.isEmpty
+                    ? "Make sure your phone is connected in AndroidBridge first, then plug in USB once and run: adb tcpip 5555"
+                    : "Could not reach ADB on \(phoneIP):5555. Plug your phone in via USB once and run: adb tcpip 5555 (or enable Wireless Debugging and run adb connect)."
+                Task { @MainActor in
+                    let alert = NSAlert()
+                    alert.messageText = "Wireless Cast Not Ready"
+                    alert.informativeText = hint
+                    alert.alertStyle = .informational
+                    alert.addButton(withTitle: "OK")
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                }
+                return
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: scrcpyPath)
+            proc.environment = env
+
+            if dexMode {
+                // Wake phone so the virtual display initializes even if the screen was off,
+                // and enable desktop taskbar/app-drawer decorations on external virtual displays.
+                _ = runAdb(["-s", chosenSerial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
+                _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "enable_freeform_support", "1"])
+                _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "1"])
+            }
+
+            var args = [
+                "-s", chosenSerial,
+                "--window-title", dexMode ? "AndroidBridge — Desktop (DeX)" : "AndroidBridge — Screen Cast",
+                "--video-bit-rate=8M",
+                "--max-fps=60",
+                "--stay-awake",
+            ]
+            if dexMode {
+                args.append(contentsOf: [
+                    "--new-display=1920x1080/240",
+                    "--turn-screen-off",
+                    "--power-off-on-close",
+                ])
+            }
+            if hidInputMode {
+                args.append(contentsOf: ["--mouse=uhid", "--keyboard=uhid"])
+            }
+            proc.arguments = args
+
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+
+            proc.terminationHandler = { terminated in
+                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                Task { @MainActor in
+                    if self.scrcpyProcess === terminated {
+                        self.scrcpyProcess = nil
+                        self.activeCastSerial = nil
+                        CastControlsHUD.shared.hide()
+                    }
+                    if terminated.terminationStatus != 0 && !errText.isEmpty {
+                        NSLog("AndroidBridge: scrcpy exited (\(terminated.terminationStatus)): \(errText)")
+                    }
+                }
+            }
+
+            do {
+                try proc.run()
+                let scrcpyPID = proc.processIdentifier
+                Task { @MainActor in
+                    self.scrcpyProcess = proc
+                    self.activeCastSerial = chosenSerial
+                    self.activeDexMode = dexMode
+                    self.activeHidInputMode = hidInputMode
+                    CastControlsHUD.shared.show(serial: chosenSerial, dexMode: dexMode, hidInputMode: hidInputMode, scrcpyPID: scrcpyPID)
+                }
+            } catch {
+                NSLog("AndroidBridge: scrcpy launch failed: \(error.localizedDescription)")
+                Task { @MainActor in
+                    self.show()
+                    ConnectionManager.shared.send(type: .mirrorStart)
+                }
+            }
+        }
+    }
+
+    func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(mirrorView)
+    }
+
+    func handlePermissionNeeded() {
+        let alert = NSAlert()
+        alert.messageText = "Screen Mirror Permission Needed"
+        alert.informativeText = "Tap 'Start Now' on your phone to begin mirroring."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    func handleDexUnavailable() {
+        let alert = NSAlert()
+        alert.messageText = "Samsung DeX"
+        alert.informativeText = "DeX is not available on this device."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        isStreaming = false
+        formatApplied = false
+        formatDescription = nil
+        latestPixelBuffer = nil
+        stopMirrorAudio()
+        if let session = decompressionSession {
+            VTDecompressionSessionInvalidate(session)
+            decompressionSession = nil
+        }
+        statusLabel.stringValue = "Waiting for phone screen capture…"
+        statusLabel.isHidden = false
+        ConnectionManager.shared.send(
+            type: .mirrorControl,
+            fields: ["action": "stop"]
+        )
+    }
+
+    // ------------------------------------------------------------ toolbar
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [Self.dexItemIdentifier, Self.saveFrameItemIdentifier, .flexibleSpace]
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [Self.dexItemIdentifier, .flexibleSpace, Self.saveFrameItemIdentifier]
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        if itemIdentifier == Self.dexItemIdentifier {
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "Samsung DeX"
+            item.toolTip = "Toggle Samsung DeX mode on phone"
+            item.image = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: "Samsung DeX")
+            item.target = self
+            item.action = #selector(toggleSamsungDex)
+            return item
+        }
+        guard itemIdentifier == Self.saveFrameItemIdentifier else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.label = "Save Frame"
+        item.toolTip = "Save current screen frame to Desktop"
+        item.image = NSImage(systemSymbolName: "camera", accessibilityDescription: "Save Frame")
+        item.target = self
+        item.action = #selector(saveFrameToDesktop)
+        return item
+    }
+
+    @objc private func toggleSamsungDex() {
+        ConnectionManager.shared.send(type: .dexToggle)
+    }
+
+    @objc private func saveFrameToDesktop() {
+        guard let data = latestFramePNGData() else {
+            flashStatus("No frame available yet")
+            return
+        }
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+        let stamp = Int(Date().timeIntervalSince1970)
+        let destination = desktop.appendingPathComponent("AndroidBridge_\(stamp).png")
+        do {
+            try data.write(to: destination)
+            flashStatus("Saved \(destination.lastPathComponent) to Desktop")
+        } catch {
+            flashStatus("Save failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func flashStatus(_ text: String) {
+        statusLabel.stringValue = text
+        statusLabel.textColor = .white
+        statusLabel.isHidden = false
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard let self else { return }
+            if self.isStreaming {
+                self.statusLabel.isHidden = true
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ rotation & audio
+
+    /// Resizes the window to match the new aspect ratio (width/height) while keeping the same area.
+    func applyRotation(_ json: [String: Any]) {
+        guard let window else { return }
+        let w = Double(Packet.int64(json, "width"))
+        let h = Double(Packet.int64(json, "height"))
+        guard w > 0, h > 0 else { return }
+
+        let currentSize = mirrorView.bounds.size
+        let area = max(Double(currentSize.width * currentSize.height), 420.0 * 780.0)
+        let aspect = w / h
+        let newWidth = max(min(sqrt(area * aspect), 1100.0), 280.0)
+        let newHeight = max(min(newWidth / aspect, 900.0), 280.0)
+
+        let oldFrame = window.frame
+        let contentRect = NSRect(origin: .zero, size: NSSize(width: newWidth, height: newHeight))
+        let newFrameSize = window.frameRect(forContentRect: contentRect).size
+        let newOrigin = NSPoint(
+            x: oldFrame.midX - newFrameSize.width / 2,
+            y: oldFrame.midY - newFrameSize.height / 2
+        )
+        window.setFrame(NSRect(origin: newOrigin, size: newFrameSize), display: true, animate: true)
+    }
+
+    func configureAudio(_ json: [String: Any]) {
+        let sampleRate = Packet.double(json, "sampleRate")
+        let channels = AVAudioChannelCount(max(Packet.int64(json, "channels"), 1))
+        let rate = sampleRate > 0 ? sampleRate : 44_100
+        startMirrorAudio(sampleRate: rate, channels: channels)
+    }
+
+    private func startMirrorAudio(sampleRate: Double, channels: AVAudioChannelCount) {
+        stopMirrorAudio()
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: sampleRate,
+            channels: channels,
+            interleaved: true
+        ) else { return }
+
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+
+        do {
+            try engine.start()
+            player.play()
+            audioEngine = engine
+            audioPlayerNode = player
+            audioFormat = format
+        } catch {
+            NSLog("AndroidBridge: mirror audio engine failed: \(error.localizedDescription)")
+        }
+    }
+
+    func receiveAudio(_ data: Data) {
+        if audioPlayerNode == nil {
+            startMirrorAudio(sampleRate: 44_100, channels: 2)
+        }
+        guard let player = audioPlayerNode, let format = audioFormat else { return }
+        let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        guard bytesPerFrame > 0 else { return }
+        let frameCount = AVAudioFrameCount(data.count / bytesPerFrame)
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+            return
+        }
+        buffer.frameLength = frameCount
+        let audioBuffer = buffer.audioBufferList.pointee.mBuffers
+        guard let dst = audioBuffer.mData else { return }
+        let copyLen = min(data.count, Int(audioBuffer.mDataByteSize))
+        data.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress else { return }
+            memcpy(dst, src, copyLen)
+        }
+        player.scheduleBuffer(buffer, completionHandler: nil)
+    }
+
+    private func stopMirrorAudio() {
+        audioPlayerNode?.stop()
+        audioEngine?.stop()
+        audioPlayerNode = nil
+        audioEngine = nil
+        audioFormat = nil
+    }
+
+    // ------------------------------------------------------------ inbound video
+
+    func applyFormat(_ json: [String: Any]) {
+        let width = Int32(Packet.int64(json, "width"))
+        let height = Int32(Packet.int64(json, "height"))
+        guard width > 0, height > 0 else { return }
+
+        let csd0 = Data(base64Encoded: Packet.string(json, "csd0")) ?? Data()
+        let csd1 = Data(base64Encoded: Packet.string(json, "csd1")) ?? Data()
+
+        let nalus = splitAnnexBNalus(csd0) + splitAnnexBNalus(csd1)
+        var sps = [UInt8]()
+        var pps = [UInt8]()
+        for nal in nalus where !nal.isEmpty {
+            let nalType = nal[0] & 0x1F
+            if nalType == 7 && sps.isEmpty {
+                sps = nal
+            } else if nalType == 8 && pps.isEmpty {
+                pps = nal
+            }
+        }
+        if sps.isEmpty, !csd0.isEmpty {
+            sps = [UInt8](csd0)
+            stripStartCode(&sps)
+        }
+        if pps.isEmpty, !csd1.isEmpty {
+            pps = [UInt8](csd1)
+            stripStartCode(&pps)
+        }
+        guard !sps.isEmpty, !pps.isEmpty else { return }
+
+        var descriptionOut: CMVideoFormatDescription?
+        let status: OSStatus = sps.withUnsafeBufferPointer { spsBuffer in
+            pps.withUnsafeBufferPointer { ppsBuffer in
+                guard let spsPtr = spsBuffer.baseAddress,
+                      let ppsPtr = ppsBuffer.baseAddress else {
+                    return -1
+                }
+                let pointers: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
+                let sizes = [spsBuffer.count, ppsBuffer.count]
+                return pointers.withUnsafeBufferPointer { pointerBuffer in
+                    sizes.withUnsafeBufferPointer { sizeBuffer in
+                        CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                            allocator: kCFAllocatorDefault,
+                            parameterSetCount: 2,
+                            parameterSetPointers: pointerBuffer.baseAddress!,
+                            parameterSetSizes: sizeBuffer.baseAddress!,
+                            nalUnitHeaderLength: 4,
+                            formatDescriptionOut: &descriptionOut
+                        )
+                    }
+                }
+            }
+        }
+
+        guard status == noErr, let description = descriptionOut else {
+            NSLog("AndroidBridge: format description failed (\(status))")
+            return
+        }
+
+        formatDescription = description
+        rebuildDecompressionSession(for: description)
+        formatApplied = true
+        isStreaming = true
+        statusLabel.isHidden = true
+        show()
+    }
+
+    func display(frame data: Data) {
+        guard formatApplied, data.count > 4, let displayLayer else { return }
+
+        let declaredLength = Int(data[0]) << 24
+            | Int(data[1]) << 16
+            | Int(data[2]) << 8
+            | Int(data[3])
+        let payloadStart = 4
+        guard declaredLength > 0, declaredLength <= data.count - payloadStart else { return }
+
+        let accessUnit = Data(data[payloadStart..<(payloadStart + declaredLength)])
+        guard let description = formatDescription else { return }
+
+        let avcc = annexBToAVCC(accessUnit)
+        guard !avcc.isEmpty else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        var status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: avcc.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: avcc.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr, let buffer = blockBuffer else { return }
+
+        status = avcc.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) -> OSStatus in
+            guard let base = rawBuffer.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: buffer,
+                offsetIntoDestination: 0,
+                dataLength: avcc.count
+            )
+        }
+        guard status == noErr else { return }
+
+        var sampleBuffer: CMSampleBuffer?
+        var sampleSize = avcc.count
+        status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: buffer,
+            formatDescription: description,
+            sampleCount: 1,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status == noErr, let sample = sampleBuffer else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sample,
+            createIfNecessary: true
+        ), CFArrayGetCount(attachments) > 0 {
+            let first = unsafeBitCast(
+                CFArrayGetValueAtIndex(attachments, 0),
+                to: CFMutableDictionary.self
+            )
+            let key = Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately)
+                .toOpaque()
+            let value = Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            CFDictionarySetValue(first, key, value)
+        }
+
+        if displayLayer.isReadyForMoreMediaData {
+            displayLayer.enqueue(sample)
+        }
+        decodeFrameForCapture(sample)
+    }
+
+    // ------------------------------------------------------------- VideoToolbox capture
+
+    private func rebuildDecompressionSession(for description: CMVideoFormatDescription) {
+        if let old = decompressionSession {
+            VTDecompressionSessionInvalidate(old)
+            decompressionSession = nil
+        }
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+        ]
+        var session: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: description,
+            decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &session
+        )
+        if status == noErr {
+            decompressionSession = session
+        }
+    }
+
+    private final class SendableImageBuffer: @unchecked Sendable {
+        let buffer: CVImageBuffer
+        init(_ buffer: CVImageBuffer) { self.buffer = buffer }
+    }
+
+    private func decodeFrameForCapture(_ sample: CMSampleBuffer) {
+        guard let session = decompressionSession else { return }
+        var infoFlags = VTDecodeInfoFlags()
+        VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sample,
+            flags: [],
+            infoFlagsOut: &infoFlags
+        ) { [weak self] status, _, imageBuffer, _, _ in
+            guard status == noErr, let imageBuffer else { return }
+            let box = SendableImageBuffer(imageBuffer)
+            Task { @MainActor in
+                self?.latestPixelBuffer = box.buffer
+            }
+        }
+    }
+
+    private func latestFramePNGData() -> Data? {
+        guard let pixelBuffer = latestPixelBuffer else { return nil }
+        var cgImageOut: CGImage?
+        let status = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImageOut)
+        guard status == noErr, let cgImage = cgImageOut else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    // ------------------------------------------------------------- outbound
+
+    private func sendTap(x: Double, y: Double) {
+        ConnectionManager.shared.send(
+            type: .input,
+            fields: ["x": x, "y": y, "action": "tap"]
+        )
+    }
+
+    private func sendSwipe(x1: Double, y1: Double, x2: Double, y2: Double) {
+        ConnectionManager.shared.send(
+            type: .input,
+            fields: ["x1": x1, "y1": y1, "x2": x2, "y2": y2, "action": "swipe"]
+        )
+    }
+
+    private func sendKey(keyCode: Int, text: String) {
+        ConnectionManager.shared.send(
+            type: .input,
+            fields: ["keyCode": keyCode, "text": text, "action": "key"]
+        )
+    }
+
+    private func sendDragFileRequest(x: Double, y: Double) {
+        ConnectionManager.shared.send(
+            type: .dragFileRequest,
+            fields: ["x": x, "y": y]
+        )
+        flashStatus("Requesting dragged file from phone…")
+    }
+
+    // ------------------------------------------------------------ plumbing
+
+    private func splitAnnexBNalus(_ data: Data) -> [[UInt8]] {
+        guard !data.isEmpty else { return [] }
+        let bytes = [UInt8](data)
+        var nalus: [[UInt8]] = []
+        var i = 0
+        var start = -1
+        while i < bytes.count {
+            let scLen: Int
+            if i + 3 < bytes.count,
+               bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 0, bytes[i + 3] == 1 {
+                scLen = 4
+            } else if i + 2 < bytes.count,
+                      bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
+                scLen = 3
+            } else {
+                scLen = 0
+            }
+            if scLen > 0 {
+                if start >= 0 && i > start {
+                    nalus.append(Array(bytes[start..<i]))
+                }
+                i += scLen
+                start = i
+            } else {
+                i += 1
+            }
+        }
+        if start >= 0 && start < bytes.count {
+            nalus.append(Array(bytes[start..<bytes.count]))
+        } else if start < 0 {
+            nalus.append(bytes)
+        }
+        return nalus
+    }
+
+    private func annexBToAVCC(_ data: Data) -> Data {
+        var nalus: [Data] = []
+        var current = Data()
+        var index = 0
+        var sawStartCode = false
+
+        while index < data.count {
+            if index + 3 < data.count,
+               data[index] == 0, data[index + 1] == 0,
+               data[index + 2] == 0, data[index + 3] == 1 {
+                if !current.isEmpty { nalus.append(current) }
+                current = Data()
+                sawStartCode = true
+                index += 4
+            } else if index + 2 < data.count,
+                      data[index] == 0, data[index + 1] == 0,
+                      data[index + 2] == 1 {
+                if !current.isEmpty { nalus.append(current) }
+                current = Data()
+                sawStartCode = true
+                index += 3
+            } else {
+                current.append(data[index])
+                index += 1
+            }
+        }
+        if !current.isEmpty { nalus.append(current) }
+
+        guard sawStartCode else { return data }
+
+        var out = Data()
+        for nalu in nalus where !nalu.isEmpty {
+            var length = UInt32(nalu.count).bigEndian
+            withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
+            out.append(nalu)
+        }
+        return out
+    }
+
+    private func stripStartCode(_ nal: inout [UInt8]) {
+        while nal.count > 4, nal[0] == 0, nal[1] == 0, nal[2] == 0, nal[3] == 1 {
+            nal.removeFirst(4)
+        }
+        while nal.count > 3, nal[0] == 0, nal[1] == 0, nal[2] == 1 {
+            nal.removeFirst(3)
+        }
+    }
+}
+
+/// Content view supporting taps, swipe gestures, scrollWheel swipes, keyboard input,
+/// and >500ms hold-drag file requests.
+@MainActor
+final class MirrorView: NSView {
+    var onTap: ((Double, Double) -> Void)?
+    var onSwipe: ((Double, Double, Double, Double) -> Void)?
+    var onKeyDown: ((Int, String) -> Void)?
+    var onDragFileOut: ((Double, Double) -> Void)?
+    var isStreamingProvider: (() -> Bool)?
+
+    private var dragStart: NSPoint?
+    private var mouseDownAt: Date?
+    private var didTriggerDragFile = false
+    private var lastScrollSentAt: Date = .distantPast
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func layout() {
+        super.layout()
+        if let sublayers = layer?.sublayers {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            sublayers.forEach { $0.frame = bounds }
+            CATransaction.commit()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        dragStart = convert(event.locationInWindow, from: nil)
+        mouseDownAt = Date()
+        didTriggerDragFile = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart, let downAt = mouseDownAt,
+              bounds.width > 0, bounds.height > 0 else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        let heldDuration = Date().timeIntervalSince(downAt)
+
+        // Left button held > 500ms and dragged -> request Android file transfer at start coordinates.
+        if !didTriggerDragFile, heldDuration > 0.5, isStreamingProvider?() == true {
+            didTriggerDragFile = true
+            let norm = normalized(start)
+            onDragFileOut?(norm.x, norm.y)
+            return
+        }
+
+        // Also trigger if dragged outside the window while streaming.
+        if !didTriggerDragFile, !bounds.contains(current), isStreamingProvider?() == true {
+            didTriggerDragFile = true
+            let norm = normalized(start)
+            onDragFileOut?(norm.x, norm.y)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            dragStart = nil
+            mouseDownAt = nil
+            didTriggerDragFile = false
+        }
+        guard !didTriggerDragFile, let start = dragStart,
+              bounds.width > 0, bounds.height > 0 else { return }
+        let end = convert(event.locationInWindow, from: nil)
+        let dist = hypot(end.x - start.x, end.y - start.y)
+
+        if dist >= 12 {
+            let p1 = normalized(start)
+            let p2 = normalized(end)
+            onSwipe?(p1.x, p1.y, p2.x, p2.y)
+        } else {
+            let p = normalized(end)
+            onTap?(p.x, p.y)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastScrollSentAt) >= 0.12 else { return }
+
+        let rawDX = event.hasPreciseScrollingDeltas ? Double(event.scrollingDeltaX) : Double(event.deltaX) * 15.0
+        let rawDY = event.hasPreciseScrollingDeltas ? Double(event.scrollingDeltaY) : Double(event.deltaY) * 15.0
+        guard abs(rawDX) > 2 || abs(rawDY) > 2 else { return }
+
+        lastScrollSentAt = now
+        let point = convert(event.locationInWindow, from: nil)
+        let center = normalized(point)
+        let dx = (rawDX / Double(bounds.width)) * 0.3
+        let dy = (rawDY / Double(bounds.height)) * 0.3
+        let x2 = min(max(center.x + dx, 0.02), 0.98)
+        let y2 = min(max(center.y + dy, 0.02), 0.98)
+        onSwipe?(center.x, center.y, x2, y2)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        onKeyDown?(Int(event.keyCode), event.characters ?? "")
+    }
+
+    private func normalized(_ point: NSPoint) -> (x: Double, y: Double) {
+        let x = Double(point.x / bounds.width)
+        let y = Double((bounds.height - point.y) / bounds.height)
+        return (min(max(x, 0), 1), min(max(y, 0), 1))
+    }
+}
+
+
+// MARK: - Minimal Embedded Cast Controls Strip (Docked in scrcpy's top-left titlebar)
+
+@MainActor
+final class CastControlsHUD: NSObject {
+    static let shared = CastControlsHUD()
+
+    private var panel: NSPanel?
+    private var trackingTimer: Timer?
+    private var serial: String = ""
+    private var isDexMode: Bool = false
+    private var isHidMode: Bool = false
+    private var isCollapsed: Bool = false
+    private var scrcpyPID: pid_t = 0
+
+    private var actionButtons: [NSButton] = []
+    private var modeButton: NSButton?
+    private var hidButton: NSButton?
+    private var collapseButton: NSButton?
+
+    private static let expandedWidth: CGFloat = 242
+    private static let collapsedWidth: CGFloat = 28
+    private static let stripHeight: CGFloat = 22
+
+    private override init() { super.init() }
+
+    func show(serial: String, dexMode: Bool, hidInputMode: Bool, scrcpyPID: pid_t) {
+        self.serial = serial
+        self.isDexMode = dexMode
+        self.isHidMode = hidInputMode
+        self.scrcpyPID = scrcpyPID
+        if panel == nil {
+            buildPanel()
+        }
+        TransferEngine.shared.updatePreferredSerial(serial)
+        DragBridgeController.shared.ensurePhoneAgentReady(serial: serial)
+        updateButtonStates()
+        startTracking()
+        syncToScrcpyWindow()
+    }
+
+    func hide() {
+        trackingTimer?.invalidate()
+        trackingTimer = nil
+        scrcpyPID = 0
+        panel?.orderOut(nil)
+        DragBridgeController.shared.hide()
+    }
+
+    private func startTracking() {
+        trackingTimer?.invalidate()
+        trackingTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.syncToScrcpyWindow()
+            }
+        }
+    }
+
+    /// Anchors the minimal strip into the top-left titlebar of the scrcpy window
+    /// (right beside the traffic-light buttons so it covers 0px of the cast/DeX display)
+    /// and syncs `DragBridgeController` for Part 1 real Android drag-out.
+    private func syncToScrcpyWindow() {
+        guard scrcpyPID > 0, let panel else { return }
+
+        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            panel.orderOut(nil)
+            DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
+            return
+        }
+
+        var scrcpyRect: CGRect?
+        for info in windowList {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
+                  ownerPID == scrcpyPID,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.height > 100 else {
+                continue
+            }
+            scrcpyRect = rect
+            break
+        }
+
+        guard let cgRect = scrcpyRect else {
+            panel.orderOut(nil)
+            DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
+            return
+        }
+
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let scrcpyIsActive = (frontPID == scrcpyPID) || (frontPID == selfPID && panel.isVisible)
+        guard scrcpyIsActive || DragBridgeController.shared.isDragInFlight else {
+            if panel.isVisible { panel.orderOut(nil) }
+            DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
+            return
+        }
+
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900
+        let cocoaTopY = primaryHeight - cgRect.origin.y
+        let isFullscreen = (cgRect.origin.y <= 1 && cgRect.height >= primaryHeight - 2)
+        let titlebarH: CGFloat = isFullscreen ? 0 : 28
+
+        let pillW = isCollapsed ? Self.collapsedWidth : Self.expandedWidth
+        let pillH = Self.stripHeight
+        let targetX = cgRect.origin.x + (isFullscreen ? 10 : 76)
+        let targetY = cocoaTopY - (isFullscreen ? pillH + 6 : 25)
+        let targetFrame = NSRect(x: targetX, y: targetY, width: pillW, height: pillH)
+
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: true)
+        }
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+
+        let videoH = max(0, cgRect.height - titlebarH)
+        let cocoaVideoRect = NSRect(
+            x: cgRect.origin.x,
+            y: primaryHeight - (cgRect.origin.y + cgRect.height),
+            width: cgRect.width,
+            height: videoH
+        )
+        let cgVideoRect = CGRect(
+            x: cgRect.origin.x,
+            y: cgRect.origin.y + titlebarH,
+            width: cgRect.width,
+            height: videoH
+        )
+        DragBridgeController.shared.update(
+            cocoaVideoRect: cocoaVideoRect,
+            cgVideoRect: cgVideoRect,
+            serial: serial,
+            dexMode: isDexMode,
+            scrcpyPID: scrcpyPID,
+            active: true
+        )
+    }
+
+    private func buildPanel() {
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.hidesOnDeactivate = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.collectionBehavior = [.moveToActiveSpace]
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor(white: 0.11, alpha: 0.86).cgColor
+        container.layer?.cornerRadius = 6
+        container.layer?.borderWidth = 0.5
+        container.layer?.borderColor = NSColor(white: 1.0, alpha: 0.16).cgColor
+        container.autoresizingMask = [.width, .height]
+
+        let backBtn = makeIconBtn("chevron.left", tooltip: "Back", action: #selector(tapBack))
+        let homeBtn = makeIconBtn("circle", tooltip: "Home", action: #selector(tapHome))
+        let recentsBtn = makeIconBtn("square.on.square", tooltip: "Recents", action: #selector(tapRecents))
+        let appsBtn = makeIconBtn("square.grid.2x2", tooltip: "Apps Drawer", action: #selector(tapApps))
+        let filesBtn = makeIconBtn("folder", tooltip: "Open Phone Files (⌘⇧P)", action: #selector(openPhoneFiles))
+        let powerBtn = makeIconBtn("power", tooltip: "Phone Screen On/Off", action: #selector(tapPower))
+        let modeBtn = makeIconBtn("desktopcomputer", tooltip: "Switch DeX / Normal Cast", action: #selector(toggleCastMode))
+        let hidBtn = makeIconBtn("keyboard", tooltip: "Hardware UHID Touchpad & Keyboard (restarts cast)", action: #selector(toggleHidMode))
+        let toggleBtn = makeIconBtn("chevron.left.to.line", tooltip: "Collapse Controls", action: #selector(toggleCollapse))
+
+        actionButtons = [backBtn, homeBtn, recentsBtn, appsBtn, filesBtn, powerBtn, modeBtn, hidBtn]
+        modeButton = modeBtn
+        hidButton = hidBtn
+        collapseButton = toggleBtn
+
+        let stack = NSStackView(views: actionButtons + [toggleBtn])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 2
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        p.contentView = container
+        panel = p
+    }
+
+    private func makeIconBtn(_ symbol: String, tooltip: String, action: Selector) -> NSButton {
+        let b = NSButton(frame: NSRect(x: 0, y: 0, width: 24, height: 20))
+        b.isBordered = false
+        b.bezelStyle = .inline
+        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        b.imageScaling = .scaleProportionallyDown
+        b.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        b.contentTintColor = NSColor(white: 0.92, alpha: 1.0)
+        b.toolTip = tooltip
+        b.target = self
+        b.action = action
+        b.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        return b
+    }
+
+    private func updateButtonStates() {
+        modeButton?.image = NSImage(
+            systemSymbolName: isDexMode ? "iphone" : "desktopcomputer",
+            accessibilityDescription: isDexMode ? "Switch to Normal Cast" : "Switch to DeX Mode"
+        )
+        modeButton?.toolTip = isDexMode ? "Switch to Normal Cast" : "Switch to DeX Mode"
+        modeButton?.contentTintColor = isDexMode ? .systemTeal : NSColor(white: 0.92, alpha: 1.0)
+
+        hidButton?.contentTintColor = isHidMode ? .systemGreen : NSColor(white: 0.92, alpha: 1.0)
+
+        for btn in actionButtons {
+            btn.isHidden = isCollapsed
+        }
+        collapseButton?.image = NSImage(
+            systemSymbolName: isCollapsed ? "chevron.right" : "chevron.left.to.line",
+            accessibilityDescription: isCollapsed ? "Expand Controls" : "Collapse Controls"
+        )
+        collapseButton?.toolTip = isCollapsed ? "Expand Cast Controls" : "Collapse Cast Controls"
+    }
+
+    /// Sends an Android keyevent. In DeX mode, targets the virtual secondary display ID (`-d <id>`)
+    /// so Back/Home/Recents/Apps operate on the DeX screen rather than the phone's physical Display 0.
+    private func sendKeyEvent(_ keycode: String, targetVirtualDisplay: Bool = true) {
+        let target = serial
+        let dex = isDexMode && targetVirtualDisplay
+        guard !target.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/adb")
+            if dex {
+                let shellCmd = "DID=$(dumpsys window displays | sed -n 's/.*mDisplayId=\\([1-9][0-9]*\\).*/\\1/p' | tail -n 1); if [ -n \"$DID\" ]; then input -d \"$DID\" keyevent \(keycode); else input keyevent \(keycode); fi"
+                p.arguments = ["-s", target, "shell", shellCmd]
+            } else {
+                p.arguments = ["-s", target, "shell", "input", "keyevent", keycode]
+            }
+            try? p.run()
+        }
+    }
+
+    @objc private func tapBack() { sendKeyEvent("KEYCODE_BACK") }
+    @objc private func tapHome() { sendKeyEvent("KEYCODE_HOME") }
+    @objc private func tapRecents() { sendKeyEvent("KEYCODE_APP_SWITCH") }
+    @objc private func tapApps() { sendKeyEvent("KEYCODE_ALL_APPS") }
+    @objc private func tapPower() { sendKeyEvent("KEYCODE_POWER", targetVirtualDisplay: false) }
+
+    @objc private func openPhoneFiles() {
+        PhoneFilesWindow.shared.show()
+    }
+
+    @objc private func toggleCastMode() {
+        ScreenMirrorWindow.shared.requestStartAndShow(dexMode: !isDexMode, hidInputMode: isHidMode)
+    }
+
+    @objc private func toggleHidMode() {
+        ScreenMirrorWindow.shared.requestStartAndShow(dexMode: isDexMode, hidInputMode: !isHidMode)
+    }
+
+    @objc private func toggleCollapse() {
+        isCollapsed.toggle()
+        updateButtonStates()
+        syncToScrcpyWindow()
+    }
+}

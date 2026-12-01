@@ -1,0 +1,640 @@
+package com.androidbridge.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import com.androidbridge.R
+import com.androidbridge.features.CallHandler
+import com.androidbridge.features.CameraStreamHandler
+import com.androidbridge.features.ClipboardHandler
+import com.androidbridge.features.ContactsHandler
+import com.androidbridge.features.FileTransferHandler
+import com.androidbridge.features.HandoffHandler
+import com.androidbridge.features.NotificationHandler
+import com.androidbridge.features.ScreenMirrorHandler
+import com.androidbridge.features.SmsHandler
+import com.androidbridge.shared.BridgePrefs
+import com.androidbridge.shared.Feature
+import com.androidbridge.shared.Packet
+import com.androidbridge.ui.MainActivity
+import java.security.SecureRandom
+import java.util.concurrent.Executors
+
+/**
+ * Foreground service owning the TLS socket, discovery lanes, contacts/call-log sync,
+ * 60-second idle low-power mode, rich persistent notification with quick actions,
+ * and every feature handler.
+ */
+class BridgeService : Service() {
+
+    companion object {
+        private const val TAG = "AndroidBridge/service"
+        private const val CHANNEL_ID = "bridge_status"
+        private const val NOTIFICATION_ID = 4711
+        const val ACTION_START_MIRROR = "com.androidbridge.ACTION_START_MIRROR"
+        const val ACTION_STOP_WEBCAM = "com.androidbridge.ACTION_STOP_WEBCAM"
+
+        private const val CONTACTS_RESYNC_MS = 5 * 60_000L
+        private const val IDLE_TIMEOUT_MS = 60_000L
+
+        @Volatile
+        var instance: BridgeService? = null
+
+        fun start(context: Context) {
+            val intent = Intent(context, BridgeService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, BridgeService::class.java))
+        }
+
+        fun newPairingCode(context: Context): String {
+            val code = "%06d".format(SecureRandom().nextInt(1_000_000))
+            BridgePrefs.publishPairingCode(context.applicationContext, code)
+            return code
+        }
+    }
+
+    interface StatusListener {
+        fun onStatusChanged(connected: Boolean, detail: String)
+    }
+
+    @Volatile
+    var statusListener: StatusListener? = null
+
+    @Volatile
+    private var connected: Boolean = false
+
+    @Volatile
+    private var statusDetail: String = "Searching..."
+
+    @Volatile
+    private var lowPowerMode: Boolean = false
+
+    @Volatile
+    private var lastTrafficAt: Long = System.currentTimeMillis()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var mdns: MdnsManager
+    private lateinit var connection: ConnectionManager
+    private lateinit var webRtc: WebRtcManager
+    private lateinit var sms: SmsHandler
+    private lateinit var calls: CallHandler
+    private lateinit var clipboard: ClipboardHandler
+    private lateinit var files: FileTransferHandler
+    private lateinit var mirror: ScreenMirrorHandler
+    private lateinit var handoff: HandoffHandler
+    private lateinit var contacts: ContactsHandler
+    private lateinit var webcam: CameraStreamHandler
+    private val fileExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var lastProgressNotifyAt = 0L
+
+    private val contactsResyncTask = object : Runnable {
+        override fun run() {
+            if (connected) {
+                contacts.syncAll()
+                mainHandler.postDelayed(this, CONTACTS_RESYNC_MS)
+            }
+        }
+    }
+
+    private val idleCheckTask = object : Runnable {
+        override fun run() {
+            val idleMs = System.currentTimeMillis() - lastTrafficAt
+            if (!lowPowerMode && idleMs >= IDLE_TIMEOUT_MS) {
+                enterLowPowerMode()
+            }
+            mainHandler.postDelayed(this, 15_000L)
+        }
+    }
+
+    private val mirrorActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_START_MIRROR -> {
+                    wakeFromIdle()
+                    if (webcam.isRunning()) webcam.stop()
+                    connection.sendPacket(Packet.build(Packet.TYPE to Packet.MIRROR_START))
+                    mirror.handleMirrorStart()
+                }
+                ACTION_STOP_WEBCAM -> {
+                    webcam.stop()
+                    notifyStatus()
+                }
+            }
+        }
+    }
+
+    fun isConnected(): Boolean = connected
+    fun statusText(): String = statusDetail
+    fun isScreenMirrorRunning(): Boolean = mirror.isRunning()
+    fun isWebcamRunning(): Boolean = webcam.isRunning()
+    fun startWebcam() {
+        wakeFromIdle()
+        if (mirror.isRunning()) {
+            connection.sendPacket(Packet.build(Packet.TYPE to Packet.WEBCAM_ERROR, "reason" to "mirror_active"))
+            return
+        }
+        webcam.start()
+    }
+    fun stopWebcam() {
+        webcam.stop()
+    }
+
+    fun formattedLastActivity(): String {
+        val label = BridgePrefs.lastActivityText(this)
+        val at = BridgePrefs.lastActivityTime(this)
+        if (label.isEmpty() || at == 0L) return ""
+        val elapsedMin = ((System.currentTimeMillis() - at) / 60_000L).coerceAtLeast(0L)
+        val ago = when {
+            elapsedMin < 1L -> "just now"
+            elapsedMin == 1L -> "1 min ago"
+            elapsedMin < 60L -> "$elapsedMin min ago"
+            else -> "${elapsedMin / 60L}h ago"
+        }
+        return "$label · $ago"
+    }
+
+    fun recordActivity(label: String) {
+        lastTrafficAt = System.currentTimeMillis()
+        BridgePrefs.storeLastActivity(this, label, lastTrafficAt)
+        notifyStatus()
+    }
+
+    fun refreshNotification() {
+        notifyStatus()
+    }
+
+    fun wakeFromIdle() {
+        lastTrafficAt = System.currentTimeMillis()
+        if (!lowPowerMode) return
+        lowPowerMode = false
+        mdns.registerService()
+        mirror.resumeFromLowPower()
+        Log.i(TAG, "woke from low-power mode")
+    }
+
+    private fun enterLowPowerMode() {
+        lowPowerMode = true
+        mdns.unregisterService()
+        if (mirror.isRunning()) {
+            mirror.pauseForLowPower()
+        }
+        Log.i(TAG, "entered low-power mode after 60s idle")
+    }
+
+    fun syncClipboardIfNeeded() {
+        if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
+    }
+
+    fun packetSink(): Packet.Sink = connection
+
+    // ------------------------------------------------------------- lifecycle
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        createChannel()
+
+        mdns = MdnsManager(this)
+
+        connection = ConnectionManager(
+            context = this,
+            onPacket = { json ->
+                wakeFromIdle()
+                route(json)
+            },
+            onBinary = { bytes ->
+                wakeFromIdle()
+                if (calls.isAudioActive) calls.handleBinary(bytes) else files.handleBinary(bytes)
+            },
+            onLinkUp = { description -> onLinkUp(description) },
+            onLinkDown = { onLinkDown() },
+            onPaired = {
+                contacts.syncAll()
+                notifyStatus()
+            },
+        )
+
+        webRtc = WebRtcManager(
+            context = this,
+            sendSignaling = { json -> connection.sendPacket(json) },
+            onLinkUp = { description -> onLinkUp(description) },
+            onFrame = { bytes, binary ->
+                wakeFromIdle()
+                if (binary) {
+                    if (calls.isAudioActive) calls.handleBinary(bytes) else files.handleBinary(bytes)
+                } else {
+                    routeJson(bytes)
+                }
+            },
+        )
+
+        sms = SmsHandler(this, connection) { feature(Feature.SMS) }
+        calls = CallHandler(this, connection, { feature(Feature.CALLS) }) {
+            mainHandler.postDelayed({ if (connected) contacts.syncAll() }, 1_500L)
+        }
+        clipboard = ClipboardHandler(this, connection) { feature(Feature.CLIPBOARD) }
+        files = FileTransferHandler(this, connection, { feature(Feature.FILES) }) { name, done, total ->
+            publishTransferProgress(name, done, total)
+        }
+        mirror = ScreenMirrorHandler(
+            context = this,
+            sink = connection,
+            enabled = { feature(Feature.SCREEN_MIRROR) },
+            onStopped = { notifyStatus() },
+            onRequestCapturePermission = {
+                val intent = Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(MainActivity.EXTRA_REQUEST_MIRROR, true)
+                startActivity(intent)
+            },
+            onSendDraggedFile = { file ->
+                fileExecutor.execute {
+                    files.sendLocalFile(file, destination = "desktop")
+                }
+            },
+        )
+        handoff = HandoffHandler(this, connection)
+        contacts = ContactsHandler(this, connection)
+        webcam = CameraStreamHandler(this, connection, { feature(Feature.WEBCAM) }) { active, _, _ ->
+            notifyStatus()
+            if (active) recordActivity("Webcam active")
+        }
+
+        val mirrorFilter = IntentFilter().apply {
+            addAction(ACTION_START_MIRROR)
+            addAction(ACTION_STOP_WEBCAM)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(mirrorActionReceiver, mirrorFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(mirrorActionReceiver, mirrorFilter)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startInForeground()
+
+        if (!BridgePrefs.hasPaired(this) && BridgePrefs.currentPairingCode(this).isEmpty()) {
+            Log.i(TAG, "pairing code ${newPairingCode(this)}")
+        }
+
+        mdns.registerService()
+        connection.start()
+        webRtc.start()
+        handoff.register()
+        applyFeatureState()
+        bindNotificationSink()
+
+        mainHandler.removeCallbacks(idleCheckTask)
+        mainHandler.postDelayed(idleCheckTask, 15_000L)
+
+        notifyStatus()
+        return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        mirror.onConfigurationChanged(newConfig)
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(contactsResyncTask)
+        mainHandler.removeCallbacks(idleCheckTask)
+        try {
+            unregisterReceiver(mirrorActionReceiver)
+        } catch (_: Throwable) {
+        }
+        webcam.stop()
+        mirror.stop()
+        handoff.unregister()
+        clipboard.unregister()
+        sms.unregister()
+        calls.unregister()
+        connection.stop()
+        webRtc.stop()
+        mdns.unregisterService()
+
+        NotificationHandler.instance?.let { it.sink = null }
+        instance = null
+        statusListener = null
+        super.onDestroy()
+        Log.i(TAG, "destroyed")
+    }
+
+    // ------------------------------------------------------------ discovery
+
+    private fun onLinkUp(description: String) {
+        connected = true
+        statusDetail = description
+        wakeFromIdle()
+        notifyStatus()
+        statusListener?.onStatusChanged(true, description)
+        if (feature(Feature.SMS)) sms.loadHistory()
+        contacts.syncAll()
+        mainHandler.removeCallbacks(contactsResyncTask)
+        mainHandler.postDelayed(contactsResyncTask, CONTACTS_RESYNC_MS)
+    }
+
+    private fun onLinkDown() {
+        connected = false
+        statusDetail = "Searching..."
+        mainHandler.removeCallbacks(contactsResyncTask)
+        notifyStatus()
+        statusListener?.onStatusChanged(false, statusDetail)
+    }
+
+    private fun notifyStatus() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.notify(NOTIFICATION_ID, buildNotification())
+        statusListener?.onStatusChanged(connected, statusDetail)
+    }
+
+    private fun bindNotificationSink() {
+        NotificationHandler.instance?.let { it.sink = connection }
+    }
+
+    private fun publishTransferProgress(name: String, done: Long, total: Long) {
+        lastTrafficAt = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        if (total > 0 && done < total && now - lastProgressNotifyAt < 300L) return
+        lastProgressNotifyAt = now
+        if (total > 0 && done >= total) {
+            recordActivity("File: $name")
+        }
+    }
+
+    // --------------------------------------------------------------- routing
+
+    private fun route(json: com.google.gson.JsonObject) {
+        val type = Packet.type(json)
+        when (type) {
+            "rtc_offer", "rtc_answer", "rtc_candidate" -> webRtc.handleSignaling(json)
+
+            Packet.SMS, Packet.SEND_SMS, Packet.SYNC_SMS -> {
+                if (feature(Feature.SMS)) {
+                    sms.handlePacket(json)
+                    val target = Packet.string(json, "to").ifEmpty { Packet.string(json, "from") }
+                    if (target.isNotEmpty()) recordActivity("Last SMS: $target")
+                }
+            }
+
+            "sync_contacts" -> contacts.syncAll()
+
+            Packet.INCOMING_CALL, Packet.CALL_ACTION, Packet.DIAL_OUT,
+            Packet.AUDIO_START, Packet.AUDIO_STOP -> {
+                if (feature(Feature.CALLS)) {
+                    calls.handlePacket(json)
+                    if (type == Packet.DIAL_OUT) {
+                        recordActivity("Call: ${Packet.string(json, "number")}")
+                    }
+                }
+            }
+
+            Packet.NOTIFICATION, Packet.NOTIF_ACTION, Packet.NOTIF_REMOVED ->
+                if (feature(Feature.NOTIFICATIONS)) {
+                    NotificationHandler.instance?.handlePacket(json)
+                }
+
+            Packet.CLIPBOARD -> {
+                if (feature(Feature.CLIPBOARD)) {
+                    clipboard.handlePacket(json)
+                    recordActivity("Clipboard synced")
+                }
+            }
+
+            Packet.FILE_START, Packet.FILE_END, Packet.FILE_REQUEST ->
+                if (feature(Feature.FILES)) files.handlePacket(json)
+
+            Packet.DRAG_FILE_BOX -> mirror.handlePacket(json)
+
+            Packet.INPUT, Packet.MIRROR_CONTROL, Packet.MIRROR_START,
+            Packet.DEX_HINT, Packet.DEX_TOGGLE, Packet.DRAG_FILE_REQUEST -> {
+                if (type == Packet.MIRROR_START && webcam.isRunning()) {
+                    webcam.stop()
+                }
+                if (feature(Feature.SCREEN_MIRROR)) mirror.handlePacket(json)
+            }
+
+            Packet.WEBCAM_START -> {
+                if (mirror.isRunning()) {
+                    mirror.stop()
+                }
+                webcam.start()
+            }
+
+            Packet.WEBCAM_STOP, Packet.WEBCAM_SELECT, Packet.WEBCAM_QUALITY,
+            Packet.WEBCAM_MIC, Packet.WEBCAM_TORCH, Packet.WEBCAM_ZOOM ->
+                webcam.handlePacket(json)
+
+            Packet.MAC_STATUS -> {
+                val name = Packet.string(json, "mac_name")
+                if (name.isNotEmpty()) BridgePrefs.storePairedMacName(this, name)
+            }
+
+            Packet.HANDOFF, "handoff_to_android" -> {
+                handoff.handlePacket(json)
+                recordActivity("Handoff opened")
+            }
+        }
+    }
+
+    private fun routeJson(bytes: ByteArray) {
+        val json = Packet.parse(String(bytes, Charsets.UTF_8)) ?: return
+        route(json)
+    }
+
+    // ------------------------------------------------------------- features
+
+    private fun feature(target: Feature): Boolean =
+        BridgePrefs.featureEnabled(this, target)
+
+    fun applyFeatureState() {
+        if (feature(Feature.SMS)) sms.register() else sms.unregister()
+        if (feature(Feature.CALLS)) {
+            calls.register()
+            if (connected) contacts.syncAll()
+        } else {
+            calls.unregister()
+        }
+        if (feature(Feature.CLIPBOARD)) clipboard.register() else clipboard.unregister()
+        bindNotificationSink()
+    }
+
+    fun startScreenMirror(resultCode: Int, data: Intent) {
+        wakeFromIdle()
+        if (webcam.isRunning()) webcam.stop()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                try {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        buildNotification(),
+                        type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "projection type upgrade failed: ${t.message}")
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification(),
+                    type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+            }
+        }
+        mirror.start(resultCode, data)
+    }
+
+    fun sendFile(uri: Uri, displayName: String, size: Long) {
+        wakeFromIdle()
+        fileExecutor.execute {
+            files.sendFile(uri, displayName, size)
+        }
+    }
+
+    fun sendFiles(uris: List<Uri>) {
+        wakeFromIdle()
+        fileExecutor.execute {
+            for (uri in uris) {
+                files.sendFile(uri)
+            }
+        }
+    }
+
+    fun sendHandoff(url: String, title: String = "") {
+        wakeFromIdle()
+        handoff.sendHandoff(url, title)
+        recordActivity("Handoff sent")
+    }
+
+    fun stopScreenMirror() {
+        mirror.stop()
+        notifyStatus()
+    }
+
+    fun unpair() {
+        BridgePrefs.clearPairing(this)
+        connection.dropActive()
+        newPairingCode(this)
+        connected = false
+        statusDetail = "Searching..."
+        notifyStatus()
+    }
+
+    // --------------------------------------------------------------- plumbing
+
+    private fun startInForeground() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            setShowBadge(false)
+            setSound(null, null)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(): Notification {
+        val macName = BridgePrefs.pairedMacName(this).ifEmpty { "MacBook" }
+        val title = if (connected) {
+            "AndroidBridge • Connected to $macName"
+        } else {
+            "AndroidBridge • Searching..."
+        }
+        val activity = formattedLastActivity()
+        val text = when {
+            webcam.isRunning() -> "📷 Webcam active · ${webcam.activeResolution()} · ${webcam.activeFps()}fps"
+            connected -> if (activity.isNotEmpty()) "Last activity: $activity" else statusDetail
+            else -> "Looking for paired Mac on local network"
+        }
+
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_bridge)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+
+        if (BridgePrefs.showQuickActionsInNotification(this)) {
+            val sendFileIntent = PendingIntent.getActivity(
+                this,
+                1,
+                Intent(this, MainActivity::class.java)
+                    .putExtra("action", "send_file")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val secondActionIntent = PendingIntent.getBroadcast(
+                this,
+                2,
+                Intent(if (webcam.isRunning()) ACTION_STOP_WEBCAM else ACTION_START_MIRROR).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            @Suppress("DEPRECATION")
+            builder.addAction(0, "📁 Send File", sendFileIntent)
+            @Suppress("DEPRECATION")
+            builder.addAction(
+                0,
+                if (webcam.isRunning()) "📷 Stop Webcam" else "📱 Mirror",
+                secondActionIntent,
+            )
+            @Suppress("DEPRECATION")
+            builder.addAction(0, "⚙ Open", openIntent)
+        }
+
+        return builder.build()
+    }
+}

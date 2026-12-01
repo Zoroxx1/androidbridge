@@ -1,0 +1,81 @@
+# AndroidBridgeMac — XcodeGen specification.
+#
+#   brew install xcodegen && xcodegen generate
+#
+# Produces AndroidBridgeMac.xcodeproj with:
+#   - macOS 13.0+ deployment target
+#   - LSUIElement = YES  (menu bar app: no Dock icon, no main window)
+#   - Swift 6 language mode with strict concurrency checking
+#   - Starscream (WebSocket) and WebRTC (XCFramework) as its only two dependencies
+#   - Resources/ (the TLS material) copied into the app bundle
+name: AndroidBridgeMac
+
+options:
+  bundleIdPrefix: com.androidbridge
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  Starscream:
+    url: https://github.com/daltoniam/Starscream
+    from: 4.0.6
+  # stasel/WebRTC ships a prebuilt WebRTC.xcframework through SwiftPM — the
+  # webrtc-sdk/Webrtc repository is a C++ source fork and cannot be consumed
+  # as a package, so it is deliberately not used here. 158.0.0 is the current
+  # milestone release; bump this value to move to a newer WebRTC build.
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    from: "158.0.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: YES
+    SWIFT_STRICT_CONCURRENCY: complete
+    GCC_TREAT_WARNINGS_AS_ERRORS: YES
+    CLANG_WARN_DOCUMENTATION_COMMENTS: YES
+
+targets:
+  AndroidBridgeMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: AndroidBridgeMac
+        excludes:
+          - "Info.plist"
+    dependencies:
+      - package: Starscream
+      - package: WebRTC
+    info:
+      path: AndroidBridgeMac/Info.plist
+      properties:
+        LSUIElement: true
+        CFBundleName: AndroidBridge
+        CFBundleDisplayName: AndroidBridge
+        NSHumanReadableCopyright: "Free and open source. No accounts, no servers."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.androidbridge.mac
+        INFOPLIST_KEY_LSUIElement: true
+        ENABLE_APP_SANDBOX: false
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+
+  AndroidBridgeCamera:
+    type: bundle
+    platform: macOS
+    sources:
+      - path: AndroidBridgeCamera
+        excludes:
+          - "Info.plist"
+    info:
+      path: AndroidBridgeCamera/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.androidbridge.camera
+        WRAPPER_EXTENSION: plugin
+        SWIFT_VERSION: "6.0"

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Connected dot. Deep enough to clear 4.5:1 against the settings background. -->
+    <color name="status_on">#0A7A3F</color>
+    <!-- Searching / disconnected dot. -->
+    <color name="status_off">#8B8477</color>
+</resources>

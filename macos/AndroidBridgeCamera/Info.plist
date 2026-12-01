@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>AndroidBridgeCamera</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.androidbridge.camera</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>AndroidBridgeCamera</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CMIODALPlugin</key>
+    <true/>
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>7B8E4A10-3C91-4B2E-9F52-8D1A6E0C44B1</key>
+        <string>AndroidBridgeCameraPlugInMain</string>
+    </dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>30010C1C-93BF-11D8-8B5B-000A95AF9C6A</key>
+        <array>
+            <string>7B8E4A10-3C91-4B2E-9F52-8D1A6E0C44B1</string>
+        </array>
+    </dict>
+</dict>
+</plist>

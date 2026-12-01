@@ -1,0 +1,16 @@
+# Bridge AI snapshot & telemetry staging
+.bridge_snapshots/
+.bridge_telemetry/
+
+# OS & build artifacts
+.DS_Store
+node_modules/
+dist/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+macos/build/
+macos/AndroidBridge.xcodeproj/
+*.apk
+*.dmg

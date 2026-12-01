@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AndroidBridge</string>
+
+    <!-- Foreground service notification (channel "bridge_status"). -->
+    <string name="notification_channel_name">Connection status</string>
+    <string name="notification_connected">AndroidBridge — Connected</string>
+    <string name="notification_looking">AndroidBridge — Looking for Mac</string>
+
+    <!-- Settings screen -->
+    <string name="status_connected">Connected</string>
+    <string name="status_not_connected">Not connected</string>
+    <string name="paired_with">Paired Mac</string>
+    <string name="not_paired">Not paired yet — enter the 6-digit code on the Mac</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="reconnect">Reconnect now</string>
+    <string name="unpair">Unpair Mac</string>
+    <string name="unpaired">Pairing cleared — enter the new code on your Mac</string>
+    <string name="features">Features</string>
+    <string name="last_link">Last link · %1$s · retrying every 30 s</string>
+    <string name="silent_retry">Retrying every 30 s, silently</string>
+
+    <!-- Pairing -->
+    <string name="pairing_hint">Pairing code — type this on your Mac once</string>
+    <string name="pairing_steps">Mac menu bar → AndroidBridge → enter the 6 digits. The pair is saved forever.</string>
+    <string name="regenerate_code">New code</string>
+    <string name="code_regenerated">New pairing code generated</string>
+
+    <!-- Files -->
+    <string name="send_file">Send file to Mac</string>
+    <string name="sending_file">Sending %1$s to your Mac</string>
+    <string name="starting_bridge">Starting bridge…</string>
+
+    <!-- Feature toggles -->
+    <string name="feature_off">off — permission asked on enable</string>
+    <string name="granted">granted</string>
+    <string name="grant_notification_access">grant notification access</string>
+    <string name="grant_accessibility">grant accessibility for touch control</string>
+    <string name="permission_denied">%1$s stays off until the permission is granted</string>
+
+    <!-- Permission explanation dialogs -->
+    <string name="explain_title">Enable %1$s?</string>
+    <string name="explain_sms">SMS lets your Mac read incoming messages and send from your keyboard. AndroidBridge needs permission to read and send SMS.</string>
+    <string name="explain_calls">Calls lets your Mac accept or decline ringing calls. Audio stays on the phone. AndroidBridge needs call and contact permission.</string>
+    <string name="explain_notifications">Notifications mirrors phone notifications to your Mac, with the original app icon. Turn on notification access for AndroidBridge.</string>
+    <string name="explain_clipboard">Clipboard keeps the copy buffer identical on both devices.</string>
+    <string name="explain_files">Files sends and receives files over the bridge, saving to Downloads/AndroidBridge.</string>
+    <string name="explain_screen_mirror">Screen Mirror captures the screen and forwards it to your Mac. It needs screen capture, microphone and camera access.</string>
+    <string name="explain_accessibility">Touch control from your Mac needs the AndroidBridge accessibility service. It is used only to turn taps from the mirror window into touches.</string>
+    <string name="grant">Grant</string>
+    <string name="cancel">Cancel</string>
+
+    <!-- Battery whitelist -->
+    <string name="battery_title">Keep AndroidBridge alive</string>
+    <string name="battery_message">Android optimises battery by stopping background apps. Whitelist AndroidBridge so it stays connected without you ever opening it again.</string>
+</resources>

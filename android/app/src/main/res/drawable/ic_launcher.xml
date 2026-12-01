@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher icon: a bridge span between two piers, drawn as a vector so it needs
+     no density-specific bitmaps. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path
+        android:fillColor="#1C3D5A"
+        android:pathData="M0,0h48v48h-48z" />
+    <path
+        android:strokeColor="#EFEAE1"
+        android:strokeWidth="3"
+        android:fillColor="#00000000"
+        android:pathData="M6,34 L42,34" />
+    <path
+        android:strokeColor="#EFEAE1"
+        android:strokeWidth="3"
+        android:fillColor="#00000000"
+        android:pathData="M6,34 C6,18 16,12 24,12 C32,12 42,18 42,34" />
+    <path
+        android:strokeColor="#EFEAE1"
+        android:strokeWidth="3"
+        android:fillColor="#00000000"
+        android:pathData="M14,34 L14,23 M34,34 L34,23 M24,34 L24,14" />
+    <path
+        android:fillColor="#0FA958"
+        android:pathData="M24,8 m-3.5,0 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0" />
+</vector>

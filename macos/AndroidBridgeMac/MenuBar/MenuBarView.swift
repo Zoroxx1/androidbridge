@@ -1,0 +1,461 @@
+import AppKit
+import SwiftUI
+
+
+
+@MainActor
+private final class MenuBarUIState: ObservableObject {
+    @Published var pairingCode = ""
+    @Published var borderOpacity: Double = 1.0
+}
+
+@MainActor
+struct MenuBarView: View {
+    @EnvironmentObject private var menuBar: MenuBarManager
+    @ObservedObject private var connection = ConnectionManager.shared
+    @ObservedObject private var callState = CallState.shared
+    @ObservedObject private var handoff = HandoffState.shared
+
+    @AppStorage("sms") private var sms = true
+    @AppStorage("calls") private var calls = true
+    @AppStorage("notifications") private var notifications = true
+    @AppStorage("clipboard") private var clipboard = true
+    @AppStorage("files") private var files = true
+    @AppStorage("screen_mirror") private var screenMirror = false
+
+    @StateObject private var ui = MenuBarUIState()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if callState.isCallVisible {
+                callBar
+            }
+
+            headerSection
+
+            if !connection.isPaired {
+                pairingField
+            }
+
+            quickActionsGrid
+
+            if !handoff.lastURL.isEmpty {
+                handoffBar
+            }
+
+            Divider()
+
+            featuresSection
+
+            Divider()
+
+            bottomRow
+
+            liveStatsLine
+        }
+        .padding(14)
+        .frame(width: 300)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    callState.isRinging ? Color.green.opacity(ui.borderOpacity) : Color.clear,
+                    lineWidth: callState.isRinging ? 3 : 0
+                )
+        )
+        .onAppear {
+            ui.pairingCode = ""
+            HandoffHandler.shared.startPolling()
+            if callState.isRinging {
+                startPulse()
+            }
+        }
+        .onChange(of: callState.isRinging) { ringing in
+            if ringing {
+                startPulse()
+            } else {
+                ui.borderOpacity = 1.0
+            }
+        }
+    }
+
+    private func startPulse() {
+        ui.borderOpacity = 1.0
+        withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
+            ui.borderOpacity = 0.3
+        }
+    }
+
+    // ------------------------------------------------------------ INCOMING CALL BAR
+
+    private var callBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                if let photo = callState.callerPhoto {
+                    Image(nsImage: photo)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 48, height: 48)
+                        .clipShape(Circle())
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .resizable()
+                        .scaledToFit()
+                        .foregroundStyle(.green)
+                        .frame(width: 48, height: 48)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(callState.callerName.isEmpty ? "Call" : callState.callerName)
+                        .font(.system(size: 14, weight: .bold))
+                        .lineLimit(1)
+                    Text(callStatusSubtitle)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
+                if callState.phase == .ringing {
+                    Button {
+                        CallHandler.perform(action: "accept")
+                    } label: {
+                        Text("✆ Answer")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(Color(red: 0.18, green: 0.49, blue: 0.20))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        CallHandler.perform(action: "decline")
+                    } label: {
+                        Text("✕ Decline")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(Color(red: 0.78, green: 0.16, blue: 0.16))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        CallHandler.toggleMute()
+                    } label: {
+                        Text(callState.isMuted ? "Unmute" : "Mute")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(callState.isMuted ? Color.orange : Color.gray.opacity(0.6))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        CallHandler.hangUp()
+                    } label: {
+                        Text("✕ End Call")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(Color(red: 0.78, green: 0.16, blue: 0.16))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.green.opacity(0.14))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var callStatusSubtitle: String {
+        switch callState.phase {
+        case .ringing: return callState.callerNumber.isEmpty ? "Incoming call…" : "Incoming · \(callState.callerNumber)"
+        case .dialing: return "Calling… \(callState.callerNumber)"
+        case .active: return "On Call · \(callState.formattedDuration)"
+        case .idle: return ""
+        }
+    }
+
+    // ------------------------------------------------------------ TOP SECTION
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center) {
+                Text(connection.isPaired ? connection.phoneName : "AndroidBridge")
+                    .font(.system(size: 18, weight: .semibold))
+                    .lineLimit(1)
+
+                Spacer()
+
+                Text(isConnected ? "● Connected" : "● Searching...")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(isConnected ? Color(red: 0.0, green: 0.54, blue: 0.48) : Color.gray)
+                    )
+            }
+
+            Text(connectionDetailLine)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private var connectionDetailLine: String {
+        if !connection.lastActivityText.isEmpty, let date = connection.lastActivityDate {
+            let mins = Int(Date().timeIntervalSince(date) / 60)
+            let timeStr = mins < 1 ? "just now" : "\(mins)m ago"
+            return "\(connection.lastActivityText) · \(timeStr)"
+        }
+        return isConnected ? "Connected on local network" : "Looking for paired device..."
+    }
+
+    // ------------------------------------------------------------ PAIRING
+
+    private var pairingField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Enter the 6-digit code from your phone")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+            HStack {
+                TextField("000000", text: $ui.pairingCode)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13, design: .monospaced))
+                    .onSubmit(pair)
+
+                Button("Pair", action: pair)
+                    .controlSize(.small)
+                    .disabled(ui.pairingCode.filter(\.isNumber).count != 6)
+            }
+
+            if let err = connection.lastError, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ ACTION BUTTONS (80x44)
+
+    private var quickActionsGrid: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                actionButton(
+                    title: "Mirror",
+                    symbol: "iphone",
+                    color: Color(red: 0.0, green: 0.537, blue: 0.482) // #00897B
+                ) {
+                    ScreenMirrorWindow.shared.requestStartAndShow()
+                }
+
+                actionButton(
+                    title: "Messages",
+                    symbol: "message.fill",
+                    color: Color(red: 0.082, green: 0.396, blue: 0.753) // #1565C0
+                ) {
+                    menuBar.openMessages()
+                }
+
+                actionButton(
+                    title: "Send File",
+                    symbol: "folder.fill",
+                    color: Color(red: 0.902, green: 0.318, blue: 0.0) // #E65100
+                ) {
+                    FileTransfer.shared.pickAndSend()
+                }
+            }
+
+            HStack(spacing: 8) {
+                actionButton(
+                    title: "Notifications",
+                    symbol: "bell.fill",
+                    color: Color(red: 0.416, green: 0.106, blue: 0.604) // #6A1B9A
+                ) {
+                    NotificationsPanel.shared.show()
+                }
+
+                actionButton(
+                    title: "Calls",
+                    symbol: "phone.fill",
+                    color: Color(red: 0.180, green: 0.490, blue: 0.196) // #2E7D32
+                ) {
+                    DialerPanel.shared.show()
+                }
+
+                actionButton(
+                    title: "Webcam",
+                    symbol: "camera.fill",
+                    color: Color(red: 0.157, green: 0.208, blue: 0.576) // #283593
+                ) {
+                    WebcamControlPanel.shared.show()
+                }
+            }
+
+            HStack(spacing: 8) {
+                actionButton(
+                    title: "DeX Cast",
+                    symbol: "desktopcomputer",
+                    color: Color(red: 0.16, green: 0.28, blue: 0.44)
+                ) {
+                    ScreenMirrorWindow.shared.requestStartAndShow(dexMode: true)
+                }
+
+                actionButton(
+                    title: "Phone Files",
+                    symbol: "folder.badge.person.crop",
+                    color: Color(red: 0.0, green: 0.44, blue: 0.54)
+                ) {
+                    PhoneFilesWindow.shared.show()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func actionButton(
+        title: String,
+        symbol: String,
+        color: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label {
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            } icon: {
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .labelStyle(VerticalIconLabelStyle())
+            .foregroundStyle(.white)
+            .frame(minWidth: 80, maxWidth: .infinity)
+            .frame(height: 44)
+            .background(color)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // ------------------------------------------------------------ HANDOFF BAR
+
+    private var handoffBar: some View {
+        let domain = URL(string: handoff.lastURL)?.host ?? handoff.lastTitle
+        return HStack(spacing: 6) {
+            Text("📲 From Phone")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color(red: 0.0, green: 0.537, blue: 0.482))
+            Text(domain.isEmpty ? handoff.lastURL : domain)
+                .font(.system(size: 11))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer()
+            Button("Open") {
+                if let url = URL(string: handoff.lastURL) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    // ------------------------------------------------------------ FEATURES SECTION
+
+    private var featuresSection: some View {
+        VStack(spacing: 4) {
+            Toggle("SMS", isOn: $sms)
+            Toggle("Calls", isOn: $calls)
+            Toggle("Notifications", isOn: $notifications)
+            Toggle("Clipboard", isOn: $clipboard)
+            Toggle("Files", isOn: $files)
+            Toggle("Screen Mirror", isOn: $screenMirror)
+        }
+        .font(.system(size: 12))
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+    }
+
+    // ------------------------------------------------------------ BOTTOM ROW & LIVE STATS
+
+    private var bottomRow: some View {
+        HStack {
+            Button("Restart") {
+                connection.reconnect()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Button("Unpair") {
+                connection.unpair()
+                ui.pairingCode = ""
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.red)
+
+            Spacer()
+
+            Button("Quit") {
+                NSApplication.shared.terminate(nil)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var liveStatsLine: some View {
+        let upKB = String(format: "%.1f", Double(connection.uploadBytesPerSec) / 1024.0)
+        let downKB = String(format: "%.1f", Double(connection.downloadBytesPerSec) / 1024.0)
+        return Text("↑ \(upKB) KB/s  ↓ \(downKB) KB/s")
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    // ------------------------------------------------------------- helpers
+
+    private var isConnected: Bool {
+        if case .connected = connection.state { return true }
+        return false
+    }
+
+    private func pair() {
+        let code = ui.pairingCode.filter(\.isNumber)
+        guard code.count == 6 else { return }
+        connection.pair(code: code)
+        ui.pairingCode = ""
+    }
+}
+
+/// Stacks the SF Symbol icon above the label text (titleAndIcon vertical layout).
+private struct VerticalIconLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(spacing: 3) {
+            configuration.icon
+            configuration.title
+        }
+    }
+}

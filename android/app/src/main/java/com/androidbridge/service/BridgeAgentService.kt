@@ -1,0 +1,1339 @@
+package com.androidbridge.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.media.MediaScannerConnection
+import android.media.ThumbnailUtils
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.util.Log
+import android.util.Size
+import android.view.Display
+import android.view.DragAndDropPermissions
+import android.view.DragEvent
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.webkit.MimeTypeMap
+import android.widget.FrameLayout
+import android.widget.TextView
+import java.net.URLDecoder
+import java.util.UUID
+import com.androidbridge.R
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Section 0 — Shared phone-side transfer & drag-bridge agent.
+ *
+ * Runs a local TCP server on `127.0.0.1:7788` (reached from Mac via `adb forward tcp:7788 tcp:7788`).
+ * Binary frame format:
+ *   [1 byte type][4 bytes big-endian length][payload]
+ *   - type 0x01: UTF-8 JSON control message
+ *   - type 0x02: binary chunk `[4 bytes big-endian requestId][data]`, up to 256 KB per chunk
+ */
+class BridgeAgentService : Service() {
+
+    companion object {
+        private const val TAG = "AndroidBridge/agent"
+        private const val PORT = 7788
+        private const val PROTOCOL_VERSION = 1
+        private const val CHUNK_SIZE = 256 * 1024
+        private const val MAX_LIST_LIMIT = 2000
+
+        private const val FRAME_JSON: Byte = 0x01
+        private const val FRAME_BINARY: Byte = 0x02
+
+        private const val CHANNEL_ID = "bridge_agent"
+        private const val NOTIFICATION_ID = 4712
+
+        @Volatile
+        var instance: BridgeAgentService? = null
+
+        fun start(context: Context) {
+            val intent = Intent(context, BridgeAgentService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, BridgeAgentService::class.java))
+        }
+    }
+
+    data class DragItemEntry(
+        val index: Int,
+        val uri: Uri,
+        val name: String,
+        val mime: String,
+        val size: Long,
+        val isDir: Boolean,
+        val localPath: String? = null,
+    )
+
+    data class ActiveDragSession(
+        val dragId: String,
+        val permissions: DragAndDropPermissions?,
+        val items: List<DragItemEntry>,
+        val createdAt: Long = System.currentTimeMillis(),
+    )
+
+    private val dragSessions = ConcurrentHashMap<String, ActiveDragSession>()
+    private val clients = CopyOnWriteArrayList<ClientSession>()
+    private val acceptExecutor = Executors.newSingleThreadExecutor()
+    private val workerExecutor = Executors.newCachedThreadPool()
+    private val cleanupScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val overlayHosts = ConcurrentHashMap<Int, DragOverlayHost>()
+    private var displayListener: DisplayManager.DisplayListener? = null
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var running = false
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        createChannel()
+        startForegroundNotification()
+        startServer()
+        registerDisplayWatcher()
+        ensureDragOverlays()
+        cleanupScheduler.scheduleAtFixedRate(::pruneExpiredDrags, 1, 1, TimeUnit.MINUTES)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundNotification()
+        if (!running) startServer()
+        ensureDragOverlays()
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        running = false
+        unregisterDisplayWatcher()
+        removeAllDragOverlays()
+        try {
+            serverSocket?.close()
+        } catch (_: Throwable) {
+        }
+        serverSocket = null
+        for (c in clients) c.close()
+        clients.clear()
+        for (s in dragSessions.values) {
+            try {
+                s.permissions?.release()
+            } catch (_: Throwable) {
+            }
+        }
+        dragSessions.clear()
+        acceptExecutor.shutdownNow()
+        workerExecutor.shutdownNow()
+        cleanupScheduler.shutdownNow()
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------- Drag Bridge Hooks (Part 1)
+
+    fun notifyDragStarted(
+        dragId: String,
+        mimeTypes: List<String>,
+        estimatedCount: Int,
+        dropNormX: Double = 0.5,
+        dropNormY: Double = 0.08,
+    ) {
+        val nowMs = System.currentTimeMillis()
+        val msg = JsonObject().apply {
+            addProperty("type", "drag_started")
+            addProperty("dragId", dragId)
+            addProperty("estimatedCount", estimatedCount)
+            addProperty("dropNormX", dropNormX)
+            addProperty("dropNormY", dropNormY)
+            addProperty("tsMs", nowMs)
+            val arr = JsonArray()
+            for (m in mimeTypes) arr.add(m)
+            add("mimeTypes", arr)
+        }
+        broadcastJson(msg)
+        Log.i(TAG, "[latency] drag_started tsMs=$nowMs dragId=$dragId dropNorm=($dropNormX,$dropNormY)")
+    }
+
+    fun registerDragPayload(
+        dragId: String,
+        permissions: DragAndDropPermissions?,
+        items: List<DragItemEntry>,
+    ) {
+        dragSessions[dragId]?.permissions?.let {
+            try {
+                it.release()
+            } catch (_: Throwable) {
+            }
+        }
+        dragSessions[dragId] = ActiveDragSession(dragId, permissions, items)
+
+        val arr = JsonArray()
+        for (item in items) {
+            arr.add(
+                JsonObject().apply {
+                    addProperty("index", item.index)
+                    addProperty("name", item.name)
+                    addProperty("mime", item.mime)
+                    addProperty("size", item.size)
+                    addProperty("isDir", item.isDir)
+                },
+            )
+        }
+        val nowMs = System.currentTimeMillis()
+        val msg = JsonObject().apply {
+            addProperty("type", "drag_payload")
+            addProperty("dragId", dragId)
+            addProperty("tsMs", nowMs)
+            add("items", arr)
+        }
+        broadcastJson(msg)
+        Log.i(TAG, "[latency] drag_payload tsMs=$nowMs dragId=$dragId count=${items.size}")
+    }
+
+    fun notifyDragEnded(dragId: String, success: Boolean) {
+        val msg = JsonObject().apply {
+            addProperty("type", "drag_ended")
+            addProperty("dragId", dragId)
+            addProperty("success", success)
+        }
+        broadcastJson(msg)
+    }
+
+    fun releaseDragSession(dragId: String) {
+        val removed = dragSessions.remove(dragId) ?: return
+        try {
+            removed.permissions?.release()
+        } catch (_: Throwable) {
+        }
+        try {
+            File(cacheDir, "drag_stage/$dragId").deleteRecursively()
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ------------------------------------------------------------- Always-On-Top Drag Overlay (Samsung-Safe)
+
+    fun ensureDragOverlays() {
+        mainHandler.post {
+            if (!Settings.canDrawOverlays(this)) return@post
+            val dm = getSystemService(DisplayManager::class.java) ?: return@post
+            val activeIds = mutableSetOf<Int>()
+            for (display in dm.displays) {
+                val id = display.displayId
+                activeIds.add(id)
+                if (!overlayHosts.containsKey(id)) {
+                    try {
+                        val host = DragOverlayHost(display)
+                        host.attach()
+                        overlayHosts[id] = host
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Overlay attach skipped on display $id: ${t.message}")
+                    }
+                }
+            }
+            for ((id, host) in overlayHosts.entries.toList()) {
+                if (!activeIds.contains(id)) {
+                    host.detach()
+                    overlayHosts.remove(id)
+                }
+            }
+        }
+    }
+
+    private fun removeAllDragOverlays() {
+        mainHandler.post {
+            for ((_, host) in overlayHosts) host.detach()
+            overlayHosts.clear()
+        }
+    }
+
+    private fun registerDisplayWatcher() {
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) { ensureDragOverlays() }
+            override fun onDisplayRemoved(displayId: Int) {
+                mainHandler.post {
+                    overlayHosts.remove(displayId)?.detach()
+                }
+            }
+            override fun onDisplayChanged(displayId: Int) {}
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, mainHandler)
+    }
+
+    private fun unregisterDisplayWatcher() {
+        val listener = displayListener ?: return
+        displayListener = null
+        try {
+            getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private inner class DragOverlayHost(private val display: Display) {
+        private val ctx: Context = if (display.displayId == Display.DEFAULT_DISPLAY) {
+            this@BridgeAgentService
+        } else {
+            createDisplayContext(display)
+        }
+        private val wm: WindowManager = ctx.getSystemService(WindowManager::class.java)
+        private val density: Float = ctx.resources.displayMetrics.density
+        private fun dp(v: Int): Int = (v * density).toInt()
+
+        private val container = FrameLayout(ctx).apply {
+            setBackgroundColor(Color.argb(3, 0, 0, 0))
+            alpha = 0.01f
+        }
+        private var params: WindowManager.LayoutParams = makeIdleParams()
+        private var attached = false
+        private var activeDragId = ""
+
+        private fun makeIdleParams(): WindowManager.LayoutParams =
+            WindowManager.LayoutParams(
+                1,
+                1,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+
+        private fun makeExpandedParams(): WindowManager.LayoutParams =
+            WindowManager.LayoutParams(
+                dp(260),
+                dp(64),
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                x = 0
+                y = dp(72)
+            }
+
+        private fun normalizedDropCenter(): Pair<Double, Double> {
+            val metrics = ctx.resources.displayMetrics
+            val h = maxOf(metrics.heightPixels.toDouble(), 1.0)
+            val centerY = dp(72).toDouble() + dp(64).toDouble() / 2.0
+            val normY = (centerY / h).coerceIn(0.04, 0.25)
+            return 0.5 to normY
+        }
+
+        fun attach() {
+            if (attached) return
+            container.setOnDragListener { _, event -> onDragEvent(event) }
+            wm.addView(container, params)
+            attached = true
+            Log.i(TAG, "DragOverlayHost attached on display=${display.displayId}")
+        }
+
+        fun detach() {
+            if (!attached) return
+            attached = false
+            try {
+                wm.removeViewImmediate(container)
+            } catch (_: Throwable) {
+            }
+        }
+
+        private fun setExpanded(expanded: Boolean, hovered: Boolean = false) {
+            if (!attached) return
+            params = if (expanded) makeExpandedParams() else makeIdleParams()
+            try {
+                wm.updateViewLayout(container, params)
+            } catch (_: Throwable) {
+            }
+        }
+
+        private fun onDragEvent(event: DragEvent): Boolean {
+            return when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> {
+                    val dragId = UUID.randomUUID().toString()
+                    activeDragId = dragId
+                    val desc = event.clipDescription
+                    val mimes = mutableListOf<String>()
+                    if (desc != null) {
+                        for (i in 0 until desc.mimeTypeCount) mimes.add(desc.getMimeType(i))
+                    }
+                    setExpanded(expanded = true, hovered = false)
+                    val (nx, ny) = normalizedDropCenter()
+                    notifyDragStarted(dragId, mimes, maxOf(1, mimes.size), nx, ny)
+                    Log.i(TAG, "overlay ACTION_DRAG_STARTED display=${display.displayId} dragId=$dragId norm=($nx,$ny) mimes=$mimes")
+                    true
+                }
+
+                DragEvent.ACTION_DRAG_ENTERED -> {
+                    setExpanded(expanded = true, hovered = true)
+                    true
+                }
+
+                DragEvent.ACTION_DRAG_EXITED -> {
+                    setExpanded(expanded = true, hovered = false)
+                    true
+                }
+
+                DragEvent.ACTION_DROP -> {
+                    val dragId = activeDragId.ifEmpty { UUID.randomUUID().toString() }
+                    val clip = event.clipData
+                    val resolved = mutableListOf<DragItemEntry>()
+                    if (clip != null) {
+                        for (i in 0 until clip.itemCount) {
+                            val uri = clip.getItemAt(i)?.uri ?: continue
+                            resolved.add(resolveDroppedUri(dragId, i, uri))
+                        }
+                    }
+                    setExpanded(expanded = false)
+                    if (resolved.isNotEmpty()) {
+                        registerDragPayload(dragId, null, resolved)
+                        true
+                    } else {
+                        false
+                    }
+                }
+
+                DragEvent.ACTION_DRAG_ENDED -> {
+                    setExpanded(expanded = false)
+                    val dragId = activeDragId
+                    activeDragId = ""
+                    if (dragId.isNotEmpty()) {
+                        notifyDragEnded(dragId, event.result)
+                    }
+                    true
+                }
+
+                else -> true
+            }
+        }
+    }
+
+    private fun resolveDroppedUri(dragId: String, index: Int, uri: Uri): DragItemEntry {
+        var name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "file_$index"
+        var size = 0L
+        var mime = try { contentResolver.getType(uri) } catch (_: Throwable) { null } ?: "application/octet-stream"
+        var isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+        var localFile: File? = resolveUriToLocalFile(uri)
+
+        if (localFile != null && localFile.exists()) {
+            name = localFile.name
+            isDir = localFile.isDirectory
+            size = if (localFile.isFile) localFile.length() else 0L
+            mime = guessMime(localFile)
+        } else {
+            try {
+                val proj = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE, MediaStore.MediaColumns.DATA)
+                contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nIdx >= 0) c.getString(nIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                        val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (sIdx >= 0 && !c.isNull(sIdx)) size = c.getLong(sIdx)
+                        val dIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                        if (dIdx >= 0) {
+                            val p = c.getString(dIdx)
+                            if (!p.isNullOrBlank()) {
+                                val f = File(p)
+                                if (f.exists()) {
+                                    localFile = f
+                                    isDir = f.isDirectory
+                                    if (f.isFile) size = f.length()
+                                    mime = guessMime(f)
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+
+            if (localFile == null && !isDir) {
+                try {
+                    val stageDir = File(cacheDir, "drag_stage/$dragId").apply { mkdirs() }
+                    val safeName = name.replace(Regex("[\\/:*?\"<>|]"), "_")
+                    val staged = File(stageDir, "${index}_$safeName")
+                    contentResolver.openInputStream(uri)?.use { ins ->
+                        FileOutputStream(staged).use { fos -> ins.copyTo(fos) }
+                    }
+                    if (staged.exists() && staged.length() > 0L) {
+                        localFile = staged
+                        size = staged.length()
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Immediate URI stage failed for $uri: ${t.message}")
+                }
+            }
+        }
+
+        return DragItemEntry(
+            index = index,
+            uri = uri,
+            name = name,
+            mime = mime,
+            size = size,
+            isDir = isDir,
+            localPath = localFile?.canonicalPath,
+        )
+    }
+
+    private fun resolveUriToLocalFile(uri: Uri): File? {
+        if (uri.scheme == "file") {
+            return uri.path?.let { File(it) }?.takeIf { it.exists() }
+        }
+        val primaryRoot = Environment.getExternalStorageDirectory()?.canonicalPath ?: "/storage/emulated/0"
+        try {
+            if (DocumentsContract.isDocumentUri(this, uri)) {
+                val docId = DocumentsContract.getDocumentId(uri)
+                if (docId.startsWith("primary:")) {
+                    val f = File(primaryRoot, docId.removePrefix("primary:"))
+                    if (f.exists()) return f
+                } else if (docId.contains(":")) {
+                    val vol = docId.substringBefore(":")
+                    val rel = docId.substringAfter(":")
+                    val f = File("/storage/$vol/$rel")
+                    if (f.exists()) return f
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val decodedPath = try { URLDecoder.decode(uri.path ?: "", "UTF-8") } catch (_: Throwable) { uri.path ?: "" }
+        val candidates = mutableListOf<String>()
+        for (prefix in listOf("/device_storage/", "/external_files/", "/external/", "/my_files/", "/storage_root/")) {
+            val idx = decodedPath.indexOf(prefix)
+            if (idx >= 0) candidates.add("$primaryRoot/" + decodedPath.substring(idx + prefix.length))
+        }
+        val rootIdx = decodedPath.indexOf("/root/")
+        if (rootIdx >= 0) candidates.add("/" + decodedPath.substring(rootIdx + 6))
+        val emuIdx = decodedPath.indexOf("/storage/emulated/")
+        if (emuIdx >= 0) candidates.add(decodedPath.substring(emuIdx))
+        for (c in candidates) {
+            val f = File(c)
+            if (f.exists()) return f
+        }
+        return null
+    }
+
+    private fun pruneExpiredDrags() {
+        val cutoff = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5)
+        for ((id, session) in dragSessions) {
+            if (session.createdAt < cutoff) {
+                releaseDragSession(id)
+            }
+        }
+    }
+
+    private fun broadcastJson(json: JsonObject) {
+        for (client in clients) {
+            client.sendJson(json)
+        }
+    }
+
+    // ------------------------------------------------------------- TCP Server
+
+    private fun startServer() {
+        running = true
+        acceptExecutor.execute {
+            try {
+                val ss = ServerSocket(PORT, 16, InetAddress.getByName("127.0.0.1"))
+                ss.reuseAddress = true
+                serverSocket = ss
+                Log.i(TAG, "BridgeAgentService listening on 127.0.0.1:$PORT")
+                while (running) {
+                    val socket = try {
+                        ss.accept()
+                    } catch (_: Throwable) {
+                        if (!running) break else continue
+                    }
+                    socket.tcpNoDelay = true
+                    val session = ClientSession(socket)
+                    clients.add(session)
+                    workerExecutor.execute { session.runLoop() }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "agent server failed: ${t.message}")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- Allowed Storage Roots
+
+    private fun allowedStorageRoots(): List<Pair<String, File>> {
+        val roots = mutableListOf<Pair<String, File>>()
+        val primary = Environment.getExternalStorageDirectory()
+        if (primary != null && primary.exists()) {
+            roots.add("Internal Storage" to primary.canonicalFile)
+        }
+        // Detect removable SD cards under /storage/<UUID>
+        val storageDir = File("/storage")
+        storageDir.listFiles()?.forEach { candidate ->
+            val name = candidate.name
+            if (name != "emulated" && name != "self" && candidate.isDirectory && candidate.canRead()) {
+                try {
+                    roots.add("SD Card ($name)" to candidate.canonicalFile)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return roots
+    }
+
+    private fun resolveSafePath(rawPath: String): File? {
+        if (rawPath.isBlank()) return null
+        return try {
+            val normalized = if (rawPath.startsWith("/sdcard")) {
+                val primary = Environment.getExternalStorageDirectory().canonicalPath
+                primary + rawPath.removePrefix("/sdcard")
+            } else {
+                rawPath
+            }
+            val canonical = File(normalized).canonicalFile
+            val allowed = allowedStorageRoots().map { it.second.canonicalPath }
+            val ok = allowed.any { root ->
+                canonical.path == root || canonical.path.startsWith("$root/")
+            }
+            if (ok) canonical else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun guessMime(file: File): String {
+        if (file.isDirectory) return "inode/directory"
+        val ext = file.extension.lowercase()
+        if (ext.isEmpty()) return "application/octet-stream"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    }
+
+    // ------------------------------------------------------------- Per-Client Framing Session
+
+    private inner class ClientSession(private val socket: Socket) {
+        private val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 65536))
+        private val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 65536))
+        private val writeLock = Any()
+        private val cancelledIds = ConcurrentHashMap.newKeySet<Int>()
+        private val activePushes = ConcurrentHashMap<Int, PushState>()
+        private val closed = AtomicBoolean(false)
+
+        fun sendJson(obj: JsonObject) {
+            val bytes = obj.toString().toByteArray(Charsets.UTF_8)
+            synchronized(writeLock) {
+                if (closed.get()) return
+                try {
+                    output.writeByte(FRAME_JSON.toInt())
+                    output.writeInt(bytes.size)
+                    output.write(bytes)
+                    output.flush()
+                } catch (_: Throwable) {
+                    close()
+                }
+            }
+        }
+
+        fun sendBinaryChunk(requestId: Int, data: ByteArray, length: Int) {
+            synchronized(writeLock) {
+                if (closed.get()) return
+                try {
+                    output.writeByte(FRAME_BINARY.toInt())
+                    output.writeInt(4 + length)
+                    output.writeInt(requestId)
+                    output.write(data, 0, length)
+                    output.flush()
+                } catch (_: Throwable) {
+                    close()
+                }
+            }
+        }
+
+        fun sendError(id: Int, code: String, message: String) {
+            sendJson(
+                JsonObject().apply {
+                    addProperty("type", "error")
+                    addProperty("id", id)
+                    addProperty("code", code)
+                    addProperty("message", message)
+                },
+            )
+        }
+
+        fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            clients.remove(this)
+            for (push in activePushes.values) push.abort()
+            activePushes.clear()
+            try {
+                socket.close()
+            } catch (_: Throwable) {
+            }
+        }
+
+        fun runLoop() {
+            // Send hello immediately on connect.
+            sendJson(
+                JsonObject().apply {
+                    addProperty("type", "hello")
+                    addProperty("protocol_version", PROTOCOL_VERSION)
+                    addProperty("device_name", Build.MODEL ?: "Android")
+                    addProperty("has_all_files", hasAllFilesAccess())
+                },
+            )
+            try {
+                while (!closed.get() && running) {
+                    val type = input.readByte()
+                    val length = input.readInt()
+                    if (length < 0 || length > 16 * 1024 * 1024) {
+                        throw IllegalStateException("Invalid frame length: $length")
+                    }
+                    when (type) {
+                        FRAME_JSON -> {
+                            val buf = ByteArray(length)
+                            input.readFully(buf)
+                            val json = JsonParser.parseString(String(buf, Charsets.UTF_8)).asJsonObject
+                            handleControl(json)
+                        }
+                        FRAME_BINARY -> {
+                            if (length < 4) throw IllegalStateException("Short binary frame")
+                            val reqId = input.readInt()
+                            val payloadLen = length - 4
+                            val buf = ByteArray(payloadLen)
+                            input.readFully(buf)
+                            handlePushChunk(reqId, buf)
+                        }
+                        else -> {
+                            val skip = ByteArray(length)
+                            input.readFully(skip)
+                        }
+                    }
+                }
+            } catch (_: EOFException) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "client loop ended: ${t.message}")
+            } finally {
+                close()
+            }
+        }
+
+        private fun handleControl(json: JsonObject) {
+            val type = json.get("type")?.asString ?: return
+            val id = json.get("id")?.asInt ?: 0
+            when (type) {
+                "hello" -> {
+                    Log.i(TAG, "hello from Mac: ${json.get("device_name")?.asString}")
+                }
+                "list" -> workerExecutor.execute { handleList(id, json) }
+                "thumb" -> workerExecutor.execute { handleThumb(id, json) }
+                "fetch" -> workerExecutor.execute { handleFetch(id, json) }
+                "fetch_dir" -> workerExecutor.execute { handleFetchDir(id, json) }
+                "search" -> workerExecutor.execute { handleSearch(id, json) }
+                "push" -> handlePushStart(id, json)
+                "push_done" -> handlePushFinish(id)
+                "cancel" -> {
+                    cancelledIds.add(id)
+                    activePushes.remove(id)?.abort()
+                    json.get("dragId")?.asString?.takeIf { it.isNotEmpty() }?.let {
+                        releaseDragSession(it)
+                    }
+                }
+                "release_drag" -> {
+                    json.get("dragId")?.asString?.takeIf { it.isNotEmpty() }?.let {
+                        releaseDragSession(it)
+                    }
+                }
+            }
+        }
+
+        private fun handleList(id: Int, json: JsonObject) {
+            val reqPath = json.get("path")?.asString ?: "/sdcard"
+            val offset = (json.get("offset")?.asInt ?: 0).coerceAtLeast(0)
+            val limit = (json.get("limit")?.asInt ?: MAX_LIST_LIMIT).coerceIn(1, MAX_LIST_LIMIT)
+
+            val dir = resolveSafePath(reqPath)
+            if (dir == null || !dir.exists() || !dir.isDirectory) {
+                sendError(id, "not_found", "Directory not accessible: $reqPath")
+                return
+            }
+
+            val allFiles = (dir.listFiles() ?: emptyArray())
+                .filter { !it.name.startsWith(".") }
+                .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+
+            val slice = allFiles.drop(offset).take(limit)
+            val items = JsonArray()
+            for (f in slice) {
+                items.add(
+                    JsonObject().apply {
+                        addProperty("name", f.name)
+                        addProperty("path", f.canonicalPath)
+                        addProperty("isDir", f.isDirectory)
+                        addProperty("size", if (f.isFile) f.length() else 0L)
+                        addProperty("mtime", f.lastModified())
+                        addProperty("mime", guessMime(f))
+                    },
+                )
+            }
+
+            val rootsArr = JsonArray()
+            for ((label, rootFile) in allowedStorageRoots()) {
+                rootsArr.add(
+                    JsonObject().apply {
+                        addProperty("label", label)
+                        addProperty("path", rootFile.canonicalPath)
+                    },
+                )
+            }
+
+            sendJson(
+                JsonObject().apply {
+                    addProperty("type", "list_result")
+                    addProperty("id", id)
+                    addProperty("path", dir.canonicalPath)
+                    addProperty("total", allFiles.size)
+                    addProperty("hasMore", offset + slice.size < allFiles.size)
+                    add("items", items)
+                    add("roots", rootsArr)
+                },
+            )
+        }
+
+        private fun handleThumb(id: Int, json: JsonObject) {
+            val reqPath = json.get("path")?.asString ?: ""
+            val reqSize = (json.get("size")?.asInt ?: 160).coerceIn(48, 512)
+            val file = resolveSafePath(reqPath)
+            if (file == null || !file.exists() || !file.isFile) {
+                sendError(id, "not_found", "Thumbnail target missing")
+                return
+            }
+            val mime = guessMime(file)
+            val bitmap: Bitmap? = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (mime.startsWith("video/")) {
+                        ThumbnailUtils.createVideoThumbnail(file, Size(reqSize, reqSize), null)
+                    } else if (mime.startsWith("image/")) {
+                        ThumbnailUtils.createImageThumbnail(file, Size(reqSize, reqSize), null)
+                    } else {
+                        null
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    if (mime.startsWith("video/")) {
+                        ThumbnailUtils.createVideoThumbnail(file.path, MediaStore.Images.Thumbnails.MINI_KIND)
+                    } else {
+                        null
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            }
+
+            if (bitmap == null) {
+                sendError(id, "no_thumb", "No thumbnail for ${file.name}")
+                return
+            }
+
+            val baos = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+            bitmap.recycle()
+            val bytes = baos.toByteArray()
+
+            sendJson(
+                JsonObject().apply {
+                    addProperty("type", "thumb_meta")
+                    addProperty("id", id)
+                    addProperty("size", bytes.size)
+                },
+            )
+            sendBinaryChunk(id, bytes, bytes.size)
+            sendJson(
+                JsonObject().apply {
+                    addProperty("type", "thumb_done")
+                    addProperty("id", id)
+                },
+            )
+        }
+
+        private fun handleFetch(id: Int, json: JsonObject) {
+            cancelledIds.remove(id)
+            val offset = (json.get("offset")?.asLong ?: 0L).coerceAtLeast(0L)
+            val sourceEl = json.get("source") ?: run {
+                sendError(id, "bad_request", "Missing source")
+                return
+            }
+
+            if (sourceEl.isJsonPrimitive) {
+                val file = resolveSafePath(sourceEl.asString)
+                if (file == null || !file.exists() || !file.isFile) {
+                    sendError(id, "not_found", "File not found")
+                    return
+                }
+                sendJson(
+                    JsonObject().apply {
+                        addProperty("type", "fetch_meta")
+                        addProperty("id", id)
+                        addProperty("size", file.length())
+                        addProperty("name", file.name)
+                        addProperty("isDir", false)
+                    },
+                )
+                try {
+                    FileInputStream(file).use { fis ->
+                        if (offset > 0) skipFully(fis, offset)
+                        streamInput(id, fis)
+                    }
+                    if (!cancelledIds.remove(id)) {
+                        sendJson(JsonObject().apply { addProperty("type", "fetch_done"); addProperty("id", id) })
+                    }
+                } catch (t: Throwable) {
+                    sendError(id, "io_error", t.message ?: "Read failed")
+                }
+                return
+            }
+
+            // Drag session URI source: {dragId, index}
+            if (sourceEl.isJsonObject) {
+                val obj = sourceEl.asJsonObject
+                val dragId = obj.get("dragId")?.asString ?: ""
+                val index = obj.get("index")?.asInt ?: -1
+                val session = dragSessions[dragId]
+                val item = session?.items?.firstOrNull { it.index == index }
+                if (item == null) {
+                    sendError(id, "drag_expired", "Drag item no longer available")
+                    return
+                }
+                sendJson(
+                    JsonObject().apply {
+                        addProperty("type", "fetch_meta")
+                        addProperty("id", id)
+                        addProperty("size", item.size)
+                        addProperty("name", item.name)
+                        addProperty("isDir", item.isDir)
+                    },
+                )
+                try {
+                    val directFile = item.localPath?.let { File(it) }?.takeIf { it.exists() && it.isFile }
+                    val stream: InputStream? = if (directFile != null) {
+                        FileInputStream(directFile)
+                    } else {
+                        contentResolver.openInputStream(item.uri)
+                    }
+                    if (stream == null) {
+                        sendError(id, "uri_unreadable", "Cannot open URI for ${item.name}")
+                        return
+                    }
+                    stream.use { ins ->
+                        if (offset > 0) skipFully(ins, offset)
+                        streamInput(id, ins)
+                    }
+                    if (!cancelledIds.remove(id)) {
+                        sendJson(JsonObject().apply { addProperty("type", "fetch_done"); addProperty("id", id) })
+                    }
+                } catch (t: Throwable) {
+                    sendError(id, "io_error", t.message ?: "URI stream failed")
+                }
+            }
+        }
+
+        private fun handleFetchDir(id: Int, json: JsonObject) {
+            cancelledIds.remove(id)
+            val sourceEl = json.get("source") ?: run {
+                sendError(id, "bad_request", "Missing source")
+                return
+            }
+
+            if (sourceEl.isJsonPrimitive) {
+                val rootDir = resolveSafePath(sourceEl.asString)
+                if (rootDir == null || !rootDir.exists() || !rootDir.isDirectory) {
+                    sendError(id, "not_found", "Folder not found")
+                    return
+                }
+                sendJson(
+                    JsonObject().apply {
+                        addProperty("type", "fetch_meta")
+                        addProperty("id", id)
+                        addProperty("size", 0L)
+                        addProperty("name", rootDir.name)
+                        addProperty("isDir", true)
+                    },
+                )
+                try {
+                    val basePath = rootDir.canonicalPath
+                    fun walk(dir: File) {
+                        if (cancelledIds.contains(id) || closed.get()) return
+                        val children = dir.listFiles() ?: return
+                        for (child in children) {
+                            if (cancelledIds.contains(id) || closed.get()) return
+                            if (child.name.startsWith(".")) continue
+                            val rel = child.canonicalPath.removePrefix("$basePath/")
+                            if (child.isDirectory) {
+                                sendJson(
+                                    JsonObject().apply {
+                                        addProperty("type", "dir_entry")
+                                        addProperty("id", id)
+                                        addProperty("relPath", rel)
+                                        addProperty("size", 0L)
+                                        addProperty("isDir", true)
+                                    },
+                                )
+                                walk(child)
+                            } else if (child.isFile) {
+                                sendJson(
+                                    JsonObject().apply {
+                                        addProperty("type", "dir_entry")
+                                        addProperty("id", id)
+                                        addProperty("relPath", rel)
+                                        addProperty("size", child.length())
+                                        addProperty("isDir", false)
+                                    },
+                                )
+                                FileInputStream(child).use { fis ->
+                                    streamInput(id, fis)
+                                }
+                            }
+                        }
+                    }
+                    walk(rootDir)
+                    if (!cancelledIds.remove(id)) {
+                        sendJson(JsonObject().apply { addProperty("type", "fetch_done"); addProperty("id", id) })
+                    }
+                } catch (t: Throwable) {
+                    sendError(id, "io_error", t.message ?: "Folder stream failed")
+                }
+                return
+            }
+
+            // Drag session directory URI (DocumentsContract tree URI)
+            if (sourceEl.isJsonObject) {
+                val obj = sourceEl.asJsonObject
+                val dragId = obj.get("dragId")?.asString ?: ""
+                val index = obj.get("index")?.asInt ?: -1
+                val item = dragSessions[dragId]?.items?.firstOrNull { it.index == index }
+                if (item == null) {
+                    sendError(id, "drag_expired", "Drag folder no longer available")
+                    return
+                }
+                sendJson(
+                    JsonObject().apply {
+                        addProperty("type", "fetch_meta")
+                        addProperty("id", id)
+                        addProperty("size", 0L)
+                        addProperty("name", item.name)
+                        addProperty("isDir", true)
+                    },
+                )
+                try {
+                    val directDir = item.localPath?.let { File(it) }?.takeIf { it.exists() && it.isDirectory }
+                    if (directDir != null) {
+                        val basePath = directDir.canonicalPath
+                        fun walkLocal(dir: File) {
+                            if (cancelledIds.contains(id) || closed.get()) return
+                            for (child in dir.listFiles().orEmpty()) {
+                                if (cancelledIds.contains(id) || closed.get()) return
+                                if (child.name.startsWith(".")) continue
+                                val rel = child.canonicalPath.removePrefix("$basePath/")
+                                if (child.isDirectory) {
+                                    sendJson(JsonObject().apply { addProperty("type", "dir_entry"); addProperty("id", id); addProperty("relPath", rel); addProperty("size", 0L); addProperty("isDir", true) })
+                                    walkLocal(child)
+                                } else if (child.isFile) {
+                                    sendJson(JsonObject().apply { addProperty("type", "dir_entry"); addProperty("id", id); addProperty("relPath", rel); addProperty("size", child.length()); addProperty("isDir", false) })
+                                    FileInputStream(child).use { fis -> streamInput(id, fis) }
+                                }
+                            }
+                        }
+                        walkLocal(directDir)
+                    } else {
+                        streamDocumentTree(id, item.uri, "")
+                    }
+                    if (!cancelledIds.remove(id)) {
+                        sendJson(JsonObject().apply { addProperty("type", "fetch_done"); addProperty("id", id) })
+                    }
+                } catch (t: Throwable) {
+                    sendError(id, "io_error", t.message ?: "Tree URI stream failed")
+                }
+            }
+        }
+
+        private fun streamDocumentTree(id: Int, treeUri: Uri, prefix: String) {
+            val docId = try {
+                DocumentsContract.getDocumentId(treeUri)
+            } catch (_: Throwable) {
+                DocumentsContract.getTreeDocumentId(treeUri)
+            }
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            val cols = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+            )
+            contentResolver.query(childrenUri, cols, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cancelledIds.contains(id) || closed.get()) return
+                    val childId = cursor.getString(0) ?: continue
+                    val name = cursor.getString(1) ?: continue
+                    val mime = cursor.getString(2) ?: ""
+                    val size = cursor.getLong(3)
+                    val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                    sendJson(
+                        JsonObject().apply {
+                            addProperty("type", "dir_entry")
+                            addProperty("id", id)
+                            addProperty("relPath", rel)
+                            addProperty("size", if (isDir) 0L else size)
+                            addProperty("isDir", isDir)
+                        },
+                    )
+                    if (isDir) {
+                        streamDocumentTree(id, childUri, rel)
+                    } else {
+                        contentResolver.openInputStream(childUri)?.use { ins ->
+                            streamInput(id, ins)
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun handleSearch(id: Int, json: JsonObject) {
+            cancelledIds.remove(id)
+            val query = (json.get("query")?.asString ?: "").trim().lowercase()
+            val rootPath = json.get("root")?.asString ?: "/sdcard"
+            if (query.isEmpty()) {
+                sendJson(JsonObject().apply { addProperty("type", "search_done"); addProperty("id", id) })
+                return
+            }
+            val rootDir = resolveSafePath(rootPath)
+            if (rootDir == null || !rootDir.exists()) {
+                sendError(id, "not_found", "Search root not found")
+                return
+            }
+
+            val batch = JsonArray()
+            var totalSent = 0
+            fun flushBatch() {
+                if (batch.size() == 0) return
+                val copy = JsonArray()
+                for (el in batch) copy.add(el)
+                while (batch.size() > 0) batch.remove(0)
+                sendJson(
+                    JsonObject().apply {
+                        addProperty("type", "search_result")
+                        addProperty("id", id)
+                        add("items", copy)
+                    },
+                )
+            }
+
+            fun walk(dir: File, depth: Int) {
+                if (cancelledIds.contains(id) || closed.get() || totalSent >= 500 || depth > 6) return
+                val children = dir.listFiles() ?: return
+                for (f in children) {
+                    if (cancelledIds.contains(id) || closed.get() || totalSent >= 500) return
+                    val n = f.name
+                    if (n.startsWith(".") || n == "Android") continue
+                    if (n.lowercase().contains(query)) {
+                        batch.add(
+                            JsonObject().apply {
+                                addProperty("name", n)
+                                addProperty("path", f.canonicalPath)
+                                addProperty("isDir", f.isDirectory)
+                                addProperty("size", if (f.isFile) f.length() else 0L)
+                                addProperty("mtime", f.lastModified())
+                                addProperty("mime", guessMime(f))
+                            },
+                        )
+                        totalSent++
+                        if (batch.size() >= 25) flushBatch()
+                    }
+                    if (f.isDirectory) walk(f, depth + 1)
+                }
+            }
+            walk(rootDir, 0)
+            flushBatch()
+            if (!cancelledIds.remove(id)) {
+                sendJson(JsonObject().apply { addProperty("type", "search_done"); addProperty("id", id) })
+            }
+        }
+
+        private fun handlePushStart(id: Int, json: JsonObject) {
+            val destRaw = json.get("destPath")?.asString ?: ""
+            val safeDest = resolveSafePath(destRaw)
+            if (safeDest == null) {
+                sendError(id, "forbidden", "Invalid destination path")
+                return
+            }
+            try {
+                safeDest.parentFile?.mkdirs()
+                val tmp = File(safeDest.parentFile, ".ab_push_${id}_${System.currentTimeMillis()}.part")
+                val fos = FileOutputStream(tmp)
+                activePushes[id] = PushState(safeDest, tmp, fos)
+            } catch (t: Throwable) {
+                sendError(id, "io_error", t.message ?: "Cannot create file")
+            }
+        }
+
+        private fun handlePushChunk(reqId: Int, data: ByteArray) {
+            val push = activePushes[reqId] ?: return
+            try {
+                push.fos.write(data)
+            } catch (t: Throwable) {
+                activePushes.remove(reqId)?.abort()
+                sendError(reqId, "io_error", t.message ?: "Write failed")
+            }
+        }
+
+        private fun handlePushFinish(id: Int) {
+            val push = activePushes.remove(id) ?: return
+            try {
+                push.fos.flush()
+                push.fos.close()
+                if (push.dest.exists()) push.dest.delete()
+                if (!push.tmp.renameTo(push.dest)) {
+                    push.tmp.copyTo(push.dest, overwrite = true)
+                    push.tmp.delete()
+                }
+                MediaScannerConnection.scanFile(
+                    this@BridgeAgentService,
+                    arrayOf(push.dest.canonicalPath),
+                    null,
+                    null,
+                )
+                sendJson(
+                    JsonObject().apply {
+                        addProperty("type", "push_done")
+                        addProperty("id", id)
+                        addProperty("path", push.dest.canonicalPath)
+                    },
+                )
+            } catch (t: Throwable) {
+                push.abort()
+                sendError(id, "io_error", t.message ?: "Finalize push failed")
+            }
+        }
+
+        private fun streamInput(id: Int, ins: InputStream) {
+            val buf = ByteArray(CHUNK_SIZE)
+            while (!cancelledIds.contains(id) && !closed.get()) {
+                val read = ins.read(buf)
+                if (read <= 0) break
+                sendBinaryChunk(id, buf, read)
+            }
+        }
+
+        private fun skipFully(ins: InputStream, bytesToSkip: Long) {
+            var remaining = bytesToSkip
+            while (remaining > 0) {
+                val skipped = ins.skip(remaining)
+                if (skipped <= 0) {
+                    if (ins.read() < 0) break
+                    remaining -= 1
+                } else {
+                    remaining -= skipped
+                }
+            }
+        }
+    }
+
+    private class PushState(
+        val dest: File,
+        val tmp: File,
+        val fos: FileOutputStream,
+    ) {
+        fun abort() {
+            try {
+                fos.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                tmp.delete()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun hasAllFilesAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager() else true
+
+    // ------------------------------------------------------------- Notification
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val mgr = getSystemService(NotificationManager::class.java) ?: return
+        val ch = NotificationChannel(CHANNEL_ID, "AndroidBridge Agent", NotificationManager.IMPORTANCE_LOW).apply {
+            setShowBadge(false)
+            setSound(null, null)
+        }
+        mgr.createNotificationChannel(ch)
+    }
+
+    private fun startForegroundNotification() {
+        val notif = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_bridge)
+            .setContentTitle("AndroidBridge connected")
+            .setContentText("High-speed file & drag bridge active")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } else {
+            startForeground(NOTIFICATION_ID, notif)
+        }
+    }
+}

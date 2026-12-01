@@ -1,0 +1,487 @@
+import Combine
+import Foundation
+import Starscream
+import SystemConfiguration
+
+/// Owns both discovery lanes and the single TLS socket they race to establish.
+@MainActor
+final class ConnectionManager: ObservableObject {
+
+    enum State: Equatable {
+        case idle
+        case searching
+        case connected(description: String)
+    }
+
+    static let shared = ConnectionManager()
+
+    @Published private(set) var state: State = .idle
+    @Published private(set) var isPaired: Bool = false
+    @Published private(set) var phoneName: String = "Android phone"
+    @Published private(set) var lastError: String?
+    @Published private(set) var bytesPerSecond: Double = 0
+    @Published private(set) var uploadBytesPerSec: Int = 0
+    @Published private(set) var downloadBytesPerSec: Int = 0
+    @Published private(set) var lastActivityText: String = ""
+    @Published private(set) var lastActivityDate: Date?
+
+    var onPacket: (@MainActor ([String: Any]) -> Void)?
+    var onBinary: (@MainActor (Data) -> Void)?
+    var onPaired: (@MainActor () -> Void)?
+
+    private let mdns = MdnsDiscovery()
+    private let webRtc = WebRtcManager()
+
+    private var socket: WebSocket?
+    private var endpoint: (host: String, port: Int)?
+    var connectedHost: String? { endpoint?.host }
+    private var retryTimer: Timer?
+    private var pairingTimeoutTimer: Timer?
+    private var speedTimer: Timer?
+    private var retries = 0
+    private var pendingPairingCode: String?
+    private var handshaking = false
+
+    private var uploadBytesWindow: Int = 0
+    private var downloadBytesWindow: Int = 0
+
+    private init() {
+        isPaired = KeychainManager.isPaired
+        phoneName = UserDefaults.standard.string(forKey: Self.phoneNameKey)
+            ?? "Android phone"
+
+        mdns.onResolved = { [weak self] host, port in
+            Task { @MainActor in
+                guard let self else { return }
+                let sameEndpoint = self.endpoint?.host == host && self.endpoint?.port == port
+                self.endpoint = (host, port)
+                if self.socket != nil && sameEndpoint {
+                    return
+                }
+                self.connectSocket(host: host, port: port)
+            }
+        }
+        mdns.onFailed = { [weak self] in
+            Task { @MainActor in self?.scheduleRetry() }
+        }
+
+        webRtc.onStateChange = { [weak self] open in
+            Task { @MainActor in
+                guard open else { return }
+                self?.promote(description: "P2P · STUN")
+            }
+        }
+        webRtc.onPacket = { [weak self] json in
+            Task { @MainActor in self?.route(json) }
+        }
+        webRtc.onSendSignaling = { [weak self] json in
+            Task { @MainActor in self?.sendHandshakeOr(json) }
+        }
+    }
+
+    // ------------------------------------------------------------- activity & throughput
+
+    func recordActivity(_ text: String) {
+        lastActivityText = text
+        lastActivityDate = Date()
+    }
+
+    private func startSpeedTimerIfNeeded() {
+        guard speedTimer == nil else { return }
+        speedTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.uploadBytesPerSec = self.uploadBytesWindow
+                self.downloadBytesPerSec = self.downloadBytesWindow
+                self.bytesPerSecond = Double(self.uploadBytesWindow + self.downloadBytesWindow)
+                self.uploadBytesWindow = 0
+                self.downloadBytesWindow = 0
+            }
+        }
+    }
+
+    private func recordUploadBytes(_ count: Int) {
+        startSpeedTimerIfNeeded()
+        uploadBytesWindow += count
+    }
+
+    private func recordDownloadBytes(_ count: Int) {
+        startSpeedTimerIfNeeded()
+        downloadBytesWindow += count
+    }
+
+    // ------------------------------------------------------------- lifecycle
+
+    func start() {
+        guard state == .idle || state == .searching else { return }
+        state = .searching
+        retries = 0
+        startSpeedTimerIfNeeded()
+
+        mdns.start()
+        webRtc.start()
+
+        if let endpoint {
+            connectSocket(host: endpoint.host, port: endpoint.port)
+        } else {
+            scheduleDiscoveryFallback()
+        }
+    }
+
+    private func scheduleDiscoveryFallback() {
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.state == .searching, self.socket == nil else { return }
+                if let gateway = Self.defaultIPv4Gateway() {
+                    self.endpoint = (gateway, 8765)
+                    self.connectSocket(host: gateway, port: 8765)
+                } else {
+                    self.scheduleRetry()
+                }
+            }
+        }
+    }
+
+    func reconnect() {
+        closeSocket()
+        retries = 0
+        state = .searching
+        mdns.start()
+        webRtc.start()
+        if let endpoint {
+            connectSocket(host: endpoint.host, port: endpoint.port)
+        } else {
+            scheduleDiscoveryFallback()
+        }
+    }
+
+    func stop() {
+        retryTimer?.invalidate()
+        retryTimer = nil
+        pairingTimeoutTimer?.invalidate()
+        pairingTimeoutTimer = nil
+        speedTimer?.invalidate()
+        speedTimer = nil
+        closeSocket()
+        mdns.stop()
+        webRtc.stop()
+        state = .idle
+    }
+
+    func unpair() {
+        pairingTimeoutTimer?.invalidate()
+        pairingTimeoutTimer = nil
+        pendingPairingCode = nil
+        KeychainManager.delete()
+        isPaired = false
+        UserDefaults.standard.removeObject(forKey: Self.phoneNameKey)
+        phoneName = "Android phone"
+        reconnect()
+    }
+
+    // ---------------------------------------------------------------- socket
+
+    private func connectSocket(host: String, port: Int) {
+        if case .connected = state { return }
+        closeSocket()
+
+        guard let url = URL(string: "wss://\(host):\(port)/") else {
+            scheduleRetry()
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+
+        let newSocket = WebSocket(request: request, certPinner: AndroidBridgePinner())
+        newSocket.delegate = self
+        socket = newSocket
+        newSocket.connect()
+    }
+
+    private func closeSocket() {
+        handshaking = false
+        socket?.delegate = nil
+        socket?.disconnect()
+        socket = nil
+    }
+
+    private func scheduleRetry() {
+        guard state != .idle else { return }
+        state = .searching
+        retryTimer?.invalidate()
+
+        let delay: TimeInterval = retries < 12 ? 5 : 30
+        retries += 1
+        retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let currentGateway = Self.defaultIPv4Gateway()
+                if self.retries % 2 == 1, let gateway = currentGateway {
+                    self.endpoint = (gateway, 8765)
+                    self.connectSocket(host: gateway, port: 8765)
+                } else if let endpoint = self.endpoint, self.retries % 3 != 0 {
+                    self.connectSocket(host: endpoint.host, port: endpoint.port)
+                } else {
+                    self.mdns.stop()
+                    self.mdns.start()
+                    if let target = currentGateway ?? self.endpoint?.host {
+                        self.endpoint = (target, 8765)
+                        self.connectSocket(host: target, port: 8765)
+                    } else {
+                        self.scheduleRetry()
+                    }
+                }
+            }
+        }
+    }
+
+    private func promote(description: String) {
+        handshaking = false
+        state = .connected(description: description)
+    }
+
+    // ------------------------------------------------------------- outbound
+
+    @discardableResult
+    func send(type: PacketType, fields: [String: Any] = [:]) -> Bool {
+        guard let data = Packet.encode(type: type, fields: fields),
+              let json = String(data: data, encoding: .utf8) else { return false }
+        return send(text: json)
+    }
+
+    @discardableResult
+    func send(text: String) -> Bool {
+        guard let socket, canTransmit else { return false }
+        socket.write(string: text)
+        recordUploadBytes(text.utf8.count)
+        return true
+    }
+
+    @discardableResult
+    func send(data: Data) -> Bool {
+        guard let socket, canTransmit else { return false }
+        socket.write(data: data)
+        recordUploadBytes(data.count)
+        return true
+    }
+
+    @discardableResult
+    func sendBinary(_ data: Data) -> Bool {
+        send(data: data)
+    }
+
+    private var canTransmit: Bool {
+        if case .connected = state { return true }
+        return handshaking
+    }
+
+    private func sendHandshakeOr(_ json: String) {
+        if case .connected = state {
+            socket?.write(string: json)
+        }
+    }
+
+    func pair(code: String) {
+        lastError = nil
+        pendingPairingCode = code
+        startPairingTimeout()
+
+        let sent = send(
+            type: .pair,
+            fields: ["code": code, "mac_name": Self.localizedName]
+        )
+        if !sent {
+            reconnect()
+        }
+    }
+
+    private func startPairingTimeout() {
+        pairingTimeoutTimer?.invalidate()
+        pairingTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isPaired else { return }
+                NSLog("AndroidBridge: pairing timed out waiting for pair_confirmed")
+                self.pendingPairingCode = nil
+                KeychainManager.delete()
+                self.isPaired = false
+                self.lastError = "Pairing failed — try again"
+                self.closeSocket()
+                self.scheduleRetry()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ inbound
+
+    private func beginHandshake() {
+        handshaking = true
+
+        if let token = KeychainManager.load() {
+            NSLog("AndroidBridge: sending auth token")
+            send(
+                type: .auth,
+                fields: ["token": token, "mac_name": Self.localizedName]
+            )
+        } else if let code = pendingPairingCode {
+            NSLog("AndroidBridge: sending pairing code")
+            send(type: .pair, fields: ["code": code, "mac_name": Self.localizedName])
+        }
+    }
+
+    private func route(_ json: [String: Any]) {
+        switch Packet.type(json) {
+
+        case PacketType.pairOk.rawValue:
+            let reported = Packet.string(json, "cert_sha256")
+            let observed = ConnectionTrust.shared.lastSeenFingerprint()
+            if !reported.isEmpty, let observed, reported != observed {
+                NSLog("AndroidBridge: pair_ok fingerprint mismatch reported=\(reported) observed=\(observed)")
+                pairingTimeoutTimer?.invalidate()
+                pairingTimeoutTimer = nil
+                lastError = "Pairing failed — try again"
+                KeychainManager.delete()
+                isPaired = false
+                closeSocket()
+                scheduleRetry()
+                return
+            }
+
+            let token = Packet.string(json, "token")
+            if !token.isEmpty {
+                let savedToken = KeychainManager.save(token: token)
+                var savedFp = true
+                if let observed {
+                    savedFp = KeychainManager.save(fingerprint: observed)
+                }
+                NSLog("AndroidBridge: pair_ok savedToken=\(savedToken) savedFp=\(savedFp)")
+                pendingPairingCode = nil
+            }
+
+            let name = Packet.string(json, "phone_name")
+            if !name.isEmpty {
+                phoneName = name
+                UserDefaults.standard.set(name, forKey: Self.phoneNameKey)
+            }
+            return
+
+        case PacketType.pairConfirmed.rawValue:
+            pairingTimeoutTimer?.invalidate()
+            pairingTimeoutTimer = nil
+            pendingPairingCode = nil
+            lastError = nil
+
+            let name = Packet.string(json, "phone_name")
+            if !name.isEmpty {
+                phoneName = name
+                UserDefaults.standard.set(name, forKey: Self.phoneNameKey)
+            }
+
+            isPaired = true
+            onPaired?()
+            promote(description: "LAN · paired")
+            webRtc.restartIfIdle()
+            NSLog("AndroidBridge: pair_confirmed received for \(phoneName)")
+            return
+
+        case PacketType.rtcOffer.rawValue,
+             PacketType.rtcAnswer.rawValue,
+             PacketType.rtcCandidate.rawValue:
+            webRtc.handle(json)
+            return
+
+        default:
+            break
+        }
+
+        if Packet.type(json) == PacketType.status.rawValue {
+            promote(description: Packet.string(json, "detail"))
+            webRtc.restartIfIdle()
+            return
+        }
+
+        onPacket?(json)
+    }
+
+    func handle(_ json: [String: Any]) {
+        webRtc.handle(json)
+    }
+
+    private static let phoneNameKey = "phone_name"
+
+    static var localizedName: String {
+        Host.current().localizedName ?? "Mac"
+    }
+
+    private static func defaultIPv4Gateway() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "com.androidbridge.mac" as CFString, nil, nil),
+              let dict = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString)
+                as? [String: Any],
+              let router = dict["Router"] as? String,
+              !router.isEmpty else {
+            return nil
+        }
+        return router
+    }
+}
+
+// MARK: - Starscream delegate
+
+extension ConnectionManager: WebSocketDelegate {
+
+    private enum SafeSocketEvent: Sendable {
+        case connected
+        case text(String)
+        case binary(Data)
+        case closed
+    }
+
+    nonisolated func didReceive(event: WebSocketEvent, client: any WebSocketClient) {
+        let mapped: SafeSocketEvent?
+        switch event {
+        case .connected:
+            mapped = .connected
+        case .text(let string):
+            mapped = .text(string)
+        case .binary(let data):
+            mapped = .binary(data)
+        case .disconnected, .error, .cancelled, .peerClosed:
+            mapped = .closed
+        default:
+            mapped = nil
+        }
+        guard let mapped else { return }
+        Task { @MainActor in
+            self.apply(mapped)
+        }
+    }
+
+    @MainActor
+    private func apply(_ event: SafeSocketEvent) {
+        switch event {
+        case .connected:
+            beginHandshake()
+            retries = 0
+
+        case .text(let string):
+            recordDownloadBytes(string.utf8.count)
+            guard let data = string.data(using: .utf8),
+                  let json = PacketRouter.parse(data) else { return }
+            route(json)
+
+        case .binary(let data):
+            recordDownloadBytes(data.count)
+            onBinary?(data)
+
+        case .closed:
+            let wasConnected: Bool
+            if case .connected = state { wasConnected = true } else { wasConnected = false }
+            closeSocket()
+            if wasConnected {
+                state = .searching
+            }
+            scheduleRetry()
+        }
+    }
+}
