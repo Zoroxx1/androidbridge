@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import UniformTypeIdentifiers
@@ -54,6 +55,7 @@ final class DragBridgeController: NSObject {
 
     private let preStagedStore = PreStageStore()
     private let latencyTracker = DragLatencyTracker()
+    private var didPromptAccessibilityThisLaunch = false
 
     var isDragInFlight: Bool {
         phoneDragActive || exitTriggered || macSessionActive
@@ -64,6 +66,12 @@ final class DragBridgeController: NSObject {
     }
 
     func activate() {
+        if !AXIsProcessTrusted() && !didPromptAccessibilityThisLaunch {
+            didPromptAccessibilityThisLaunch = true
+            let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+            ConnectionManager.shared.recordActivity("Grant Accessibility permission to AndroidBridge in System Settings for Mirror/DeX drag")
+        }
         TransferEngine.shared.onDragStarted = { dragId, mimeTypes, count, normX, normY, dispW, dispH in
             Task { @MainActor in
                 DragBridgeController.shared.handleDragStarted(
@@ -122,14 +130,7 @@ final class DragBridgeController: NSObject {
 
     func ensurePhoneAgentReady(serial: String) {
         guard !serial.isEmpty else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/adb")
-            p.arguments = ["-s", serial, "shell", "am", "start-foreground-service", "-n", "com.androidbridge/.service.BridgeAgentService"]
-            p.standardOutput = Pipe()
-            p.standardError = Pipe()
-            try? p.run()
-        }
+        TransferEngine.shared.updatePreferredSerial(serial)
     }
 
     func hide() {

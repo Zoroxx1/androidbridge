@@ -103,10 +103,12 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice|mediaProjection" />
 
-        <!-- Local TCP agent on 127.0.0.1:7788 for high-speed file transfer & drag bridge. -->
+        <!-- Local abstract UNIX socket agent (com.androidbridge.agent.v2) for high-speed file transfer & drag bridge.
+             Gated by android.permission.DUMP (signature|privileged|development: held by adb shell uid 2000 & same-UID). -->
         <service
             android:name=".service.BridgeAgentService"
-            android:exported="false"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
             android:foregroundServiceType="connectedDevice" />
 
         <!-- Translucent edge strip activity (internal only). -->

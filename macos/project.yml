@@ -47,6 +47,7 @@ targets:
       - path: AndroidBridgeMac
         excludes:
           - "Info.plist"
+          - "AndroidBridgeMac.entitlements"
     dependencies:
       - package: Starscream
       - package: WebRTC
@@ -57,11 +58,13 @@ targets:
         CFBundleName: AndroidBridge
         CFBundleDisplayName: AndroidBridge
         NSHumanReadableCopyright: "Free and open source. No accounts, no servers."
+        NSAppleEventsUsageDescription: "AndroidBridge reads the active browser tab URL only when you click Send Tab to open it on your Android phone."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.androidbridge.mac
         INFOPLIST_KEY_LSUIElement: true
         ENABLE_APP_SANDBOX: false
+        CODE_SIGN_ENTITLEMENTS: AndroidBridgeMac/AndroidBridgeMac.entitlements
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
 

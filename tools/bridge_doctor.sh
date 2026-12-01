@@ -78,7 +78,7 @@ run_offline() {
       cd /tmp/ab_mac_build && \
       swift build --disable-sandbox --cache-path /tmp/spm-cache --config-path /tmp/spm-config --security-path /tmp/spm-sec -c release && \
       cp .build/release/AndroidBridgeMac "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app/Contents/MacOS/AndroidBridgeMac" && \
-      codesign --force --deep --sign - "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app"
+      codesign --force --deep --options runtime --entitlements "$REPO_ROOT/macos/AndroidBridgeMac/AndroidBridgeMac.entitlements" --sign - "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app"
     ) >"$MAC_LOG" 2>&1
     MAC_EC=$?
   else

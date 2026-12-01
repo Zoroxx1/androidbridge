@@ -119,8 +119,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             scrcpyProcess = nil
         }
 
-        let scrcpyPath = "/opt/homebrew/bin/scrcpy"
-        let adbPath = "/opt/homebrew/bin/adb"
+        let scrcpyPath = TransferEngine.resolveScrcpyPath()
+        let adbPath = TransferEngine.resolveAdbPath()
 
         guard FileManager.default.isExecutableFile(atPath: scrcpyPath) else {
             show()
@@ -130,10 +130,11 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
 
         let rawHost = ConnectionManager.shared.connectedHost ?? ""
         let phoneIP = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        let adbDir = (adbPath as NSString).deletingLastPathComponent
 
         DispatchQueue.global(qos: .userInitiated).async {
             var env = ProcessInfo.processInfo.environment
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             env["ADB"] = adbPath
 
             func runAdb(_ args: [String]) -> String {
@@ -1276,9 +1277,7 @@ final class CastControlsHUD: NSObject {
         guard !target.isEmpty else { return }
         let existingDisplayId = cachedDexDisplayId
         DispatchQueue.global(qos: .userInitiated).async {
-            let adbPath = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/adb")
-                ? "/opt/homebrew/bin/adb"
-                : "/usr/local/bin/adb"
+            let adbPath = TransferEngine.resolveAdbPath()
             var resolvedDisplayId = existingDisplayId
             if dex && resolvedDisplayId == nil {
                 let query = Process()

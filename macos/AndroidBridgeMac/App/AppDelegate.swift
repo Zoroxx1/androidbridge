@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationHandler.shared.activate()
         FeatureRouter.activate()
         ClipboardSync.shared.start()
+        HandoffHandler.shared.startPolling()
 
         let bar = MenuBarManager()
         bar.start()

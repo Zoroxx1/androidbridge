@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 
@@ -42,6 +43,9 @@ final class TransferEngine: @unchecked Sendable {
 
     static let shared = TransferEngine()
 
+    static let connectionStateDidChangeNotification = Notification.Name("AndroidBridgeTransferEngineConnectionChanged")
+    static let adbDeviceDetectedNotification = Notification.Name("AndroidBridgeTransferEngineAdbDeviceDetected")
+
     private static let abstractSocketName = "com.androidbridge.agent.v2"
     private static let protocolVersion = 2
     private static let chunkSize = 256 * 1024
@@ -55,18 +59,33 @@ final class TransferEngine: @unchecked Sendable {
     private var connection: NWConnection?
     private var readBuffer = Data()
     private var isConnected = false
+    private var isConnecting = false
     private var isAuthenticated = false
     private var pendingJSONFrames: [Data] = []
     private var activeSerial: String = ""
     private var activeForwardPort: UInt16 = 0
     private var pendingBootstrapToken: String = ""
+    private var lastAttemptedAuthMode: String = ""
+    private var forceBootstrapNextAttempt = false
+    private var reconnectAttempt = 0
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var agentReconnectWork: DispatchWorkItem?
+    private var agentBackoffIndex = 0
 
     var hasActiveDevice: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _hasActiveDevice
     }
+    var currentActiveSerial: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _currentSerial
+    }
     private var _hasActiveDevice = false
+    private var _currentSerial: String = ""
+    private var activeControlForwardPort: UInt16 = 0
+    private var activeControlForwardSerial: String = ""
     private var trackerConnection: NWConnection?
     private var trackerBuffer = Data()
     private var trackerExpectingOKAY = true
@@ -147,9 +166,19 @@ final class TransferEngine: @unchecked Sendable {
             guard !serial.isEmpty else { return }
             if self.activeSerial != serial {
                 self.activeSerial = serial
-                if !self.isConnected && !self.isAsleep {
-                    self.ensureConnected(explicitSerial: serial)
+                self.stateLock.lock(); self._currentSerial = serial; self.stateLock.unlock()
+                if self.isConnected || self.isConnecting {
+                    let old = self.connection
+                    self.connection = nil
+                    old?.cancel()
+                    self.isConnected = false
+                    self.isConnecting = false
+                    self.isAuthenticated = false
+                    self.cleanupActiveForward()
                 }
+            }
+            if !self.isConnected && !self.isConnecting && !self.isAsleep {
+                self.ensureConnected(explicitSerial: serial)
             }
         }
     }
@@ -160,11 +189,22 @@ final class TransferEngine: @unchecked Sendable {
             self.removeSleepWakeObservers()
             self.trackerRetryWork?.cancel()
             self.trackerRetryWork = nil
+            self.reconnectWorkItem?.cancel()
+            self.reconnectWorkItem = nil
+            self.agentReconnectWork?.cancel()
+            self.agentReconnectWork = nil
+            self.reconnectAttempt = 0
+            self.agentBackoffIndex = 0
             self.trackerConnection?.cancel()
             self.trackerConnection = nil
-            self.connection?.cancel()
+            let old = self.connection
             self.connection = nil
+            old?.cancel()
+            self.isConnected = false
+            self.isConnecting = false
+            self.isAuthenticated = false
             self.cleanupActiveForward()
+            self.cleanupControlForward()
         }
     }
 
@@ -177,6 +217,10 @@ final class TransferEngine: @unchecked Sendable {
                 engine.isAsleep = true
                 engine.trackerRetryWork?.cancel()
                 engine.trackerRetryWork = nil
+                engine.reconnectWorkItem?.cancel()
+                engine.reconnectWorkItem = nil
+                engine.agentReconnectWork?.cancel()
+                engine.agentReconnectWork = nil
                 engine.trackerConnection?.cancel()
                 engine.trackerConnection = nil
             }
@@ -286,15 +330,31 @@ final class TransferEngine: @unchecked Sendable {
             return String(parts[0])
         }
         if online.isEmpty {
-            stateLock.lock(); _hasActiveDevice = false; stateLock.unlock()
-            if isConnected {
+            stateLock.lock()
+            _hasActiveDevice = false
+            _currentSerial = ""
+            stateLock.unlock()
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            agentReconnectWork?.cancel()
+            agentReconnectWork = nil
+            cleanupControlForward()
+            if isConnected || isConnecting {
                 connection?.cancel()
             }
             return
         }
-        stateLock.lock(); _hasActiveDevice = true; stateLock.unlock()
         let chosen = (!activeSerial.isEmpty && online.contains(activeSerial)) ? activeSerial : online[0]
-        if !isConnected {
+        stateLock.lock()
+        _hasActiveDevice = true
+        _currentSerial = chosen
+        stateLock.unlock()
+        reconnectAttempt = 0
+        agentBackoffIndex = 0
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.adbDeviceDetectedNotification, object: nil, userInfo: ["serial": chosen])
+        }
+        if !isConnected && !isConnecting {
             ensureConnected(explicitSerial: chosen)
         }
     }
@@ -318,11 +378,41 @@ final class TransferEngine: @unchecked Sendable {
         ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private func scheduleAgentReconnect() {
+        guard isStarted, !isAsleep, hasActiveDevice, !isConnected, !isConnecting else { return }
+        let delays: [TimeInterval] = [1.0, 2.0, 5.0, 15.0]
+        let delay = delays[min(agentBackoffIndex, delays.count - 1)]
+        agentBackoffIndex = min(agentBackoffIndex + 1, delays.count - 1)
+        agentReconnectWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isStarted, !self.isAsleep, self.hasActiveDevice, !self.isConnected, !self.isConnecting else { return }
+            self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
+        }
+        agentReconnectWork = work
+        ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func ensureConnected(explicitSerial: String? = nil) {
-        if isConnected { return }
-        guard let serial = explicitSerial ?? resolveOnlineSerial() else { return }
+        if isConnected || isConnecting { return }
+        isConnecting = true
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        agentReconnectWork?.cancel()
+        agentReconnectWork = nil
+        guard let serial = explicitSerial ?? resolveOnlineSerial() else {
+            isConnecting = false
+            return
+        }
         activeSerial = serial
-        guard let port = establishAdbForward(serial: serial) else { return }
+        stateLock.lock()
+        _hasActiveDevice = true
+        _currentSerial = serial
+        stateLock.unlock()
+        guard let port = establishAdbForward(serial: serial) else {
+            isConnecting = false
+            scheduleAgentReconnect()
+            return
+        }
         openTCPConnection(port: port)
     }
 
@@ -337,6 +427,49 @@ final class TransferEngine: @unchecked Sendable {
             return activeSerial
         }
         return online.first
+    }
+
+    /// FIX-RC2-6: If the active ADB serial is a wireless IPv4:port (e.g. `10.58.155.68:5555`), return the IPv4 host.
+    func activeWirelessHostIPv4() -> String? {
+        let serial = currentActiveSerial
+        guard !serial.isEmpty else { return nil }
+        let parts = serial.split(separator: ":")
+        guard parts.count == 2 else { return nil }
+        let host = String(parts[0])
+        var addr = in_addr()
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+        return host
+    }
+
+    /// FIX-RC2-6: Opens an ephemeral ADB loopback forward to the phone's TLS control WebSocket (:8765).
+    /// Must be called off the main thread.
+    func establishControlTlsForward() -> Int? {
+        guard hasActiveDevice else { return nil }
+        let serial = currentActiveSerial
+        guard !serial.isEmpty else { return nil }
+        cleanupControlForward()
+        let res = runAdb(["-s", serial, "forward", "tcp:0", "tcp:8765"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = UInt16(res.split(whereSeparator: { $0.isWhitespace }).first ?? ""), port > 0 else {
+            NSLog("AndroidBridge/TransferEngine: control TLS forward failed: \(res)")
+            return nil
+        }
+        stateLock.lock()
+        activeControlForwardPort = port
+        activeControlForwardSerial = serial
+        stateLock.unlock()
+        return Int(port)
+    }
+
+    func cleanupControlForward() {
+        stateLock.lock()
+        let port = activeControlForwardPort
+        let serial = activeControlForwardSerial
+        activeControlForwardPort = 0
+        activeControlForwardSerial = ""
+        stateLock.unlock()
+        guard port > 0, !serial.isEmpty else { return }
+        _ = runAdb(["-s", serial, "forward", "--remove", "tcp:\(port)"])
     }
 
     private static func randomHex32() -> String {
@@ -378,16 +511,36 @@ final class TransferEngine: @unchecked Sendable {
         return port
     }
 
-    private static func resolveAdbPath() -> String {
-        let candidates = [
+    nonisolated static func resolveAdbPath() -> String {
+        var candidates: [String] = []
+        if let envAdb = ProcessInfo.processInfo.environment["ADB"], !envAdb.isEmpty {
+            candidates.append(envAdb)
+        }
+        candidates.append(contentsOf: [
             "/opt/homebrew/bin/adb",
             "/usr/local/bin/adb",
             NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
-        ]
+            "/Users/\(NSUserName())/Library/Android/sdk/platform-tools/adb",
+        ])
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return path
         }
         return "/opt/homebrew/bin/adb"
+    }
+
+    nonisolated static func resolveScrcpyPath() -> String {
+        var candidates: [String] = []
+        if let envScrcpy = ProcessInfo.processInfo.environment["SCRCPY"], !envScrcpy.isEmpty {
+            candidates.append(envScrcpy)
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/scrcpy",
+            "/usr/local/bin/scrcpy",
+        ])
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return "/opt/homebrew/bin/scrcpy"
     }
 
     private func runAdb(_ args: [String]) -> String {
@@ -410,25 +563,31 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func openTCPConnection(port: UInt16) {
-        connection?.cancel()
+        if let old = connection {
+            connection = nil
+            old.cancel()
+        }
         readBuffer.removeAll(keepingCapacity: true)
         isAuthenticated = false
 
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            isConnecting = false
+            return
+        }
         let conn = NWConnection(host: "127.0.0.1", port: nwPort, using: .tcp)
         connection = conn
 
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn, self.connection === conn else { return }
             switch state {
             case .ready:
                 NSLog("AndroidBridge/TransferEngine: TCP connected on ephemeral 127.0.0.1:\(port), awaiting challenge")
-                self.receiveNext()
+                self.receiveNext(on: conn)
             case .failed(let err):
                 NSLog("AndroidBridge/TransferEngine: TCP failed: \(err.localizedDescription)")
-                self.handleDisconnect()
+                self.handleDisconnect(for: conn)
             case .cancelled:
-                self.handleDisconnect()
+                self.handleDisconnect(for: conn)
             default:
                 break
             }
@@ -436,15 +595,38 @@ final class TransferEngine: @unchecked Sendable {
         conn.start(queue: ioQueue)
     }
 
-    private func handleDisconnect() {
+    private func handleDisconnect(for conn: NWConnection? = nil) {
+        if let conn, self.connection !== conn { return }
+        let wasAuthenticated = isAuthenticated
         let wasConnected = isConnected
-        isConnected = false
-        isAuthenticated = false
-        pendingJSONFrames.removeAll(keepingCapacity: false)
         connection = nil
+        isConnected = false
+        isConnecting = false
+        isAuthenticated = false
+        readBuffer.removeAll(keepingCapacity: true)
         cleanupActiveForward()
+
+        let stillPresent = hasActiveDevice
+        if isStarted && !isAsleep && !wasAuthenticated && stillPresent && reconnectAttempt < 4 {
+            let graceDelays: [TimeInterval] = [0.25, 0.5, 1.0, 2.0]
+            let delay = graceDelays[min(reconnectAttempt, graceDelays.count - 1)]
+            reconnectAttempt += 1
+            reconnectWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isStarted, !self.isAsleep, self.hasActiveDevice else { return }
+                self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
+            }
+            reconnectWorkItem = work
+            ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
+            return
+        }
+
+        pendingJSONFrames.removeAll(keepingCapacity: false)
         if wasConnected {
             onConnectionChanged?(false, "")
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": false, "serial": ""])
+            }
         }
         let err = NSError(domain: "AndroidBridge.Agent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Phone agent disconnected"])
         stateLock.lock()
@@ -464,6 +646,10 @@ final class TransferEngine: @unchecked Sendable {
         }
         for (_, cb) in pw { cb(.failure(err)) }
         for (_, st) in sw { st.onDone() }
+
+        if isStarted && !isAsleep && stillPresent {
+            scheduleAgentReconnect()
+        }
     }
 
     // ------------------------------------------------------------- Frame Codec
@@ -513,17 +699,17 @@ final class TransferEngine: @unchecked Sendable {
         }
     }
 
-    private func receiveNext() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+    private func receiveNext(on conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self, weak conn] data, _, isComplete, error in
+            guard let self, let conn, self.connection === conn else { return }
             if let data, !data.isEmpty {
                 self.readBuffer.append(data)
                 self.drainFrames()
             }
             if isComplete || error != nil {
-                self.handleDisconnect()
+                self.handleDisconnect(for: conn)
             } else {
-                self.receiveNext()
+                self.receiveNext(on: conn)
             }
         }
     }
@@ -566,39 +752,59 @@ final class TransferEngine: @unchecked Sendable {
 
         switch type {
         case "hello":
-            // FIX-P1-D: Strictly require non-empty challenge nonce; never allow unauthenticated fallback.
+            // FIX-P1-D & FIX-RC2-2: Strictly require non-empty challenge nonce; prefer paired token first,
+            // keeping pendingBootstrapToken intact until auth_ok so stale Keychain can fall back immediately.
             let nonce = json["nonce"] as? String ?? ""
             guard !nonce.isEmpty else {
                 connection?.cancel()
                 return
             }
+            let phoneHasPaired = (json["has_paired_token"] as? Bool) ?? false
             let mode: String
             let secret: String
-            if !pendingBootstrapToken.isEmpty {
+            if !forceBootstrapNextAttempt, phoneHasPaired, let paired = KeychainManager.load(), !paired.isEmpty {
+                mode = "paired"
+                secret = paired
+            } else if !pendingBootstrapToken.isEmpty {
                 mode = "usb_bootstrap"
                 secret = pendingBootstrapToken
                 pendingBootstrapToken = ""
-            } else if let paired = KeychainManager.load(), !paired.isEmpty {
-                mode = "paired"
-                secret = paired
+                forceBootstrapNextAttempt = false
             } else {
+                NSLog("AndroidBridge/TransferEngine: no usable credentials (phoneHasPaired=\(phoneHasPaired)); cancelling")
                 connection?.cancel()
                 return
             }
+            lastAttemptedAuthMode = mode
             let hmac = Self.hmacSha256Hex(key: secret, message: nonce)
             sendJSON(["type": "auth", "mode": mode, "hmac": hmac], allowPreAuth: true)
 
         case "auth_ok":
+            let authedMode = lastAttemptedAuthMode.isEmpty ? "v2" : lastAttemptedAuthMode
+            isConnecting = false
             isConnected = true
             isAuthenticated = true
+            pendingBootstrapToken = ""
+            forceBootstrapNextAttempt = false
+            lastAttemptedAuthMode = ""
+            reconnectAttempt = 0
+            agentBackoffIndex = 0
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            agentReconnectWork?.cancel()
+            agentReconnectWork = nil
             stateLock.lock(); _hasActiveDevice = true; stateLock.unlock()
-            NSLog("AndroidBridge/TransferEngine: authenticated v2 session on ephemeral port \(activeForwardPort)")
+            NSLog("AndroidBridge/TransferEngine: authenticated v2 session via \(authedMode) on ephemeral port \(activeForwardPort)")
             let queued = pendingJSONFrames
             pendingJSONFrames.removeAll(keepingCapacity: false)
             for frame in queued {
                 connection?.send(content: frame, completion: .idempotent)
             }
-            onConnectionChanged?(true, activeSerial)
+            let serialSnap = activeSerial
+            onConnectionChanged?(true, serialSnap)
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": true, "serial": serialSnap])
+            }
 
         case "drag_started":
             let dragId = json["dragId"] as? String ?? ""
@@ -731,7 +937,20 @@ final class TransferEngine: @unchecked Sendable {
             st?.onDone()
 
         case "error":
+            let code = json["code"] as? String ?? ""
             let msg = json["message"] as? String ?? "Agent error"
+            if !isAuthenticated && code == "unauthorized" && lastAttemptedAuthMode == "paired" && !pendingBootstrapToken.isEmpty && activeForwardPort > 0 {
+                NSLog("AndroidBridge/TransferEngine: paired token rejected by phone; retrying immediately with usb_bootstrap")
+                forceBootstrapNextAttempt = true
+                lastAttemptedAuthMode = ""
+                let stale = connection
+                connection = nil
+                stale?.cancel()
+                readBuffer.removeAll(keepingCapacity: true)
+                isConnecting = true
+                openTCPConnection(port: activeForwardPort)
+                return
+            }
             let err = NSError(domain: "AndroidBridge.Agent", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
             NSLog("AndroidBridge/TransferEngine: error #\(id): \(msg)")
             stateLock.lock()

@@ -44,11 +44,28 @@ final class ConnectionManager: ObservableObject {
 
     private var uploadBytesWindow: Int = 0
     private var downloadBytesWindow: Int = 0
+    private var adbObservers: [NSObjectProtocol] = []
+    private var tryingAdbControlForward = false
 
     private init() {
         isPaired = KeychainManager.isPaired
         phoneName = UserDefaults.standard.string(forKey: Self.phoneNameKey)
             ?? "Android phone"
+
+        let nc = NotificationCenter.default
+        let onAdbReady: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if case .connected = self.state { return }
+                if self.state != .idle && self.socket == nil {
+                    self.tryNextFallbackEndpoint()
+                }
+            }
+        }
+        adbObservers = [
+            nc.addObserver(forName: TransferEngine.connectionStateDidChangeNotification, object: nil, queue: .main, using: onAdbReady),
+            nc.addObserver(forName: TransferEngine.adbDeviceDetectedNotification, object: nil, queue: .main, using: onAdbReady),
+        ]
 
         mdns.onResolved = { [weak self] host, port in
             Task { @MainActor in
@@ -130,16 +147,47 @@ final class ConnectionManager: ObservableObject {
 
     private func scheduleDiscoveryFallback() {
         retryTimer?.invalidate()
-        retryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.state == .searching, self.socket == nil else { return }
-                if let gateway = Self.defaultIPv4Gateway() {
-                    self.endpoint = (gateway, 8765)
-                    self.connectSocket(host: gateway, port: 8765)
-                } else {
-                    self.scheduleRetry()
+                self.tryNextFallbackEndpoint()
+            }
+        }
+    }
+
+    /// FIX-RC2-6: Unicast wireless ADB host -> ADB loopback TLS forward (:8765) -> default gateway fallback.
+    private func tryNextFallbackEndpoint() {
+        guard state == .searching, socket == nil else { return }
+        if let wirelessIP = TransferEngine.shared.activeWirelessHostIPv4(), !tryingAdbControlForward {
+            endpoint = (wirelessIP, 8765)
+            tryingAdbControlForward = true
+            connectSocket(host: wirelessIP, port: 8765)
+            return
+        }
+        if TransferEngine.shared.hasActiveDevice {
+            tryingAdbControlForward = false
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let fwdPort = TransferEngine.shared.establishControlTlsForward()
+                Task { @MainActor in
+                    guard let self, self.state == .searching, self.socket == nil else { return }
+                    if let port = fwdPort {
+                        self.endpoint = ("127.0.0.1", port)
+                        self.connectSocket(host: "127.0.0.1", port: port)
+                    } else if let gateway = Self.defaultIPv4Gateway() {
+                        self.endpoint = (gateway, 8765)
+                        self.connectSocket(host: gateway, port: 8765)
+                    } else {
+                        self.scheduleRetry()
+                    }
                 }
             }
+            return
+        }
+        if let gateway = Self.defaultIPv4Gateway() {
+            endpoint = (gateway, 8765)
+            connectSocket(host: gateway, port: 8765)
+        } else {
+            scheduleRetry()
         }
     }
 
@@ -212,11 +260,15 @@ final class ConnectionManager: ObservableObject {
         state = .searching
         retryTimer?.invalidate()
 
-        let delay: TimeInterval = retries < 12 ? 5 : 30
+        let delay: TimeInterval = retries < 12 ? 3 : 20
         retries += 1
         retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.state == .searching, self.socket == nil else { return }
+                if TransferEngine.shared.hasActiveDevice {
+                    self.tryNextFallbackEndpoint()
+                    return
+                }
                 let currentGateway = Self.defaultIPv4Gateway()
                 if self.retries % 2 == 1, let gateway = currentGateway {
                     self.endpoint = (gateway, 8765)

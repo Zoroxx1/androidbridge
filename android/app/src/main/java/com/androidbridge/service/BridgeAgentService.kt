@@ -514,7 +514,7 @@ class BridgeAgentService : Service() {
                     }
                     setExpanded(expanded = false)
                     if (pending.isNotEmpty()) {
-                        serviceScope.launch(Dispatchers.IO) {
+                        serviceScope.launch {
                             val resolved = pending.map { finalizePendingDropUri(dragId, it) }
                             if (resolved.isNotEmpty()) {
                                 registerDragPayload(dragId, null, resolved)
@@ -894,6 +894,7 @@ class BridgeAgentService : Service() {
                         addProperty("nonce", nonceHex)
                         addProperty("device_name", Build.MODEL ?: "Android")
                         addProperty("has_all_files", hasAllFilesAccess())
+                        addProperty("has_paired_token", BridgePrefs.pairedToken(this@BridgeAgentService).isNotBlank())
                     },
                 )
                 val authType = input.readByte()

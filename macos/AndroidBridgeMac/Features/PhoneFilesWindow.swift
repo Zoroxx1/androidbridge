@@ -90,6 +90,19 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         super.init(window: win)
         win.delegate = self
         buildUI(in: win)
+
+        // FIX-RC2-3: Auto-refresh visible Phone Files window the instant TransferEngine authenticates.
+        NotificationCenter.default.addObserver(
+            forName: TransferEngine.connectionStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let connected = (note.userInfo?["connected"] as? Bool) ?? false
+            Task { @MainActor in
+                guard let self, connected, self.window?.isVisible == true, self.items.isEmpty else { return }
+                self.loadDirectory(self.currentPath)
+            }
+        }
     }
 
     @available(*, unavailable)

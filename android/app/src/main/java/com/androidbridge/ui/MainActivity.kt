@@ -46,6 +46,9 @@ class MainActivity : Activity(), BridgeService.StatusListener {
     companion object {
         const val EXTRA_REQUEST_MIRROR = "com.androidbridge.EXTRA_REQUEST_MIRROR"
 
+        @Volatile
+        var isResumedActivity: Boolean = false
+
         private const val REQUEST_SMS = 101
         private const val REQUEST_CALLS = 102
         private const val REQUEST_FILES = 103
@@ -141,6 +144,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
 
     override fun onResume() {
         super.onResume()
+        isResumedActivity = true
         val filter = IntentFilter(ConnectionManager.ACTION_CONNECTION_STATE_CHANGED)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(connectionStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -170,6 +174,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
     }
 
     override fun onPause() {
+        isResumedActivity = false
         try {
             unregisterReceiver(connectionStateReceiver)
         } catch (_: Throwable) {
