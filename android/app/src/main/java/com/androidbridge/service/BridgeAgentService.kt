@@ -215,6 +215,9 @@ class BridgeAgentService : Service() {
         estimatedCount: Int,
         dropNormX: Double = 0.5,
         dropNormY: Double = 0.08,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        displayWidth: Int = 0,
+        displayHeight: Int = 0,
     ) {
         val nowMs = System.currentTimeMillis()
         val msg = JsonObject().apply {
@@ -223,13 +226,16 @@ class BridgeAgentService : Service() {
             addProperty("estimatedCount", estimatedCount)
             addProperty("dropNormX", dropNormX)
             addProperty("dropNormY", dropNormY)
+            addProperty("displayId", displayId)
+            addProperty("displayWidth", displayWidth)
+            addProperty("displayHeight", displayHeight)
             addProperty("tsMs", nowMs)
             val arr = JsonArray()
             for (m in mimeTypes) arr.add(m)
             add("mimeTypes", arr)
         }
         broadcastJson(msg)
-        Log.i(TAG, "[latency] drag_started tsMs=$nowMs dragId=$dragId dropNorm=($dropNormX,$dropNormY)")
+        Log.i(TAG, "[latency] drag_started tsMs=$nowMs dragId=$dragId display=$displayId (${displayWidth}x${displayHeight}) dropNorm=($dropNormX,$dropNormY)")
     }
 
     fun registerDragPayload(
@@ -372,7 +378,9 @@ class BridgeAgentService : Service() {
     }
 
     private inner class DragOverlayHost(private val display: Display) {
-        private val ctx: Context = if (display.displayId == Display.DEFAULT_DISPLAY) {
+        private val ctx: Context = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            createDisplayContext(display).createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+        } else if (display.displayId == Display.DEFAULT_DISPLAY) {
             this@BridgeAgentService
         } else {
             createDisplayContext(display)
@@ -388,6 +396,16 @@ class BridgeAgentService : Service() {
         private var params: WindowManager.LayoutParams = makeIdleParams()
         private var attached = false
         private var activeDragId = ""
+
+        private fun displaySizePx(): Pair<Int, Int> {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.currentWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val m = ctx.resources.displayMetrics
+                m.widthPixels to m.heightPixels
+            }
+        }
 
         private fun makeIdleParams(): WindowManager.LayoutParams =
             WindowManager.LayoutParams(
@@ -420,8 +438,8 @@ class BridgeAgentService : Service() {
             }
 
         private fun normalizedDropCenter(): Pair<Double, Double> {
-            val metrics = ctx.resources.displayMetrics
-            val h = maxOf(metrics.heightPixels.toDouble(), 1.0)
+            val (_, hPx) = displaySizePx()
+            val h = maxOf(hPx.toDouble(), 1.0)
             val centerY = dp(72).toDouble() + dp(64).toDouble() / 2.0
             val normY = (centerY / h).coerceIn(0.04, 0.25)
             return 0.5 to normY
@@ -465,8 +483,9 @@ class BridgeAgentService : Service() {
                     }
                     setExpanded(expanded = true, hovered = false)
                     val (nx, ny) = normalizedDropCenter()
-                    notifyDragStarted(dragId, mimes, maxOf(1, mimes.size), nx, ny)
-                    Log.i(TAG, "overlay ACTION_DRAG_STARTED display=${display.displayId} dragId=$dragId norm=($nx,$ny) mimes=$mimes")
+                    val (dw, dh) = displaySizePx()
+                    notifyDragStarted(dragId, mimes, maxOf(1, mimes.size), nx, ny, display.displayId, dw, dh)
+                    Log.i(TAG, "overlay ACTION_DRAG_STARTED display=${display.displayId} (${dw}x${dh}) dragId=$dragId norm=($nx,$ny) mimes=$mimes")
                     true
                 }
 
@@ -483,16 +502,22 @@ class BridgeAgentService : Service() {
                 DragEvent.ACTION_DROP -> {
                     val dragId = activeDragId.ifEmpty { UUID.randomUUID().toString() }
                     val clip = event.clipData
-                    val resolved = mutableListOf<DragItemEntry>()
+                    val uris = mutableListOf<Pair<Int, Uri>>()
                     if (clip != null) {
                         for (i in 0 until clip.itemCount) {
                             val uri = clip.getItemAt(i)?.uri ?: continue
-                            resolved.add(resolveDroppedUri(dragId, i, uri))
+                            uris.add(i to uri)
                         }
                     }
                     setExpanded(expanded = false)
-                    if (resolved.isNotEmpty()) {
-                        registerDragPayload(dragId, null, resolved)
+                    if (uris.isNotEmpty()) {
+                        // SMOOTH-01: Offload ContentResolver queries & staging off the main thread.
+                        serviceScope.launch {
+                            val resolved = uris.map { (idx, uri) -> resolveDroppedUri(dragId, idx, uri) }
+                            if (resolved.isNotEmpty()) {
+                                registerDragPayload(dragId, null, resolved)
+                            }
+                        }
                         true
                     } else {
                         false

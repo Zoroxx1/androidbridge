@@ -1219,18 +1219,41 @@ final class CastControlsHUD: NSObject {
         collapseButton?.toolTip = isCollapsed ? "Expand Cast Controls" : "Collapse Cast Controls"
     }
 
-    /// Sends an Android keyevent. In DeX mode, targets the virtual secondary display ID (`-d <id>`)
-    /// so Back/Home/Recents/Apps operate on the DeX screen rather than the phone's physical Display 0.
+    /// Sends an Android keyevent. In DeX mode, caches the virtual secondary display ID per session
+    /// instead of spawning synchronous `adb shell dumpsys` on every click (SMOOTH-02).
     private func sendKeyEvent(_ keycode: String, targetVirtualDisplay: Bool = true) {
         let target = serial
         let dex = isDexMode && targetVirtualDisplay
         guard !target.isEmpty else { return }
+        let existingDisplayId = cachedDexDisplayId
         DispatchQueue.global(qos: .userInitiated).async {
+            let adbPath = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/adb")
+                ? "/opt/homebrew/bin/adb"
+                : "/usr/local/bin/adb"
+            var resolvedDisplayId = existingDisplayId
+            if dex && resolvedDisplayId == nil {
+                let query = Process()
+                query.executableURL = URL(fileURLWithPath: adbPath)
+                query.arguments = ["-s", target, "shell", "dumpsys window displays | sed -n 's/.*mDisplayId=\\([1-9][0-9]*\\).*/\\1/p' | tail -n 1"]
+                let pipe = Pipe()
+                query.standardOutput = pipe
+                query.standardError = Pipe()
+                if (try? query.run()) != nil {
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    query.waitUntilExit()
+                    let did = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !did.isEmpty {
+                        resolvedDisplayId = did
+                        Task { @MainActor in
+                            CastControlsHUD.shared.cachedDexDisplayId = did
+                        }
+                    }
+                }
+            }
             let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/adb")
-            if dex {
-                let shellCmd = "DID=$(dumpsys window displays | sed -n 's/.*mDisplayId=\\([1-9][0-9]*\\).*/\\1/p' | tail -n 1); if [ -n \"$DID\" ]; then input -d \"$DID\" keyevent \(keycode); else input keyevent \(keycode); fi"
-                p.arguments = ["-s", target, "shell", shellCmd]
+            p.executableURL = URL(fileURLWithPath: adbPath)
+            if dex, let did = resolvedDisplayId {
+                p.arguments = ["-s", target, "shell", "input", "-d", did, "keyevent", keycode]
             } else {
                 p.arguments = ["-s", target, "shell", "input", "keyevent", keycode]
             }

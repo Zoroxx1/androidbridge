@@ -42,6 +42,8 @@ final class DragBridgeController: NSObject {
     private var activeDragId: String = ""
     private var dropNormX: Double = 0.5
     private var dropNormY: Double = 0.08
+    private var phoneDisplayWidth: CGFloat = 0
+    private var phoneDisplayHeight: CGFloat = 0
     private var exitTriggered = false
     private var macSessionActive = false
     private var cursorExitedAt: CFAbsoluteTime = 0
@@ -62,14 +64,16 @@ final class DragBridgeController: NSObject {
     }
 
     func activate() {
-        TransferEngine.shared.onDragStarted = { dragId, mimeTypes, count, normX, normY in
+        TransferEngine.shared.onDragStarted = { dragId, mimeTypes, count, normX, normY, dispW, dispH in
             Task { @MainActor in
                 DragBridgeController.shared.handleDragStarted(
                     dragId: dragId,
                     mimeTypes: mimeTypes,
                     estimatedCount: count,
                     dropNormX: normX,
-                    dropNormY: normY
+                    dropNormY: normY,
+                    displayWidth: dispW,
+                    displayHeight: dispH
                 )
             }
         }
@@ -146,19 +150,23 @@ final class DragBridgeController: NSObject {
         mimeTypes: [String],
         estimatedCount: Int,
         dropNormX: Double,
-        dropNormY: Double
+        dropNormY: Double,
+        displayWidth: Int,
+        displayHeight: Int
     ) {
         phoneDragActive = true
         activeDragId = dragId
         self.dropNormX = dropNormX
         self.dropNormY = dropNormY
+        self.phoneDisplayWidth = CGFloat(displayWidth)
+        self.phoneDisplayHeight = CGFloat(displayHeight)
         exitTriggered = false
         macSessionActive = false
         activePendingDelegate = nil
         placeholderTimer?.invalidate()
         placeholderTimer = nil
         preStagedStore.clear()
-        latencyTracker.begin(dragId: dragId, note: "est=\(estimatedCount) norm=(\(String(format: "%.2f", dropNormX)),\(String(format: "%.2f", dropNormY)))")
+        latencyTracker.begin(dragId: dragId, note: "est=\(estimatedCount) disp=\(displayWidth)x\(displayHeight) norm=(\(String(format: "%.2f", dropNormX)),\(String(format: "%.2f", dropNormY)))")
     }
 
     private func handleDragPayload(dragId: String, items: [AgentDragItem]) {
@@ -167,11 +175,12 @@ final class DragBridgeController: NSObject {
         placeholderTimer?.invalidate()
         placeholderTimer = nil
 
-        // Pre-stage items under 5 MB to 0700 private cache directory so drops complete near-instantly.
+        // SMOOTH-01: Pre-stage single-file drags <= 25 MB (or multi-file items < 5 MB) into 0700 private cache.
+        let preStageLimit: Int64 = items.count == 1 ? (25 * 1024 * 1024) : (5 * 1024 * 1024)
         let stageDir = Self.dragStagingDir(for: dragId)
         try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
         let store = self.preStagedStore
-        for item in items where !item.isDir && item.size > 0 && item.size < 5 * 1024 * 1024 {
+        for item in items where !item.isDir && item.size > 0 && item.size <= preStageLimit {
             let key = "\(dragId)#\(item.index)"
             let dest = stageDir.appendingPathComponent(item.name)
             TransferEngine.shared.fetch(
@@ -268,24 +277,53 @@ final class DragBridgeController: NSObject {
     /// Injects `leftMouseDragged` + `leftMouseUp` exclusively into `scrcpyPID` via `CGEvent.postToPid`
     /// at the invisible top-center phone overlay's exact screen coordinates.
     /// Does NOT move the user's real cursor, does NOT release the physical mouse button, and does NOT use `adb input swipe`.
+    private func activeContentRect() -> CGRect {
+        let outer = currentCGVideoRect
+        guard phoneDisplayWidth > 0, phoneDisplayHeight > 0, outer.width > 0, outer.height > 0 else {
+            return outer
+        }
+        let phoneAspect = phoneDisplayWidth / phoneDisplayHeight
+        let winAspect = outer.width / outer.height
+        if abs(phoneAspect - winAspect) < 0.01 {
+            return outer
+        }
+        if winAspect > phoneAspect {
+            let contentW = outer.height * phoneAspect
+            let dx = (outer.width - contentW) / 2.0
+            return CGRect(x: outer.minX + dx, y: outer.minY, width: contentW, height: outer.height)
+        } else {
+            let contentH = outer.width / phoneAspect
+            let dy = (outer.height - contentH) / 2.0
+            return CGRect(x: outer.minX, y: outer.minY + dy, width: outer.width, height: contentH)
+        }
+    }
+
     private func injectDropIntoScrcpy() {
         guard scrcpyPID > 0, currentCGVideoRect.width > 10, currentCGVideoRect.height > 10 else {
             NSLog("AndroidBridge/DragBridge: cannot inject drop (scrcpyPID=\(scrcpyPID))")
             return
         }
-        let pillX = currentCGVideoRect.minX + currentCGVideoRect.width * dropNormX
-        let pillY = currentCGVideoRect.minY + currentCGVideoRect.height * dropNormY
+        let contentRect = activeContentRect()
+        let pillX = contentRect.minX + contentRect.width * dropNormX
+        let pillY = contentRect.minY + contentRect.height * dropNormY
+        let step1 = CGPoint(x: pillX + 3, y: pillY)
+        let step2 = CGPoint(x: pillX + 6, y: pillY)
         let targetPt = CGPoint(x: pillX, y: pillY)
         let pid = scrcpyPID
 
-        if let moveEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: targetPt, mouseButton: .left) {
-            moveEvt.postToPid(pid)
+        if let move1 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: step1, mouseButton: .left) {
+            move1.postToPid(pid)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) { [weak self] in
-            if let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
-                upEvt.postToPid(pid)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
+            if let move2 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: step2, mouseButton: .left) {
+                move2.postToPid(pid)
             }
-            self?.latencyTracker.mark("injected_drop", detail: "cgPt=(\(Int(pillX)),\(Int(pillY))) pid=\(pid)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
+                if let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
+                    upEvt.postToPid(pid)
+                }
+                self?.latencyTracker.mark("injected_drop", detail: "cgPt=(\(Int(pillX)),\(Int(pillY))) pid=\(pid)")
+            }
         }
     }
 
@@ -366,7 +404,6 @@ final class DragBridgeController: NSObject {
         win.setFrame(hostFrame, display: false)
         win.ignoresMouseEvents = false
         win.orderFrontRegardless()
-        NSApp.activate(ignoringOtherApps: true)
 
         let localPt = NSPoint(x: hostSize / 2, y: hostSize / 2)
         let mods = latestDragEvent?.modifierFlags ?? []
@@ -387,20 +424,12 @@ final class DragBridgeController: NSObject {
         }
 
         macSessionActive = true
-        let enteredVideoRect = self.currentVideoRect
-        let exitedAt = self.cursorExitedAt
 
         view.beginSession(
             draggingItems: draggingItems,
             event: synthEvent,
             retainedDelegate: retainedDelegate,
-            onMoved: { [weak self] screenPt in
-                guard let self else { return }
-                // Edge case (Req 6): if cursor re-enters Mirror window mid-drag (after > 250ms outside), cancel cleanly.
-                if CFAbsoluteTimeGetCurrent() - exitedAt > 0.25, enteredVideoRect.contains(screenPt) {
-                    self.cancelActiveDrag()
-                }
-            },
+            onMoved: { _ in },
             onEnded: { [weak self] screenPt, operation in
                 guard let self else { return }
                 self.hostWindow?.ignoresMouseEvents = true

@@ -17,6 +17,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import com.androidbridge.service.BridgeAgentService
+import kotlinx.coroutines.launch
 import java.util.UUID
 
 /**
@@ -97,7 +98,16 @@ class DropZoneActivity : Activity() {
                 }
                 stripView.alpha = 0.72f
                 hintLabel.visibility = View.VISIBLE
-                BridgeAgentService.instance?.notifyDragStarted(dragId, mimes, maxOf(1, mimes.size))
+                val dm = resources.displayMetrics
+                val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.displayId ?: 0 else 0
+                BridgeAgentService.instance?.notifyDragStarted(
+                    dragId = dragId,
+                    mimeTypes = mimes,
+                    estimatedCount = maxOf(1, mimes.size),
+                    displayId = dispId,
+                    displayWidth = dm.widthPixels,
+                    displayHeight = dm.heightPixels,
+                )
                 Log.i(TAG, "ACTION_DRAG_STARTED dragId=$dragId mimes=$mimes")
                 return true
             }
@@ -120,16 +130,25 @@ class DropZoneActivity : Activity() {
                     null
                 }
                 val clip: ClipData? = event.clipData
-                val resolvedItems = mutableListOf<BridgeAgentService.DragItemEntry>()
+                val uris = mutableListOf<Pair<Int, Uri>>()
                 if (clip != null) {
                     for (i in 0 until clip.itemCount) {
                         val uri = clip.getItemAt(i)?.uri ?: continue
-                        resolvedItems.add(resolveUriMeta(index = i, uri = uri))
+                        uris.add(i to uri)
                     }
                 }
-                if (resolvedItems.isNotEmpty()) {
-                    BridgeAgentService.instance?.registerDragPayload(dragId, perms, resolvedItems)
-                    Log.i(TAG, "ACTION_DROP dragId=$dragId items=${resolvedItems.size}")
+                if (uris.isNotEmpty()) {
+                    val agent = BridgeAgentService.instance
+                    if (agent != null) {
+                        // SMOOTH-01: Retain DragAndDropPermissions and resolve metadata off the UI thread.
+                        agent.serviceScope.launch {
+                            val resolvedItems = uris.map { (idx, uri) -> resolveUriMeta(index = idx, uri = uri) }
+                            agent.registerDragPayload(dragId, perms, resolvedItems)
+                            Log.i(TAG, "ACTION_DROP dragId=$dragId items=${resolvedItems.size}")
+                        }
+                    } else {
+                        try { perms?.release() } catch (_: Throwable) {}
+                    }
                     return true
                 } else {
                     try {

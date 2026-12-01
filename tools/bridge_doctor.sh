@@ -144,6 +144,11 @@ if os.path.isfile(mpath):
 
 listeners = scan([r'\bServerSocket\b', r'\bLocalServerSocket\b', r'\bWebSocketServer\b', r'\bNWListener\b', r'\bNWBrowser\b', r'\bNsdManager\b'], ['android', 'macos'])
 plaintext_urls = scan([r'ws://', r'http://'], ['android', 'macos'])
+server_7788 = scan([r'ServerSocket\(7788'], ['android', 'macos'])
+tmp_ab = scan([r'/tmp/AndroidBridge'], ['android', 'macos'])
+global_keydown = scan([r'addGlobalMonitorForEvents\(matching:\s*\.keyDown\)'], ['macos'])
+extra_sensitive = scan([r'EXTRA_IS_SENSITIVE'], ['android'])
+concealed_type = scan([r'ConcealedType'], ['macos'])
 debt_unchecked = scan([r'@unchecked\s+Sendable'], ['macos'])
 debt_executors = scan([r'Executors\.new'], ['android'])
 debt_sched_rate = scan([r'scheduleAtFixedRate'], ['android'])
@@ -156,6 +161,11 @@ def fmt(name, arr):
     return f"- **{name}**: `{len(arr)}`" + (f" — {sample}" if arr else "")
 
 print(fmt('Manifest exported="true" components', manifest_exported))
+print(fmt('Check: ServerSocket(7788', server_7788))
+print(fmt('Check: /tmp/AndroidBridge', tmp_ab))
+print(fmt('Check: addGlobalMonitorForEvents(matching: .keyDown)', global_keydown))
+print(fmt('Check: EXTRA_IS_SENSITIVE', extra_sensitive))
+print(fmt('Check: ConcealedType', concealed_type))
 print(fmt('Network/IPC listeners (ServerSocket/LocalServerSocket/WebSocketServer/NWListener/NWBrowser/NsdManager)', listeners))
 print(fmt('Plaintext ws:// or http:// literals', plaintext_urls))
 print(fmt('Debt: @unchecked Sendable', debt_unchecked))
@@ -252,7 +262,7 @@ run_live() {
     echo ""
     echo "## Drag Latency Log (last 40 lines)"
     echo '```'
-    tail -n 40 /tmp/AndroidBridgeDragLatency.log 2>/dev/null || echo "NO_LATENCY_LOG"
+    tail -n 40 "$HOME/Library/Caches/com.androidbridge.mac/Logs/drag-latency.log" 2>/dev/null || echo "NO_LATENCY_LOG"
     echo '```'
   } > "$OUT"
 

@@ -53,6 +53,8 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
     private let promiseDelegate = AgentPromiseDelegate()
     private var activePushProgress: Progress?
     private var quickLookURL: URL?
+    private var springLoadTimer: Timer?
+    private var springLoadTargetPath: String?
 
     // UI controls
     private let sidebarTable = NSTableView()
@@ -648,6 +650,25 @@ extension PhoneFilesWindow: NSCollectionViewDataSource, NSCollectionViewDelegate
         return provider
     }
 
+    private func scheduleSpringLoadIfFolder(_ path: String?) {
+        guard let path else {
+            springLoadTimer?.invalidate()
+            springLoadTimer = nil
+            springLoadTargetPath = nil
+            return
+        }
+        if springLoadTargetPath == path { return }
+        springLoadTimer?.invalidate()
+        springLoadTargetPath = path
+        springLoadTimer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.springLoadTargetPath == path else { return }
+                self.springLoadTargetPath = nil
+                self.loadDirectory(path)
+            }
+        }
+    }
+
     func collectionView(
         _ collectionView: NSCollectionView,
         validateDrop draggingInfo: any NSDraggingInfo,
@@ -655,7 +676,14 @@ extension PhoneFilesWindow: NSCollectionViewDataSource, NSCollectionViewDelegate
         dropOperation proposedDropOperation: UnsafeMutablePointer<NSCollectionView.DropOperation>
     ) -> NSDragOperation {
         guard draggingInfo.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else {
+            scheduleSpringLoadIfFolder(nil)
             return []
+        }
+        let idx = proposedDropIndexPath.pointee.item
+        if proposedDropOperation.pointee == .on, idx >= 0, idx < items.count, items[idx].isDir {
+            scheduleSpringLoadIfFolder(items[idx].path)
+        } else {
+            scheduleSpringLoadIfFolder(nil)
         }
         return .copy
     }
@@ -666,6 +694,7 @@ extension PhoneFilesWindow: NSCollectionViewDataSource, NSCollectionViewDelegate
         indexPath: IndexPath,
         dropOperation: NSCollectionView.DropOperation
     ) -> Bool {
+        scheduleSpringLoadIfFolder(nil)
         guard let urls = draggingInfo.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
               !urls.isEmpty else { return false }
         var dest = currentPath
@@ -791,12 +820,19 @@ extension PhoneFilesWindow: NSTableViewDataSource, NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, validateDrop info: any NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
         guard tableView === listTable,
               info.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else {
+            scheduleSpringLoadIfFolder(nil)
             return []
+        }
+        if dropOperation == .on, row >= 0, row < items.count, items[row].isDir {
+            scheduleSpringLoadIfFolder(items[row].path)
+        } else {
+            scheduleSpringLoadIfFolder(nil)
         }
         return .copy
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: any NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+        scheduleSpringLoadIfFolder(nil)
         guard tableView === listTable,
               let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
               !urls.isEmpty else { return false }

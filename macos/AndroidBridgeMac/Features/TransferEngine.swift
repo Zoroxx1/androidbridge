@@ -78,7 +78,7 @@ final class TransferEngine: @unchecked Sendable {
     private var searchWaiters: [Int32: SearchRequestState] = [:]
 
     // Drag bridge callbacks (Part 1)
-    var onDragStarted: (@Sendable (_ dragId: String, _ mimeTypes: [String], _ estimatedCount: Int, _ dropNormX: Double, _ dropNormY: Double) -> Void)?
+    var onDragStarted: (@Sendable (_ dragId: String, _ mimeTypes: [String], _ estimatedCount: Int, _ dropNormX: Double, _ dropNormY: Double, _ displayWidth: Int, _ displayHeight: Int) -> Void)?
     var onDragPayload: (@Sendable (_ dragId: String, _ items: [AgentDragItem]) -> Void)?
     var onDragEnded: (@Sendable (_ dragId: String, _ success: Bool) -> Void)?
     var onConnectionChanged: (@Sendable (_ connected: Bool, _ deviceName: String) -> Void)?
@@ -164,22 +164,22 @@ final class TransferEngine: @unchecked Sendable {
         guard workspaceObservers.isEmpty else { return }
         let ws = NSWorkspace.shared.notificationCenter
         let sleepObs = ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.ioQueue.async {
-                guard let self else { return }
-                self.isAsleep = true
-                self.trackerRetryWork?.cancel()
-                self.trackerRetryWork = nil
-                self.trackerConnection?.cancel()
-                self.trackerConnection = nil
+            guard let engine = self else { return }
+            engine.ioQueue.async {
+                engine.isAsleep = true
+                engine.trackerRetryWork?.cancel()
+                engine.trackerRetryWork = nil
+                engine.trackerConnection?.cancel()
+                engine.trackerConnection = nil
             }
         }
         let wakeObs = ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.ioQueue.async {
-                guard let self else { return }
-                self.isAsleep = false
-                self.trackerBackoffIndex = 0
-                if self.isStarted {
-                    self.startAdbDeviceTracker()
+            guard let engine = self else { return }
+            engine.ioQueue.async {
+                engine.isAsleep = false
+                engine.trackerBackoffIndex = 0
+                if engine.isStarted {
+                    engine.startAdbDeviceTracker()
                 }
             }
         }
@@ -471,8 +471,9 @@ final class TransferEngine: @unchecked Sendable {
         var lenBE = UInt32(payload.count).bigEndian
         withUnsafeBytes(of: &lenBE) { frame.append(contentsOf: $0) }
         frame.append(payload)
+        let immutableFrame = frame
         ioQueue.async { [weak self] in
-            self?.connection?.send(content: frame, completion: .idempotent)
+            self?.connection?.send(content: immutableFrame, completion: .idempotent)
         }
     }
 
@@ -484,12 +485,13 @@ final class TransferEngine: @unchecked Sendable {
         var idBE = UInt32(bitPattern: id).bigEndian
         withUnsafeBytes(of: &idBE) { frame.append(contentsOf: $0) }
         frame.append(data)
+        let immutableFrame = frame
         ioQueue.async { [weak self] in
             guard let conn = self?.connection else {
                 completion()
                 return
             }
-            conn.send(content: frame, completion: .contentProcessed { _ in
+            conn.send(content: immutableFrame, completion: .contentProcessed { _ in
                 completion()
             })
         }
@@ -556,7 +558,7 @@ final class TransferEngine: @unchecked Sendable {
                     mode = "usb_bootstrap"
                     secret = pendingBootstrapToken
                     pendingBootstrapToken = ""
-                } else if let paired = KeychainManager.load()?.token, !paired.isEmpty {
+                } else if let paired = KeychainManager.load(), !paired.isEmpty {
                     mode = "paired"
                     secret = paired
                 } else {
@@ -584,7 +586,9 @@ final class TransferEngine: @unchecked Sendable {
             let count = (json["estimatedCount"] as? NSNumber)?.intValue ?? 1
             let dropNormX = (json["dropNormX"] as? NSNumber)?.doubleValue ?? 0.5
             let dropNormY = (json["dropNormY"] as? NSNumber)?.doubleValue ?? 0.08
-            onDragStarted?(dragId, mimes, count, dropNormX, dropNormY)
+            let displayWidth = (json["displayWidth"] as? NSNumber)?.intValue ?? 0
+            let displayHeight = (json["displayHeight"] as? NSNumber)?.intValue ?? 0
+            onDragStarted?(dragId, mimes, count, dropNormX, dropNormY, displayWidth, displayHeight)
 
         case "drag_payload":
             let dragId = json["dragId"] as? String ?? ""
@@ -963,26 +967,38 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func pushDirectorySync(localDir: URL, remoteBase: String, progress: Progress, onProgress: (@Sendable (Double) -> Void)?) -> Error? {
-        guard let enumerator = FileManager.default.enumerator(at: localDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+        guard let enumerator = FileManager.default.enumerator(at: localDir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
             return nil
         }
-        var files: [(URL, String)] = []
+        var files: [(URL, String, Int64)] = []
+        var totalBytes: Int64 = 0
         for case let fileURL as URL in enumerator {
-            let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             if vals?.isRegularFile == true {
                 let rel = fileURL.path.replacingOccurrences(of: localDir.path + "/", with: "")
-                files.append((fileURL, "\(remoteBase)/\(rel)"))
+                let sz = Int64(vals?.fileSize ?? 0)
+                files.append((fileURL, "\(remoteBase)/\(rel)", sz))
+                totalBytes += sz
             }
         }
-        let total = max(files.count, 1)
-        for (idx, pair) in files.enumerated() {
+        let safeTotal = max(totalBytes, 1)
+        var completedBytes: Int64 = 0
+        for pair in files {
             if progress.isCancelled {
                 return NSError(domain: "AndroidBridge.Agent", code: -999, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])
             }
-            if let err = pushSingleFileSync(localFile: pair.0, remotePath: pair.1, progress: progress, onProgress: nil) {
+            let baseCompleted = completedBytes
+            let fileSize = pair.2
+            if let err = pushSingleFileSync(localFile: pair.0, remotePath: pair.1, progress: progress, onProgress: { fileFrac in
+                let cur = baseCompleted + Int64(Double(fileSize) * fileFrac)
+                let agg = min(1.0, Double(cur) / Double(safeTotal))
+                progress.completedUnitCount = Int64(agg * 100)
+                onProgress?(agg)
+            }) {
                 return err
             }
-            let frac = Double(idx + 1) / Double(total)
+            completedBytes += fileSize
+            let frac = min(1.0, Double(completedBytes) / Double(safeTotal))
             progress.completedUnitCount = Int64(frac * 100)
             onProgress?(frac)
         }
@@ -993,11 +1009,17 @@ final class TransferEngine: @unchecked Sendable {
         let size = (try? localFile.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
         let id = allocateId()
         let doneSem = DispatchSemaphore(value: 0)
-        var finalError: Error?
+        final class ErrHolder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var err: Error?
+            func set(_ e: Error) { lock.lock(); err = e; lock.unlock() }
+            func get() -> Error? { lock.lock(); defer { lock.unlock() }; return err }
+        }
+        let errHolder = ErrHolder()
 
         stateLock.lock()
         pushWaiters[id] = { res in
-            if case .failure(let e) = res { finalError = e }
+            if case .failure(let e) = res { errHolder.set(e) }
             doneSem.signal()
         }
         stateLock.unlock()
@@ -1010,10 +1032,13 @@ final class TransferEngine: @unchecked Sendable {
         }
         defer { try? fh.close() }
 
+        let windowSem = DispatchSemaphore(value: 4)
+        let inFlightGroup = DispatchGroup()
         var sent: Int64 = 0
         while true {
             if progress.isCancelled {
                 cancel(requestId: id)
+                inFlightGroup.wait()
                 return NSError(domain: "AndroidBridge.Agent", code: -999, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])
             }
             let chunk: Data
@@ -1024,9 +1049,12 @@ final class TransferEngine: @unchecked Sendable {
                 chunk = fh.readData(ofLength: Self.chunkSize)
                 if chunk.isEmpty { break }
             }
-            let chunkSem = DispatchSemaphore(value: 0)
-            sendBinaryChunk(id: id, data: chunk) { chunkSem.signal() }
-            chunkSem.wait()
+            windowSem.wait()
+            inFlightGroup.enter()
+            sendBinaryChunk(id: id, data: chunk) {
+                windowSem.signal()
+                inFlightGroup.leave()
+            }
             sent += Int64(chunk.count)
             if size > 0 {
                 let frac = min(1.0, Double(sent) / Double(size))
@@ -1035,10 +1063,15 @@ final class TransferEngine: @unchecked Sendable {
             }
         }
 
+        inFlightGroup.wait()
+        if progress.isCancelled {
+            cancel(requestId: id)
+            return NSError(domain: "AndroidBridge.Agent", code: -999, userInfo: [NSLocalizedDescriptionKey: "Cancelled"])
+        }
         sendJSON(["type": "push_done", "id": id])
         _ = doneSem.wait(timeout: .now() + 60)
         NSLog("AndroidBridge/TransferEngine: push #\(id) \(localFile.lastPathComponent) -> \(remotePath) (\(sent) bytes)")
-        return finalError
+        return errHolder.get()
     }
 
     func search(query: String, root: String, onBatch: @escaping @Sendable ([AgentFileItem]) -> Void, onDone: @escaping @Sendable () -> Void) -> Int32 {
