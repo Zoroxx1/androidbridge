@@ -14,7 +14,7 @@ import UserNotifications
 final class HandoffHandler {
     static let shared = HandoffHandler()
 
-    private static let supportedBrowsers: [(bundleID: String, script: String)] = [
+    private nonisolated static let supportedBrowsers: [(bundleID: String, script: String)] = [
         ("com.apple.Safari", "tell application \"Safari\" to get URL of front document"),
         ("com.google.Chrome", "tell application \"Google Chrome\" to get URL of active tab of front window"),
         ("company.thebrowser.Browser", "tell application \"Arc\" to get URL of active tab of front window"),
@@ -25,24 +25,28 @@ final class HandoffHandler {
         ("com.kagi.kagimacOS", "tell application \"Orion\" to get URL of current tab of front window"),
     ]
 
-    private static let supportedBundleIDs: Set<String> = Set(supportedBrowsers.map(\.bundleID))
+    private nonisolated static let supportedBundleIDs: Set<String> = Set(supportedBrowsers.map(\.bundleID))
 
     private var lastActiveBrowserBundleID: String?
     private var activateObserver: NSObjectProtocol?
 
-    private init() {
-        activateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+    private nonisolated static func installBrowserActivateObserver() -> NSObjectProtocol {
+        NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] note in
+        ) { note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             guard let bundleID = app?.bundleIdentifier,
                   Self.supportedBundleIDs.contains(bundleID) else { return }
             Task { @MainActor in
-                self?.lastActiveBrowserBundleID = bundleID
+                HandoffHandler.shared.lastActiveBrowserBundleID = bundleID
             }
         }
+    }
+
+    private init() {
+        activateObserver = Self.installBrowserActivateObserver()
     }
 
     /// Instantiates `HandoffHandler.shared` so browser activation tracking is active from launch (0% idle CPU).

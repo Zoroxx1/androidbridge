@@ -229,19 +229,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             let errPipe = Pipe()
             proc.standardError = errPipe
 
-            proc.terminationHandler = { terminated in
-                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                Task { @MainActor in
-                    if self.scrcpyProcess === terminated {
-                        self.scrcpyProcess = nil
-                        self.activeCastSerial = nil
-                        CastControlsHUD.shared.hide()
-                    }
-                    if terminated.terminationStatus != 0 && !errText.isEmpty {
-                        NSLog("AndroidBridge: scrcpy exited (\(terminated.terminationStatus)): \(errText)")
-                    }
-                }
-            }
+            Self.installScrcpyTerminationHandler(proc: proc, errPipe: errPipe)
 
             do {
                 try proc.run()
@@ -258,6 +246,25 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 Task { @MainActor in
                     self.show()
                     ConnectionManager.shared.send(type: .mirrorStart)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func installScrcpyTerminationHandler(proc: Process, errPipe: Pipe) {
+        proc.terminationHandler = { terminated in
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let status = terminated.terminationStatus
+            let pid = terminated.processIdentifier
+            Task { @MainActor in
+                let mgr = ScreenMirrorWindow.shared
+                if mgr.scrcpyProcess?.processIdentifier == pid {
+                    mgr.scrcpyProcess = nil
+                    mgr.activeCastSerial = nil
+                    CastControlsHUD.shared.hide()
+                }
+                if status != 0 && !errText.isEmpty {
+                    NSLog("[MirrorClickGuard] scrcpy exited (\(status)): \(errText)")
                 }
             }
         }
@@ -501,11 +508,15 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 let sizes = [spsBuffer.count, ppsBuffer.count]
                 return pointers.withUnsafeBufferPointer { pointerBuffer in
                     sizes.withUnsafeBufferPointer { sizeBuffer in
-                        CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        guard let ptrBase = pointerBuffer.baseAddress,
+                              let sizeBase = sizeBuffer.baseAddress else {
+                            return -1
+                        }
+                        return CMVideoFormatDescriptionCreateFromH264ParameterSets(
                             allocator: kCFAllocatorDefault,
                             parameterSetCount: 2,
-                            parameterSetPointers: pointerBuffer.baseAddress!,
-                            parameterSetSizes: sizeBuffer.baseAddress!,
+                            parameterSetPointers: ptrBase,
+                            parameterSetSizes: sizeBase,
                             nalUnitHeaderLength: 4,
                             formatDescriptionOut: &descriptionOut
                         )
@@ -670,7 +681,10 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
     }
 
     private func latestFramePNGData() -> Data? {
-        guard let description = formatDescription, !gopRingBuffer.isEmpty else { return nil }
+        guard let description = formatDescription, !gopRingBuffer.isEmpty else {
+            NSLog("[MirrorClickGuard] Save Frame skipped: no keyframe buffered yet")
+            return nil
+        }
         let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA]
         var sessionOut: VTDecompressionSession?
         guard VTDecompressionSessionCreate(
@@ -899,11 +913,10 @@ final class MirrorView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let start = dragStart, let downAt = mouseDownAt,
-              bounds.width > 0, bounds.height > 0 else { return }
+              bounds.width > 1, bounds.height > 1 else { return }
         let current = convert(event.locationInWindow, from: nil)
         let heldDuration = Date().timeIntervalSince(downAt)
 
-        // Left button held > 500ms and dragged -> request Android file transfer at start coordinates.
         if !didTriggerDragFile, heldDuration > 0.5, isStreamingProvider?() == true {
             didTriggerDragFile = true
             let norm = normalized(start)
@@ -911,7 +924,6 @@ final class MirrorView: NSView {
             return
         }
 
-        // Also trigger if dragged outside the window while streaming.
         if !didTriggerDragFile, !bounds.contains(current), isStreamingProvider?() == true {
             didTriggerDragFile = true
             let norm = normalized(start)
@@ -926,9 +938,15 @@ final class MirrorView: NSView {
             didTriggerDragFile = false
         }
         guard !didTriggerDragFile, let start = dragStart,
-              bounds.width > 0, bounds.height > 0 else { return }
+              bounds.width > 1, bounds.height > 1 else {
+            if bounds.width <= 1 || bounds.height <= 1 {
+                NSLog("[MirrorClickGuard] Ignored MirrorView click with invalid bounds: \(NSStringFromRect(bounds))")
+            }
+            return
+        }
         let end = convert(event.locationInWindow, from: nil)
         let dist = hypot(end.x - start.x, end.y - start.y)
+        guard dist.isFinite else { return }
 
         if dist >= 12 {
             let p1 = normalized(start)
@@ -941,13 +959,13 @@ final class MirrorView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard bounds.width > 1, bounds.height > 1 else { return }
         let now = Date()
         guard now.timeIntervalSince(lastScrollSentAt) >= 0.12 else { return }
 
         let rawDX = event.hasPreciseScrollingDeltas ? Double(event.scrollingDeltaX) : Double(event.deltaX) * 15.0
         let rawDY = event.hasPreciseScrollingDeltas ? Double(event.scrollingDeltaY) : Double(event.deltaY) * 15.0
-        guard abs(rawDX) > 2 || abs(rawDY) > 2 else { return }
+        guard rawDX.isFinite, rawDY.isFinite, abs(rawDX) > 2 || abs(rawDY) > 2 else { return }
 
         lastScrollSentAt = now
         let point = convert(event.locationInWindow, from: nil)
@@ -964,8 +982,12 @@ final class MirrorView: NSView {
     }
 
     private func normalized(_ point: NSPoint) -> (x: Double, y: Double) {
+        guard bounds.width > 1, bounds.height > 1, point.x.isFinite, point.y.isFinite else {
+            return (0.5, 0.5)
+        }
         let x = Double(point.x / bounds.width)
         let y = Double((bounds.height - point.y) / bounds.height)
+        guard x.isFinite, y.isFinite else { return (0.5, 0.5) }
         return (min(max(x, 0), 1), min(max(y, 0), 1))
     }
 }
@@ -1025,44 +1047,63 @@ final class CastControlsHUD: NSObject {
         DragBridgeController.shared.hide()
     }
 
-    /// BAT-04: Event-driven AXObserver + NSWorkspace activation notifications (zero CoreGraphics window-list polling).
-    private func startObservingScrcpy() {
-        stopObservingScrcpy()
-        guard scrcpyPID > 0 else { return }
+    /// Safe CoreFoundation type-checked bridge (never uses Swift unsafeDowncast on __NSCFType).
+    private nonisolated static func cfBridge<T: AnyObject>(_ cf: CFTypeRef?, expectedTypeID: CFTypeID, as _: T.Type) -> T? {
+        guard let cf, CFGetTypeID(cf) == expectedTypeID else { return nil }
+        return Unmanaged<T>.fromOpaque(Unmanaged.passUnretained(cf).toOpaque()).takeUnretainedValue()
+    }
 
+    private nonisolated static func makeAXObserver(pid: pid_t) -> (AXObserver, AXUIElement)? {
         var obs: AXObserver?
         let callback: AXObserverCallback = { _, _, _, _ in
             Task { @MainActor in
                 CastControlsHUD.shared.syncToScrcpyWindow()
             }
         }
-        if AXObserverCreate(scrcpyPID, callback, &obs) == .success, let observer = obs {
-            let appEl = AXUIElementCreateApplication(scrcpyPID)
-            let notes: [CFString] = [
-                kAXMovedNotification as CFString,
-                kAXResizedNotification as CFString,
-                kAXMainWindowChangedNotification as CFString,
-                kAXFocusedWindowChangedNotification as CFString,
-                kAXUIElementDestroyedNotification as CFString,
-                kAXWindowCreatedNotification as CFString,
-            ]
-            for n in notes {
-                AXObserverAddNotification(observer, appEl, n, nil)
-            }
-            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-            axObserver = observer
-            observedAppElement = appEl
+        guard AXObserverCreate(pid, callback, &obs) == .success, let observer = obs else {
+            return nil
         }
+        let appEl = AXUIElementCreateApplication(pid)
+        let notes: [CFString] = [
+            kAXMovedNotification as CFString,
+            kAXResizedNotification as CFString,
+            kAXMainWindowChangedNotification as CFString,
+            kAXFocusedWindowChangedNotification as CFString,
+            kAXUIElementDestroyedNotification as CFString,
+            kAXWindowCreatedNotification as CFString,
+        ]
+        for n in notes {
+            AXObserverAddNotification(observer, appEl, n, nil)
+        }
+        return (observer, appEl)
+    }
 
-        activateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+    private nonisolated static func installActivateObserver() -> NSObjectProtocol {
+        NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { _ in
             Task { @MainActor in
-                self?.syncToScrcpyWindow()
+                CastControlsHUD.shared.syncToScrcpyWindow()
             }
         }
+    }
+
+    /// BAT-04 / STAGE 1: Event-driven AXObserver + NSWorkspace activation notifications (zero timer polling).
+    private func startObservingScrcpy() {
+        stopObservingScrcpy()
+        guard scrcpyPID > 0 else { return }
+
+        if let (observer, appEl) = Self.makeAXObserver(pid: scrcpyPID) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            axObserver = observer
+            observedAppElement = appEl
+        } else {
+            NSLog("[MirrorClickGuard] AXObserverCreate failed for scrcpyPID=\(scrcpyPID); using event-driven window fallback")
+        }
+
+        activateObserver = Self.installActivateObserver()
     }
 
     private func stopObservingScrcpy() {
@@ -1078,32 +1119,53 @@ final class CastControlsHUD: NSObject {
     }
 
     private func queryScrcpyWindowRect() -> CGRect? {
-        guard let appEl = observedAppElement else { return nil }
-        var winRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
-            var windowsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-               let list = windowsRef as? [AXUIElement], let first = list.first {
-                winRef = first
+        guard scrcpyPID > 0 else { return nil }
+        if let appEl = observedAppElement {
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
+                var windowsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+                   let list = windowsRef as? [AXUIElement], let first = list.first {
+                    winRef = first
+                }
+            }
+            if let winEl = Self.cfBridge(winRef, expectedTypeID: AXUIElementGetTypeID(), as: AXUIElement.self) {
+                var posRef: CFTypeRef?
+                var sizeRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(winEl, kAXPositionAttribute as CFString, &posRef) == .success,
+                   AXUIElementCopyAttributeValue(winEl, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                   let posVal = Self.cfBridge(posRef, expectedTypeID: AXValueGetTypeID(), as: AXValue.self),
+                   let sizeVal = Self.cfBridge(sizeRef, expectedTypeID: AXValueGetTypeID(), as: AXValue.self) {
+                    var pt = CGPoint.zero
+                    var sz = CGSize.zero
+                    let okPos = AXValueGetValue(posVal, .cgPoint, &pt)
+                    let okSize = AXValueGetValue(sizeVal, .cgSize, &sz)
+                    if okPos, okSize, pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite, sz.width > 10, sz.height > 100 {
+                        return CGRect(origin: pt, size: sz)
+                    }
+                }
             }
         }
-        guard let winCF = winRef, CFGetTypeID(winCF) == AXUIElementGetTypeID() else { return nil }
-        let winEl = unsafeDowncast(winCF, to: AXUIElement.self)
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(winEl, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(winEl, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posCF = posRef, let sizeCF = sizeRef,
-              CFGetTypeID(posCF) == AXValueGetTypeID(),
-              CFGetTypeID(sizeCF) == AXValueGetTypeID() else {
+        return Self.eventDrivenWindowRectFallback(pid: scrcpyPID)
+    }
+
+    /// Event-driven fallback invoked ONLY on focus/AX notifications (never on a timer) if AX attribute read fails.
+    private nonisolated static func eventDrivenWindowRectFallback(pid: pid_t) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
-        var pt = CGPoint.zero
-        var sz = CGSize.zero
-        AXValueGetValue(unsafeDowncast(posCF, to: AXValue.self), .cgPoint, &pt)
-        AXValueGetValue(unsafeDowncast(sizeCF, to: AXValue.self), .cgSize, &sz)
-        guard sz.height > 100 else { return nil }
-        return CGRect(origin: pt, size: sz)
+        for info in list {
+            guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner == pid else { continue }
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer == 0 else { continue }
+            if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+               let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+               rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite,
+               rect.width > 10, rect.height > 100 {
+                return rect
+            }
+        }
+        return nil
     }
 
     /// Anchors the minimal strip into the top-left titlebar of the scrcpy window

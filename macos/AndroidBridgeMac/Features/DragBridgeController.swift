@@ -45,10 +45,18 @@ final class DragBridgeController: NSObject {
     private var dropNormY: Double = 0.08
     private var phoneDisplayWidth: CGFloat = 0
     private var phoneDisplayHeight: CGFloat = 0
+    private struct MouseSample: Sendable {
+        let isMouseUp: Bool
+        let modifierFlagsRaw: UInt
+        let eventNumber: Int
+        let screenX: Double
+        let screenY: Double
+    }
+
     private var exitTriggered = false
     private var macSessionActive = false
     private var cursorExitedAt: CFAbsoluteTime = 0
-    private var latestDragEvent: NSEvent?
+    private var latestMouseSample: MouseSample?
 
     private var placeholderTimer: Timer?
     private var activePendingDelegate: PendingDragPromiseDelegate?
@@ -245,30 +253,47 @@ final class DragBridgeController: NSObject {
 
     // ------------------------------------------------------------- Global Mouse & Cursor Exit
 
-    private func ensureMonitors() {
-        if dragMonitor == nil {
-            dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
-                Task { @MainActor in
-                    self?.handleGlobalMouse(event)
-                }
-            }
-        }
-        if keyMonitor == nil {
-            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                if event.keyCode == 53 { // Escape
-                    Task { @MainActor in
-                        self?.cancelActiveDrag()
-                    }
-                }
-                return event
+    private nonisolated static func installGlobalMouseMonitor() -> Any? {
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { event in
+            let loc = NSEvent.mouseLocation
+            let sample = MouseSample(
+                isMouseUp: event.type == .leftMouseUp,
+                modifierFlagsRaw: event.modifierFlags.rawValue,
+                eventNumber: event.eventNumber,
+                screenX: Double(loc.x),
+                screenY: Double(loc.y)
+            )
+            Task { @MainActor in
+                DragBridgeController.shared.handleGlobalMouseSample(sample)
             }
         }
     }
 
-    private func handleGlobalMouse(_ event: NSEvent) {
+    private nonisolated static func installLocalEscapeMonitor() -> Any? {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let code = event.keyCode
+            if code == 53 { // Escape
+                Task { @MainActor in
+                    DragBridgeController.shared.cancelActiveDrag()
+                }
+            }
+            return event
+        }
+    }
+
+    private func ensureMonitors() {
+        if dragMonitor == nil {
+            dragMonitor = Self.installGlobalMouseMonitor()
+        }
+        if keyMonitor == nil {
+            keyMonitor = Self.installLocalEscapeMonitor()
+        }
+    }
+
+    private func handleGlobalMouseSample(_ sample: MouseSample) {
         guard isActiveCast else { return }
 
-        if event.type == .leftMouseUp {
+        if sample.isMouseUp {
             placeholderTimer?.invalidate()
             placeholderTimer = nil
             if phoneDragActive && !exitTriggered {
@@ -278,10 +303,11 @@ final class DragBridgeController: NSObject {
             return
         }
 
-        latestDragEvent = event
+        latestMouseSample = sample
         guard phoneDragActive, !exitTriggered, !macSessionActive else { return }
+        guard sample.screenX.isFinite, sample.screenY.isFinite else { return }
 
-        let loc = NSEvent.mouseLocation
+        let loc = NSPoint(x: sample.screenX, y: sample.screenY)
         // Trigger the exact instant the cursor leaves the Mirror/DeX video bounds.
         if !currentVideoRect.contains(loc) {
             exitTriggered = true
@@ -322,8 +348,17 @@ final class DragBridgeController: NSObject {
             return
         }
         let contentRect = activeContentRect()
+        guard contentRect.width > 10, contentRect.height > 10,
+              dropNormX.isFinite, dropNormY.isFinite else {
+            NSLog("[MirrorClickGuard] Skipping injectDropIntoScrcpy: invalid contentRect or dropNorm")
+            return
+        }
         let pillX = contentRect.minX + contentRect.width * dropNormX
         let pillY = contentRect.minY + contentRect.height * dropNormY
+        guard pillX.isFinite, pillY.isFinite else {
+            NSLog("[MirrorClickGuard] Skipping injectDropIntoScrcpy: non-finite pill coordinates")
+            return
+        }
         let step1 = CGPoint(x: pillX + 3, y: pillY)
         let step2 = CGPoint(x: pillX + 6, y: pillY)
         let targetPt = CGPoint(x: pillX, y: pillY)
@@ -471,7 +506,7 @@ final class DragBridgeController: NSObject {
         win.orderFrontRegardless()
 
         let localPt = NSPoint(x: hostSize / 2, y: hostSize / 2)
-        let mods = latestDragEvent?.modifierFlags ?? []
+        let mods = latestMouseSample.map { NSEvent.ModifierFlags(rawValue: $0.modifierFlagsRaw) } ?? []
         guard let synthEvent = NSEvent.mouseEvent(
             with: .leftMouseDragged,
             location: localPt,
@@ -479,7 +514,7 @@ final class DragBridgeController: NSObject {
             timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: win.windowNumber,
             context: nil,
-            eventNumber: latestDragEvent?.eventNumber ?? 0,
+            eventNumber: latestMouseSample?.eventNumber ?? 0,
             clickCount: 1,
             pressure: 1.0
         ) else {
