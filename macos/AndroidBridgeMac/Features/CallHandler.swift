@@ -520,8 +520,8 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     @objc nonisolated private func handleContactsUpdated() {
-        MainActor.assumeIsolated {
-            reloadAll()
+        Task { @MainActor in
+            self.reloadAll()
         }
     }
 

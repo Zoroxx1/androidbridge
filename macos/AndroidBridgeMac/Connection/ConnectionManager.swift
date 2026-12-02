@@ -37,6 +37,7 @@ final class ConnectionManager: ObservableObject {
     var connectedHost: String? { endpoint?.host }
     private var retryTimer: Timer?
     private var pairingTimeoutTimer: Timer?
+    private var handshakeTimeoutTimer: Timer?
     private var speedTimer: Timer?
     private var retries = 0
     private var pendingPairingCode: String?
@@ -249,10 +250,13 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func closeSocket() {
+        handshakeTimeoutTimer?.invalidate()
+        handshakeTimeoutTimer = nil
         handshaking = false
-        socket?.delegate = nil
-        socket?.disconnect()
+        guard let current = socket else { return }
         socket = nil
+        current.delegate = nil
+        current.disconnect()
     }
 
     private func scheduleRetry() {
@@ -290,6 +294,8 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func promote(description: String) {
+        handshakeTimeoutTimer?.invalidate()
+        handshakeTimeoutTimer = nil
         handshaking = false
         state = .connected(description: description)
     }
@@ -369,6 +375,15 @@ final class ConnectionManager: ObservableObject {
 
     private func beginHandshake() {
         handshaking = true
+        handshakeTimeoutTimer?.invalidate()
+        handshakeTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.handshaking else { return }
+                NSLog("AndroidBridge: handshake timed out; resetting socket")
+                self.closeSocket()
+                self.scheduleRetry()
+            }
+        }
 
         if let token = KeychainManager.load() {
             NSLog("AndroidBridge: sending auth token")
@@ -490,6 +505,7 @@ extension ConnectionManager: WebSocketDelegate {
     }
 
     nonisolated func didReceive(event: WebSocketEvent, client: any WebSocketClient) {
+        let clientID = ObjectIdentifier(client as AnyObject)
         let mapped: SafeSocketEvent?
         switch event {
         case .connected:
@@ -505,12 +521,15 @@ extension ConnectionManager: WebSocketDelegate {
         }
         guard let mapped else { return }
         Task { @MainActor in
-            self.apply(mapped)
+            self.apply(mapped, from: clientID)
         }
     }
 
     @MainActor
-    private func apply(_ event: SafeSocketEvent) {
+    private func apply(_ event: SafeSocketEvent, from clientID: ObjectIdentifier) {
+        guard let activeSocket = socket, ObjectIdentifier(activeSocket as AnyObject) == clientID else {
+            return
+        }
         switch event {
         case .connected:
             beginHandshake()

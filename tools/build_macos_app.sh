@@ -1,9 +1,24 @@
 #!/usr/bin/env bash
 # AndroidBridge — Canonical macOS 15.0+ Build & Persistent Code-Signing Pipeline
 # Eliminates:
-#   1. Swift 6 minos-13.0 _checkExpectedExecutor SIGSEGV at 0x1 on macOS 26.2 (SDK 27.2)
-#   2. Ad-hoc CDHash churn ("sign -") that invalidated kTCCServiceAccessibility on rebuilds
+#   1. Swift 6 minos-13.0 _checkExpectedExecutor SIGSEGV at 0x1 on macOS 26.2+ (SDK 27.2)
+#   2. Ad-hoc CDHash churn ("sign -") that invalidated kTCCServiceAccessibility & Screen Recording on rebuilds
 set -euo pipefail
+
+ALLOW_ADHOC=0
+for arg in "$@"; do
+  case "$arg" in
+    --allow-adhoc) ALLOW_ADHOC=1 ;;
+    -h|--help)
+      echo "Usage: $0 [--allow-adhoc]"
+      exit 0
+      ;;
+    *)
+      echo "[build_macos_app] Unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -11,90 +26,79 @@ ENTITLEMENTS="$REPO_ROOT/macos/AndroidBridgeMac/AndroidBridgeMac.entitlements"
 INFO_PLIST_SRC="$REPO_ROOT/macos/AndroidBridgeMac/Info.plist"
 RELEASE_APP="$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app"
 INSTALLED_APP="/Applications/AndroidBridge.app"
-DEV_CERT_NAME="AndroidBridge Local Dev"
+DEV_CERT_NAME="AndroidBridge Local CodeSign"
+LEGACY_CERT_NAME="AndroidBridge Local Dev"
 LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 TCC_MIGRATION_MARKER="$HOME/.androidbridge_codesign_migrated_v1"
 MIN_MACOS="15.0"
 SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo '26.2')"
 
+smoke_test_signing_identity() {
+  local CANDIDATE="$1"
+  [ -n "$CANDIDATE" ] || return 1
+  local TMP_BIN
+  TMP_BIN="$(mktemp /tmp/ab_codesign_smoke.XXXXXX)"
+  cp /usr/bin/true "$TMP_BIN"
+  chmod +x "$TMP_BIN"
+  if codesign --force --sign "$CANDIDATE" --timestamp=none "$TMP_BIN" >/dev/null 2>&1 \
+     && codesign --verify --strict "$TMP_BIN" >/dev/null 2>&1; then
+    rm -f "$TMP_BIN"
+    return 0
+  fi
+  rm -f "$TMP_BIN"
+  return 1
+}
+
 ensure_persistent_signing_identity() {
-  if [ -n "${BRIDGE_CODESIGN_IDENTITY:-}" ]; then
-    echo "$BRIDGE_CODESIGN_IDENTITY"
-    return 0
+  # 1. Explicit env override
+  local EXPLICIT="${ANDROIDBRIDGE_CODESIGN_IDENTITY:-${BRIDGE_CODESIGN_IDENTITY:-}}"
+  if [ -n "$EXPLICIT" ]; then
+    if [ "$EXPLICIT" = "-" ]; then
+      if [ "$ALLOW_ADHOC" -eq 1 ]; then
+        echo "-"
+        return 0
+      fi
+      echo "[build_macos_app] ERROR: Explicit ad-hoc '-' requested without --allow-adhoc." >&2
+      return 1
+    fi
+    if smoke_test_signing_identity "$EXPLICIT"; then
+      echo "$EXPLICIT"
+      return 0
+    fi
+    echo "[build_macos_app] WARN: Explicit signing identity '$EXPLICIT' failed codesign smoke test." >&2
   fi
 
-  if security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$DEV_CERT_NAME\""; then
-    echo "$DEV_CERT_NAME"
-    return 0
-  fi
-
-  # Generate a persistent local self-signed code-signing identity in login.keychain-db
-  local TMP_CERT_DIR
-  TMP_CERT_DIR="$(mktemp -d)"
-  chmod 700 "$TMP_CERT_DIR"
-  trap 'rm -rf "$TMP_CERT_DIR"' RETURN
-
-  cat >"$TMP_CERT_DIR/codesign.cnf" <<EOF
-[ req ]
-distinguished_name = dn
-x509_extensions = v3_cs
-prompt = no
-
-[ dn ]
-CN = $DEV_CERT_NAME
-O = AndroidBridge Local Development
-
-[ v3_cs ]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature
-extendedKeyUsage = critical,codeSigning
-subjectKeyIdentifier = hash
-EOF
-
-  local P12_PASS
-  P12_PASS="$(openssl rand -hex 16)"
-  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \
-    -keyout "$TMP_CERT_DIR/dev.key" \
-    -out "$TMP_CERT_DIR/dev.crt" \
-    -days 3650 \
-    -config "$TMP_CERT_DIR/codesign.cnf" >/dev/null 2>&1
-
-  /usr/bin/openssl pkcs12 -export -legacy \
-    -inkey "$TMP_CERT_DIR/dev.key" \
-    -in "$TMP_CERT_DIR/dev.crt" \
-    -name "$DEV_CERT_NAME" \
-    -out "$TMP_CERT_DIR/dev.p12" \
-    -passout "pass:$P12_PASS" >/dev/null 2>&1 || \
-  /usr/bin/openssl pkcs12 -export \
-    -inkey "$TMP_CERT_DIR/dev.key" \
-    -in "$TMP_CERT_DIR/dev.crt" \
-    -name "$DEV_CERT_NAME" \
-    -out "$TMP_CERT_DIR/dev.p12" \
-    -passout "pass:$P12_PASS" >/dev/null 2>&1
-
-  security import "$TMP_CERT_DIR/dev.p12" \
-    -k "$LOGIN_KEYCHAIN" \
-    -P "$P12_PASS" \
-    -T /usr/bin/codesign \
-    -T /usr/bin/security >/dev/null 2>&1 || true
-
-  # Attempt user trust-settings promotion so codesign accepts the leaf without root CA
-  security add-trusted-cert -d -r trustRoot -p codeSign -k "$LOGIN_KEYCHAIN" "$TMP_CERT_DIR/dev.crt" >/dev/null 2>&1 || true
-
-  if security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$DEV_CERT_NAME\""; then
-    echo "$DEV_CERT_NAME"
-    return 0
-  fi
-
-  # Fallback: use an existing valid Apple Development identity if present in Keychain
+  # 2. Valid Apple Development identity in login keychain
   local EXISTING_APPLE_DEV
-  EXISTING_APPLE_DEV="$(security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
-  if [ -n "$EXISTING_APPLE_DEV" ]; then
+  EXISTING_APPLE_DEV="$(security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null \
+    | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1 || true)"
+  if [ -n "$EXISTING_APPLE_DEV" ] && smoke_test_signing_identity "$EXISTING_APPLE_DEV"; then
     echo "$EXISTING_APPLE_DEV"
     return 0
   fi
 
-  echo "-"
+  # 3. Persistent local self-signed identity ("AndroidBridge Local CodeSign", or legacy name if trusted)
+  for CERT_CANDIDATE in "$DEV_CERT_NAME" "$LEGACY_CERT_NAME"; do
+    if security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$CERT_CANDIDATE\""; then
+      if smoke_test_signing_identity "$CERT_CANDIDATE"; then
+        echo "$CERT_CANDIDATE"
+        return 0
+      fi
+    fi
+  done
+
+  # 4. Fail loudly unless --allow-adhoc was explicitly passed (e.g. sandboxed CI / offline doctor)
+  if [ "$ALLOW_ADHOC" -eq 1 ]; then
+    echo "[build_macos_app] WARN: No trusted persistent signing identity found; using ad-hoc '-' (--allow-adhoc)." >&2
+    echo "-"
+    return 0
+  fi
+
+  echo "[build_macos_app] ERROR: No trusted persistent code-signing identity found in login keychain." >&2
+  echo "[build_macos_app] Refusing to silently fall back to ad-hoc '-' (which breaks macOS Accessibility/Screen Recording TCC on every rebuild)." >&2
+  echo "[build_macos_app] Run once in Terminal: ./tools/setup_local_codesign.sh" >&2
+  echo "[build_macos_app] (Or pass --allow-adhoc explicitly for sandboxed CI builds only.)" >&2
+  return 1
 }
 
 SIGN_IDENTITY="$(ensure_persistent_signing_identity)"
@@ -190,22 +194,17 @@ sign_bundle_inside_out() {
     "$APP_BUNDLE"
 }
 
-if ! sign_bundle_inside_out "$RELEASE_APP" "$SIGN_IDENTITY" 2>/dev/null; then
-  echo "[build_macos_app] WARN: Certificate '$SIGN_IDENTITY' not trusted for codeSign yet; falling back to ad-hoc '-'" >&2
-  SIGN_IDENTITY="-"
-  sign_bundle_inside_out "$RELEASE_APP" "-"
-fi
-
+sign_bundle_inside_out "$RELEASE_APP" "$SIGN_IDENTITY"
 codesign --verify --deep --strict "$RELEASE_APP"
 
-# Deploy to /Applications/AndroidBridge.app if writable so LaunchServices & TCC track one canonical path
+# Always deploy to /Applications/AndroidBridge.app if writable so LaunchServices & TCC track one canonical path
 if [ -d "/Applications" ] && [ -w "/Applications" ]; then
   pkill -x AndroidBridgeMac 2>/dev/null || true
   rm -rf "$INSTALLED_APP"
   ditto "$RELEASE_APP" "$INSTALLED_APP"
   sign_bundle_inside_out "$INSTALLED_APP" "$SIGN_IDENTITY"
   codesign --verify --deep --strict "$INSTALLED_APP"
-  echo "[build_macos_app] Synced signed bundle -> $INSTALLED_APP"
+  echo "[build_macos_app] Synced signed bundle -> $INSTALLED_APP (identity='$SIGN_IDENTITY')"
 fi
 
 # One-time TCC cleanup when migrating from ad-hoc ('-') to certificate-anchored signing

@@ -111,12 +111,14 @@ final class BridgeSettingsStore: ObservableObject {
         }
     }
 
-    // Live permission status (refreshed when Settings opens or user clicks Refresh)
+    // Live permission status (refreshed when Settings opens, app activates, or user clicks Refresh)
     @Published private(set) var accessibilityGranted: Bool = false
+    @Published private(set) var screenCaptureGranted: Bool = false
     @Published private(set) var phoneOverlayGranted: Bool = true
     @Published private(set) var statusBanner: String = ""
 
     private var isBootstrapping = true
+    private var appActiveObserver: NSObjectProtocol?
 
     private init() {
         let d = UserDefaults.standard
@@ -159,6 +161,16 @@ final class BridgeSettingsStore: ObservableObject {
         DragBridgeController.shared.isEnabled = self.dragOutEnabled
         DragBridgeController.shared.deadZonePx = self.dragDeadZonePx
         refreshPermissions()
+
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshPermissions()
+            }
+        }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -181,15 +193,26 @@ final class BridgeSettingsStore: ObservableObject {
         phoneOverlayGranted = granted
     }
 
+    /// Strictly non-prompting permission preflights (zero macOS TCC dialogs).
     func refreshPermissions() {
         accessibilityGranted = AXIsProcessTrusted()
+        screenCaptureGranted = CGPreflightScreenCaptureAccess()
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
     }
 
+    /// Explicit user-triggered Accessibility grant button action.
     func openAccessibilitySettings() {
         let promptOpts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(promptOpts)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Explicit user-triggered Screen Recording grant button action.
+    func openScreenCaptureSettings() {
+        _ = CGRequestScreenCaptureAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
     }

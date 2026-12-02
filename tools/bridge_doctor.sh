@@ -74,10 +74,12 @@ run_offline() {
   SIGN_EC=1
   SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo '26.0')"
   SIGN_ID="-"
-  "$REPO_ROOT/tools/build_macos_app.sh" >"$MAC_LOG" 2>&1
-  MAC_EC=$?
-  if security find-identity -v -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -q 'AndroidBridge Local Dev'; then
-    SIGN_ID="AndroidBridge Local Dev"
+  if "$REPO_ROOT/tools/build_macos_app.sh" >"$MAC_LOG" 2>&1; then
+    MAC_EC=0
+  else
+    echo "[bridge_doctor] No trusted persistent signing identity accessible in offline sandbox; retrying with --allow-adhoc" >>"$MAC_LOG"
+    "$REPO_ROOT/tools/build_macos_app.sh" --allow-adhoc >>"$MAC_LOG" 2>&1
+    MAC_EC=$?
   fi
   if [ $MAC_EC -eq 0 ] && [ -d "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app" ]; then
     codesign --verify --deep --strict "$REPO_ROOT/macos/build/Release/AndroidBridgeMac.app" >>"$MAC_LOG" 2>&1

@@ -76,23 +76,25 @@ final class MenuBarManager: NSObject, ObservableObject {
     }
 
     func showPopoverForIncomingCall() {
-        if !popover.isShown {
-            statusItem?.button?.performClick(nil)
-        }
+        guard !popover.isShown, let button = statusItem?.button, button.window != nil else { return }
+        button.performClick(nil)
     }
 
     func stop() {
         cancellables.removeAll()
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        popover.close()
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
         }
         statusItem = nil
-        popover.close()
     }
 
     /// Called by the popover's "Open Messages" button.
     func openMessages() {
-        popover.performClose(nil)
+        closePopover()
         SmsWindow.shared.show()
     }
 
@@ -104,14 +106,15 @@ final class MenuBarManager: NSObject, ObservableObject {
 
     @objc nonisolated private func togglePopover(_ sender: Any?) {
         MainActor.assumeIsolated {
-            guard let button = statusItem?.button else { return }
+            guard let button = statusItem?.button, button.window != nil else { return }
             if popover.isShown {
                 popover.performClose(nil)
             } else {
                 NSApp.activate(ignoringOtherApps: true)
                 popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
                 DispatchQueue.main.async { [weak self] in
-                    self?.popover.contentViewController?.view.window?.makeKey()
+                    guard let self, self.popover.isShown else { return }
+                    self.popover.contentViewController?.view.window?.makeKey()
                 }
             }
         }

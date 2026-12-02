@@ -435,6 +435,13 @@ struct BridgeSettingsView: View {
                         Button(settings.accessibilityGranted ? "Open" : "Grant…") { settings.openAccessibilitySettings() }
                     }
                     HStack {
+                        Text("Screen Recording (Window title & capture)")
+                        Spacer()
+                        Text(settings.screenCaptureGranted ? "Granted" : "Not Granted")
+                            .foregroundStyle(settings.screenCaptureGranted ? .green : .orange)
+                        Button(settings.screenCaptureGranted ? "Open" : "Grant…") { settings.openScreenCaptureSettings() }
+                    }
+                    HStack {
                         Text("Phone Notification Listener Access")
                         Spacer()
                         Text(NotificationHandler.shared.phoneAccessGranted ? "Granted" : "Missing on Phone")
