@@ -761,7 +761,7 @@ final class DragBridgeController: NSObject {
         win.backgroundColor = .clear
         win.hasShadow = false
         win.ignoresMouseEvents = true
-        win.collectionBehavior = [.moveToActiveSpace, .canJoinAllSpaces]
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let view = DragBridgeSurfaceView(frame: NSRect(x: 0, y: 0, width: 80, height: 80))
         view.autoresizingMask = [.width, .height]

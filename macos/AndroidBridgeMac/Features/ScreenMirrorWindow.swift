@@ -1204,10 +1204,8 @@ final class CastControlsHUD: NSObject {
         }
         bootstrapRetryCount = 60
 
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let selfPID = ProcessInfo.processInfo.processIdentifier
-        let scrcpyIsActive = (frontPID == scrcpyPID) || (frontPID == selfPID)
-        guard scrcpyIsActive || DragBridgeController.shared.isDragInFlight else {
+        let scrcpyApp = NSRunningApplication(processIdentifier: scrcpyPID)
+        if scrcpyApp?.isHidden == true {
             if panel.isVisible { panel.orderOut(nil) }
             DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
             return
