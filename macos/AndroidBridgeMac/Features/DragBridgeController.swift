@@ -61,8 +61,13 @@ final class DragBridgeController: NSObject {
     private var cursorExitedAt: CFAbsoluteTime = 0
     private var latestMouseSample: MouseSample?
 
+    private var activeMimeTypes: [String] = []
+    private var activeEstimatedCount: Int = 1
+    private var dragPayloadReceivedForCurrentDrag = false
     private var placeholderTimer: Timer?
     private var captureFallbackTimer: Timer?
+    private var adbReleaseFallbackTimer: Timer?
+    private var pendingSafetyCleanupTimer: Timer?
     private var activePendingDelegate: PendingDragPromiseDelegate?
 
     private let preStagedStore = PreStageStore()
@@ -202,6 +207,7 @@ final class DragBridgeController: NSObject {
         phoneDragActive = false
         exitTriggered = false
         dropInjectedForCurrentDrag = false
+        dragPayloadReceivedForCurrentDrag = false
         macSessionActive = false
         tapState.setPhoneDragActive(false)
         tapState.setSuppressScrcpy(false)
@@ -210,6 +216,10 @@ final class DragBridgeController: NSObject {
         placeholderTimer = nil
         captureFallbackTimer?.invalidate()
         captureFallbackTimer = nil
+        adbReleaseFallbackTimer?.invalidate()
+        adbReleaseFallbackTimer = nil
+        pendingSafetyCleanupTimer?.invalidate()
+        pendingSafetyCleanupTimer = nil
         hostWindow?.orderOut(nil)
         DragReadyChip.shared.hide()
     }
@@ -227,9 +237,16 @@ final class DragBridgeController: NSObject {
         displayHeight: Int
     ) {
         guard isEnabled else { return }
+        if !isActiveCast || currentVideoRect.width <= 1 {
+            ScreenMirrorWindow.shared.adoptExistingScrcpyIfNeeded()
+            CastControlsHUD.shared.forceSyncNow()
+        }
         phoneDragActive = true
         activeDragId = dragId
         activeDisplayId = displayId
+        activeMimeTypes = mimeTypes
+        activeEstimatedCount = max(1, estimatedCount)
+        dragPayloadReceivedForCurrentDrag = false
         self.dropNormX = dropNormX
         self.dropNormY = dropNormY
         self.phoneDisplayWidth = CGFloat(displayWidth)
@@ -237,12 +254,17 @@ final class DragBridgeController: NSObject {
         exitTriggered = false
         dropInjectedForCurrentDrag = false
         macSessionActive = false
+        activePendingDelegate?.cancel()
         activePendingDelegate = nil
         tapState.setPhoneDragActive(true)
         placeholderTimer?.invalidate()
         placeholderTimer = nil
         captureFallbackTimer?.invalidate()
         captureFallbackTimer = nil
+        adbReleaseFallbackTimer?.invalidate()
+        adbReleaseFallbackTimer = nil
+        pendingSafetyCleanupTimer?.invalidate()
+        pendingSafetyCleanupTimer = nil
         preStagedStore.clear()
         NSLog("[DragBridge] 3_drag_started_received dragId=\(dragId) display=\(displayId) (\(displayWidth)x\(displayHeight)) est=\(estimatedCount)")
         latencyTracker.begin(dragId: dragId, note: "est=\(estimatedCount) disp=\(displayWidth)x\(displayHeight) norm=(\(String(format: "%.2f", dropNormX)),\(String(format: "%.2f", dropNormY)))")
@@ -257,10 +279,23 @@ final class DragBridgeController: NSObject {
 
     private func handleDragPayload(dragId: String, items: [AgentDragItem]) {
         guard !items.isEmpty else { return }
+        dragPayloadReceivedForCurrentDrag = true
         NSLog("[DragBridge] 6_drag_payload dragId=\(dragId) items=\(items.count)")
         latencyTracker.mark("drag_payload_received", detail: "items=\(items.count)")
         placeholderTimer?.invalidate()
         placeholderTimer = nil
+        adbReleaseFallbackTimer?.invalidate()
+        adbReleaseFallbackTimer = nil
+        pendingSafetyCleanupTimer?.invalidate()
+        pendingSafetyCleanupTimer = nil
+
+        // Resolve deferred promise session FIRST so PendingDragPromiseDelegate.writePromiseTo
+        // streams directly to the drop destination without competing against duplicate pre-staging.
+        if let pending = activePendingDelegate {
+            pending.resolve(dragId: dragId, items: items)
+            activePendingDelegate = nil
+            return
+        }
 
         let preStageMaxBytes: Int64 = 25 * 1024 * 1024
         let stageRoot = Self.dragStagingDir(for: dragId)
@@ -287,12 +322,6 @@ final class DragBridgeController: NSObject {
                 }
                 stageGroup.leave()
             }
-        }
-
-        if let pending = activePendingDelegate {
-            pending.resolve(dragId: dragId, items: items)
-            activePendingDelegate = nil
-            return
         }
 
         let launchNow: @MainActor () -> Void = { [weak self] in
@@ -470,27 +499,62 @@ final class DragBridgeController: NSObject {
     }
 
     private func performSyntheticScrcpyMouseUp() {
-        guard !dropInjectedForCurrentDrag, scrcpyPID > 0 else { return }
+        guard !dropInjectedForCurrentDrag else { return }
         dropInjectedForCurrentDrag = true
-        let contentRect = activeContentRect()
-        let targetPt = CGPoint(
-            x: contentRect.midX.isFinite ? contentRect.midX : currentCGVideoRect.midX,
-            y: contentRect.midY.isFinite ? contentRect.midY : currentCGVideoRect.midY
-        )
-        guard targetPt.x.isFinite, targetPt.y.isFinite else { return }
-        let pid = scrcpyPID
-        if let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
-            upEvt.postToPid(pid)
+
+        let dispW = phoneDisplayWidth > 0 ? phoneDisplayWidth : (isDexMode ? 1920 : 1080)
+        let dispH = phoneDisplayHeight > 0 ? phoneDisplayHeight : (isDexMode ? 1080 : 2340)
+        let dropPxX = max(64, Int(dispW * 0.5))
+        let dropPxY = max(64, Int(dispH * 0.5))
+        let targetDisplayId = activeDisplayId
+        let targetSerial = serial
+        let dragIdSnap = activeDragId
+        let axTrusted = AXIsProcessTrusted()
+
+        if axTrusted, scrcpyPID > 0 {
+            let contentRect = activeContentRect()
+            let targetPt = CGPoint(
+                x: contentRect.midX.isFinite ? contentRect.midX : currentCGVideoRect.midX,
+                y: contentRect.midY.isFinite ? contentRect.midY : currentCGVideoRect.midY
+            )
+            let pid = scrcpyPID
+            if targetPt.x.isFinite, targetPt.y.isFinite,
+               let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
+                upEvt.postToPid(pid)
+            }
+            NSLog("[DragBridge] 5_injected_drop_ax dragId=\(dragIdSnap) cgPt=(\(Int(targetPt.x)),\(Int(targetPt.y))) pid=\(pid) display=\(targetDisplayId)")
+            latencyTracker.mark("injected_drop", detail: "mode=ax pid=\(pid) display=\(targetDisplayId)")
+            adbReleaseFallbackTimer?.invalidate()
+            adbReleaseFallbackTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.activeDragId == dragIdSnap, !self.dragPayloadReceivedForCurrentDrag else { return }
+                    TransferEngine.shared.injectAndroidDragRelease(
+                        serial: targetSerial,
+                        displayId: targetDisplayId,
+                        x: dropPxX,
+                        y: dropPxY
+                    )
+                }
+            }
+        } else {
+            TransferEngine.shared.injectAndroidDragRelease(
+                serial: targetSerial,
+                displayId: targetDisplayId,
+                x: dropPxX,
+                y: dropPxY
+            )
+            NSLog("[DragBridge] 5_injected_drop_adb dragId=\(dragIdSnap) display=\(targetDisplayId) px=(\(dropPxX),\(dropPxY))")
+            latencyTracker.mark("injected_drop", detail: "mode=adb display=\(targetDisplayId) px=(\(dropPxX),\(dropPxY))")
         }
-        NSLog("[DragBridge] 5_injected_drop dragId=\(activeDragId) cgPt=(\(Int(targetPt.x)),\(Int(targetPt.y))) pid=\(pid)")
-        latencyTracker.mark("injected_drop", detail: "cgPt=(\(Int(targetPt.x)),\(Int(targetPt.y))) pid=\(pid)")
     }
 
-    /// Edge case (Req 6): if `drag_payload` takes longer than 400 ms, start the Mac dragging session
-    /// with a generic placeholder promise and fulfill it as soon as `drag_payload` arrives.
+    /// Starts the native macOS NSDraggingSession while the physical mouse button is held down:
+    /// - 50 ms in Zero-AX mode so CoreDrag immediately captures fast flick-drops while ADB swipe completes.
+    /// - 320 ms when AXIsProcessTrusted() is enabled so ultra-fast postToPid payloads can pre-stage first.
     private func schedulePlaceholderFallback() {
         placeholderTimer?.invalidate()
-        placeholderTimer = Timer.scheduledTimer(withTimeInterval: 0.40, repeats: false) { [weak self] _ in
+        let delay: TimeInterval = AXIsProcessTrusted() ? 0.32 : 0.05
+        placeholderTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.exitTriggered, !self.macSessionActive else { return }
                 guard (NSEvent.pressedMouseButtons & 1) != 0 else { return }
@@ -569,15 +633,40 @@ final class DragBridgeController: NSObject {
     private func startPlaceholderMacDrag() {
         guard let win = hostWindow, let view = hostView else { return }
         let store = self.preStagedStore
-        let pending = PendingDragPromiseDelegate(preStagedLookup: { key in store.get(key) })
+        let primaryMime = activeMimeTypes.first
+        let resolvedUTType: UTType = {
+            if let mime = primaryMime, mime != "*/*", let t = UTType(mimeType: mime) {
+                return t
+            }
+            if let mime = primaryMime {
+                if mime.hasPrefix("image/") { return .image }
+                if mime.hasPrefix("video/") { return .movie }
+                if mime.hasPrefix("audio/") { return .audio }
+            }
+            return .data
+        }()
+        let previewLabel: String = {
+            if let mime = primaryMime {
+                if mime.hasPrefix("image/") { return "Photo…" }
+                if mime.hasPrefix("video/") { return "Video…" }
+                if mime.hasPrefix("audio/") { return "Audio…" }
+            }
+            return "Android File…"
+        }()
+
+        let pending = PendingDragPromiseDelegate(
+            primaryMime: primaryMime,
+            preStagedLookup: { key in store.get(key) }
+        )
         self.activePendingDelegate = pending
 
-        let provider = NSFilePromiseProvider(fileType: UTType.data.identifier, delegate: pending)
+        let provider = NSFilePromiseProvider(fileType: resolvedUTType.identifier, delegate: pending)
         let dItem = NSDraggingItem(pasteboardWriter: provider)
-        let img = Self.renderDragImage(name: "Android File…", uti: .data, isDir: false, badgeCount: 0)
+        let badge = activeEstimatedCount > 1 ? activeEstimatedCount : 0
+        let img = Self.renderDragImage(name: previewLabel, uti: resolvedUTType, isDir: false, badgeCount: badge)
         dItem.setDraggingFrame(NSRect(origin: .zero, size: img.size), contents: img)
 
-        latencyTracker.mark("placeholder_400ms_fallback", detail: "starting deferred session")
+        latencyTracker.mark("placeholder_deferred_session", detail: "type=\(resolvedUTType.identifier)")
         launchDraggingSession(
             win: win,
             view: view,
@@ -644,14 +733,27 @@ final class DragBridgeController: NSObject {
                 self.phoneDragActive = false
                 self.exitTriggered = false
                 self.dropInjectedForCurrentDrag = false
-                self.activePendingDelegate = nil
                 self.tapState.setPhoneDragActive(false)
                 self.tapState.setSuppressScrcpy(false)
                 if operation == [] || self.currentVideoRect.contains(screenPt) {
+                    self.activePendingDelegate?.cancel()
+                    self.activePendingDelegate = nil
                     self.cleanupDrag(dragId: dragId)
-                } else if usedFileURLWriter && !hasPromises {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
-                        self?.cleanupDrag(dragId: dragId)
+                } else {
+                    if self.activePendingDelegate != nil {
+                        self.pendingSafetyCleanupTimer?.invalidate()
+                        self.pendingSafetyCleanupTimer = Timer.scheduledTimer(withTimeInterval: 12.0, repeats: false) { [weak self] _ in
+                            Task { @MainActor in
+                                guard let self else { return }
+                                self.activePendingDelegate?.cancel()
+                                self.activePendingDelegate = nil
+                                self.cleanupDrag(dragId: dragId)
+                            }
+                        }
+                    } else if usedFileURLWriter && !hasPromises {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
+                            self?.cleanupDrag(dragId: dragId)
+                        }
                     }
                 }
             }
@@ -694,7 +796,7 @@ final class DragBridgeController: NSObject {
             .appendingPathComponent(safeId, isDirectory: true)
     }
 
-    private func cleanupDrag(dragId: String) {
+    fileprivate func cleanupDrag(dragId: String) {
         guard !dragId.isEmpty else { return }
         TransferEngine.shared.releaseDrag(dragId: dragId)
         preStagedStore.removeAll(forDragId: dragId)
@@ -761,7 +863,7 @@ final class DragBridgeController: NSObject {
         win.backgroundColor = .clear
         win.hasShadow = false
         win.ignoresMouseEvents = true
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         let view = DragBridgeSurfaceView(frame: NSRect(x: 0, y: 0, width: 80, height: 80))
         view.autoresizingMask = [.width, .height]
@@ -1044,9 +1146,11 @@ private final class DragBridgeSurfaceView: NSView, NSDraggingSource {
 private final class PendingDragPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let sem = DispatchSemaphore(value: 0)
+    private var didSignal = false
     private var resolvedDragId: String?
     private var resolvedItems: [AgentDragItem] = []
     private var isCancelled = false
+    private let primaryMime: String?
     private let preStagedLookup: @Sendable (String) -> URL?
 
     private let queue: OperationQueue = {
@@ -1056,30 +1160,74 @@ private final class PendingDragPromiseDelegate: NSObject, NSFilePromiseProviderD
         return q
     }()
 
-    init(preStagedLookup: @escaping @Sendable (String) -> URL?) {
+    init(primaryMime: String?, preStagedLookup: @escaping @Sendable (String) -> URL?) {
+        self.primaryMime = primaryMime
         self.preStagedLookup = preStagedLookup
+    }
+
+    private static func sanitizedLeafName(_ raw: String) -> String {
+        let leaf = URL(fileURLWithPath: raw).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        if leaf.isEmpty || leaf == "." || leaf == ".." { return "AndroidFile" }
+        return leaf
+    }
+
+    private static func uniqueDestinationURL(dir: URL, fileName: String) -> URL {
+        let safe = sanitizedLeafName(fileName)
+        let candidate = dir.appendingPathComponent(safe)
+        if !FileManager.default.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+        let ns = safe as NSString
+        let stem = ns.deletingPathExtension
+        let ext = ns.pathExtension
+        for n in 2...999 {
+            let numbered = ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)"
+            let alt = dir.appendingPathComponent(numbered)
+            if !FileManager.default.fileExists(atPath: alt.path) {
+                return alt
+            }
+        }
+        return dir.appendingPathComponent("\(UUID().uuidString)_\(safe)")
     }
 
     func resolve(dragId: String, items: [AgentDragItem]) {
         lock.lock()
         resolvedDragId = dragId
         resolvedItems = items
+        let shouldSignal = !didSignal
+        didSignal = true
         lock.unlock()
-        sem.signal()
+        if shouldSignal {
+            sem.signal()
+        }
     }
 
     func cancel() {
         lock.lock()
         isCancelled = true
+        let shouldSignal = !didSignal
+        didSignal = true
         lock.unlock()
-        sem.signal()
+        if shouldSignal {
+            sem.signal()
+        }
     }
 
     func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
         lock.lock()
         let first = resolvedItems.first?.name
         lock.unlock()
-        return first ?? "AndroidFile"
+        if let first, !first.isEmpty {
+            return Self.sanitizedLeafName(first)
+        }
+        let ext = UTType(fileType)?.preferredFilenameExtension
+            ?? primaryMime.flatMap { UTType(mimeType: $0)?.preferredFilenameExtension }
+            ?? ""
+        let stamp = Int(Date().timeIntervalSince1970)
+        return ext.isEmpty ? "AndroidBridge_\(stamp)" : "AndroidBridge_\(stamp).\(ext)"
     }
 
     func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
@@ -1104,7 +1252,6 @@ private final class PendingDragPromiseDelegate: NSObject, NSFilePromiseProviderD
             return
         }
 
-        // Write primary item to `url`, and any additional multi-selected items beside it in the same destination directory.
         let destDir = url.deletingLastPathComponent()
         let group = DispatchGroup()
         final class ErrBox: @unchecked Sendable {
@@ -1116,7 +1263,9 @@ private final class PendingDragPromiseDelegate: NSObject, NSFilePromiseProviderD
         let errBox = ErrBox()
 
         for (idx, item) in items.enumerated() {
-            let target = idx == 0 ? destDir.appendingPathComponent(item.name) : destDir.appendingPathComponent(item.name)
+            // Item 0 MUST be written directly to AppKit's promised `url` so NSFilePromiseReceiver
+            // in Finder and third-party apps validates the fulfilled file before completionHandler(nil).
+            let target = (idx == 0) ? url : Self.uniqueDestinationURL(dir: destDir, fileName: item.name)
             group.enter()
             if let cached = preStagedLookup("\(dragId)#\(item.index)"),
                FileManager.default.fileExists(atPath: cached.path) {
@@ -1142,11 +1291,28 @@ private final class PendingDragPromiseDelegate: NSObject, NSFilePromiseProviderD
             }
         }
         group.wait()
-        // If Finder asked for a placeholder filename `url` different from `first.name`, remove any empty placeholder.
-        if url.lastPathComponent != first.name, FileManager.default.fileExists(atPath: url.path) {
-            try? FileManager.default.removeItem(at: url)
+
+        let finalError = errBox.get()
+        done(finalError)
+
+        // If dropped onto a real user folder (Finder/Desktop) under a temporary AndroidBridge_<ts> name,
+        // rename to the original Android filename shortly after NSFilePromiseReceiver finishes its check.
+        let safeFirstName = Self.sanitizedLeafName(first.name)
+        let pathStr = url.path
+        let isTempReceiver = pathStr.contains("/TemporaryItems/")
+            || pathStr.contains("/NSIRD_")
+            || pathStr.hasPrefix(NSTemporaryDirectory())
+        if finalError == nil, !isTempReceiver, url.lastPathComponent != safeFirstName {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+                guard FileManager.default.fileExists(atPath: url.path) else { return }
+                let desiredURL = Self.uniqueDestinationURL(dir: destDir, fileName: safeFirstName)
+                try? FileManager.default.moveItem(at: url, to: desiredURL)
+            }
         }
-        done(errBox.get())
+
+        Task { @MainActor in
+            DragBridgeController.shared.cleanupDrag(dragId: dragId)
+        }
     }
 }
 

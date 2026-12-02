@@ -3,6 +3,7 @@ import ApplicationServices
 import AVFoundation
 import Combine
 import CoreMedia
+import Darwin
 import Foundation
 import VideoToolbox
 
@@ -104,6 +105,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
     }
 
     private var scrcpyProcess: Process?
+    private var adoptedScrcpyPID: pid_t = 0
 
     /// Launches direct zero-prompt screen cast via scrcpy (USB or wireless ADB).
     /// Set `dexMode: true` to open a 1920x1080 virtual desktop display (Samsung DeX style).
@@ -111,10 +113,144 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
     private var activeDexMode: Bool = false
     private var activeHidInputMode: Bool = false
 
+    func clearAdoptedScrcpyIfMatches(pid: pid_t) {
+        if adoptedScrcpyPID == pid {
+            adoptedScrcpyPID = 0
+        }
+    }
+
+    /// Re-attaches CastControlsHUD, DragBridgeController, and Android DeX/Mirror overlays
+    /// if a scrcpy session is already open when AndroidBridgeMac starts or reconnects.
+    func adoptExistingScrcpyIfNeeded() {
+        if let existing = scrcpyProcess, existing.isRunning {
+            TransferEngine.shared.requestEnsureOverlays()
+            return
+        }
+        guard let pid = Self.findOnScreenScrcpyPID() else { return }
+        let fallbackSerial = TransferEngine.shared.currentActiveSerial
+        if adoptedScrcpyPID == pid, CastControlsHUD.shared.currentScrcpyPID == pid {
+            if !fallbackSerial.isEmpty {
+                CastControlsHUD.shared.updateSerialIfEmpty(fallbackSerial)
+            }
+            TransferEngine.shared.requestEnsureOverlays()
+            return
+        }
+        let adbPath = TransferEngine.resolveAdbPath()
+        DispatchQueue.global(qos: .utility).async {
+            let info = Self.inspectRunningScrcpy(pid: pid, adbPath: adbPath, fallbackSerial: fallbackSerial)
+            Task { @MainActor in
+                let mgr = ScreenMirrorWindow.shared
+                if let existing = mgr.scrcpyProcess, existing.isRunning { return }
+                guard kill(pid, 0) == 0 else { return }
+                mgr.adoptedScrcpyPID = pid
+                mgr.activeCastSerial = info.serial.isEmpty ? nil : info.serial
+                mgr.activeDexMode = info.dexMode
+                mgr.activeHidInputMode = info.hidMode
+                CastControlsHUD.shared.show(
+                    serial: info.serial,
+                    dexMode: info.dexMode,
+                    hidInputMode: info.hidMode,
+                    scrcpyPID: pid
+                )
+            }
+        }
+    }
+
+    private nonisolated static func findOnScreenScrcpyPID() -> pid_t? {
+        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var bestPID: pid_t?
+        var bestArea: CGFloat = 0
+        for info in windowList {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+            let owner = (info[kCGWindowOwnerName as String] as? String ?? "").lowercased()
+            let title = info[kCGWindowName as String] as? String ?? ""
+            guard owner == "scrcpy" || title.hasPrefix("AndroidBridge —") else { continue }
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let pid = pid_t(pidNum.int32Value)
+            guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { continue }
+            guard let bounds = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let w = bounds["Width"] ?? 0
+            let h = bounds["Height"] ?? 0
+            let area = w * h
+            if w > 120, h > 120, area > bestArea {
+                bestArea = area
+                bestPID = pid
+            }
+        }
+        return bestPID
+    }
+
+    private nonisolated static func inspectRunningScrcpy(
+        pid: pid_t,
+        adbPath: String,
+        fallbackSerial: String
+    ) -> (serial: String, dexMode: Bool, hidMode: Bool) {
+        var cmdLine = ""
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-p", "\(pid)", "-o", "command="]
+        let psPipe = Pipe()
+        ps.standardOutput = psPipe
+        ps.standardError = FileHandle.nullDevice
+        if (try? ps.run()) != nil {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) {
+                if ps.isRunning { ps.terminate() }
+            }
+            let data = psPipe.fileHandleForReading.readDataToEndOfFile()
+            ps.waitUntilExit()
+            cmdLine = String(data: data, encoding: .utf8) ?? ""
+        }
+        let dexMode = cmdLine.contains("--new-display")
+        let hidMode = cmdLine.contains("--mouse=uhid")
+        var resolvedSerial = ""
+        let tokens = cmdLine.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" }).map(String.init)
+        for (idx, tok) in tokens.enumerated() {
+            if (tok == "-s" || tok == "--serial"), idx + 1 < tokens.count {
+                resolvedSerial = tokens[idx + 1]
+                break
+            } else if tok.hasPrefix("--serial=") {
+                resolvedSerial = String(tok.dropFirst("--serial=".count))
+                break
+            }
+        }
+        if resolvedSerial.isEmpty {
+            resolvedSerial = fallbackSerial
+        }
+        if resolvedSerial.isEmpty, FileManager.default.isExecutableFile(atPath: adbPath) {
+            let adb = Process()
+            adb.executableURL = URL(fileURLWithPath: adbPath)
+            adb.arguments = ["devices"]
+            let outPipe = Pipe()
+            adb.standardOutput = outPipe
+            adb.standardError = FileHandle.nullDevice
+            if (try? adb.run()) != nil {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
+                    if adb.isRunning { adb.terminate() }
+                }
+                let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                adb.waitUntilExit()
+                for line in out.split(separator: "\n").dropFirst() {
+                    let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                    if parts.count >= 2, parts[1] == "device" {
+                        resolvedSerial = String(parts[0])
+                        break
+                    }
+                }
+            }
+        }
+        return (resolvedSerial, dexMode, hidMode)
+    }
+
     func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool = false) {
         if let existing = scrcpyProcess, existing.isRunning {
             existing.terminate()
             scrcpyProcess = nil
+        }
+        if adoptedScrcpyPID > 0 {
+            kill(adoptedScrcpyPID, SIGTERM)
+            adoptedScrcpyPID = 0
         }
 
         let scrcpyPath = TransferEngine.resolveScrcpyPath()
@@ -236,23 +372,30 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             }
             proc.arguments = args
 
-            let errPipe = Pipe()
-            proc.standardError = errPipe
+            let stderrLogURL = Self.prepareScrcpyStderrLogFile()
+            let stderrHandle = stderrLogURL.flatMap { try? FileHandle(forWritingTo: $0) }
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = stderrHandle ?? FileHandle.nullDevice
 
-            Self.installScrcpyTerminationHandler(proc: proc, errPipe: errPipe)
+            Self.installScrcpyTerminationHandler(proc: proc, stderrLogURL: stderrLogURL)
 
             do {
                 try proc.run()
+                try? stderrHandle?.close()
                 let scrcpyPID = proc.processIdentifier
                 Task { @MainActor in
                     let mgr = ScreenMirrorWindow.shared
+                    mgr.adoptedScrcpyPID = 0
                     mgr.scrcpyProcess = proc
                     mgr.activeCastSerial = chosenSerial
                     mgr.activeDexMode = dexMode
                     mgr.activeHidInputMode = hidInputMode
                     CastControlsHUD.shared.show(serial: chosenSerial, dexMode: dexMode, hidInputMode: hidInputMode, scrcpyPID: scrcpyPID)
+                    TransferEngine.shared.requestEnsureOverlays()
                 }
             } catch {
+                try? stderrHandle?.close()
                 NSLog("AndroidBridge: scrcpy launch failed: \(error.localizedDescription)")
                 Task { @MainActor in
                     ScreenMirrorWindow.shared.show()
@@ -262,11 +405,35 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         }
     }
 
-    private nonisolated static func installScrcpyTerminationHandler(proc: Process, errPipe: Pipe) {
+    private nonisolated static func prepareScrcpyStderrLogFile() -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = caches.appendingPathComponent("com.androidbridge.mac", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        let logURL = dir.appendingPathComponent("scrcpy-stderr.log")
+        FileManager.default.createFile(
+            atPath: logURL.path,
+            contents: Data(),
+            attributes: [.posixPermissions: NSNumber(value: 0o600)]
+        )
+        return logURL
+    }
+
+    private nonisolated static func installScrcpyTerminationHandler(proc: Process, stderrLogURL: URL?) {
         proc.terminationHandler = { terminated in
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             let status = terminated.terminationStatus
             let pid = terminated.processIdentifier
+            var errTail = ""
+            if status != 0, status != 15, let stderrLogURL,
+               let data = try? Data(contentsOf: stderrLogURL), !data.isEmpty {
+                let slice = data.suffix(2048)
+                errTail = String(data: slice, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            }
             Task { @MainActor in
                 let mgr = ScreenMirrorWindow.shared
                 if mgr.scrcpyProcess?.processIdentifier == pid {
@@ -274,8 +441,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     mgr.activeCastSerial = nil
                     CastControlsHUD.shared.hide()
                 }
-                if status != 0 && !errText.isEmpty {
-                    NSLog("[MirrorClickGuard] scrcpy exited (\(status)): \(errText)")
+                if status != 0, status != 15, !errTail.isEmpty {
+                    NSLog("[MirrorClickGuard] scrcpy exited (\(status)): \(errTail)")
                 }
             }
         }
@@ -1000,6 +1167,8 @@ final class CastControlsHUD: NSObject {
     private var scrcpyPID: pid_t = 0
     private var cachedDexDisplayId: String?
 
+    private var innerHostView: NSView?
+    private var controlsStackView: NSStackView?
     private var actionButtons: [NSButton] = []
     private var modeButton: NSButton?
     private var hidButton: NSButton?
@@ -1007,11 +1176,26 @@ final class CastControlsHUD: NSObject {
     private var batteryLabel: NSTextField?
     private var batteryCancellables = Set<AnyCancellable>()
 
+    var currentScrcpyPID: pid_t { scrcpyPID }
+    var currentSerial: String { serial }
+
     private static let expandedWidth: CGFloat = 312
     private static let collapsedWidth: CGFloat = 38
     private static let stripHeight: CGFloat = 32
 
     private override init() { super.init() }
+
+    func updateSerialIfEmpty(_ newSerial: String) {
+        guard serial.isEmpty, !newSerial.isEmpty else { return }
+        serial = newSerial
+        TransferEngine.shared.updatePreferredSerial(newSerial)
+        DragBridgeController.shared.ensurePhoneAgentReady(serial: newSerial)
+        syncToScrcpyWindow()
+    }
+
+    func forceSyncNow() {
+        syncToScrcpyWindow()
+    }
 
     func show(serial: String, dexMode: Bool, hidInputMode: Bool, scrcpyPID: pid_t) {
         self.serial = serial
@@ -1025,8 +1209,11 @@ final class CastControlsHUD: NSObject {
             observeBattery()
         }
         updateBatteryBadge()
-        TransferEngine.shared.updatePreferredSerial(serial)
-        DragBridgeController.shared.ensurePhoneAgentReady(serial: serial)
+        if !serial.isEmpty {
+            TransferEngine.shared.updatePreferredSerial(serial)
+            DragBridgeController.shared.ensurePhoneAgentReady(serial: serial)
+        }
+        TransferEngine.shared.requestEnsureOverlays()
         updateButtonStates()
         startObservingScrcpy()
         syncToScrcpyWindow()
@@ -1187,8 +1374,89 @@ final class CastControlsHUD: NSObject {
     /// Anchors the minimal strip into the top-left titlebar of the scrcpy window
     /// (right beside the traffic-light buttons so it covers 0px of the cast/DeX display)
     /// and syncs `DragBridgeController` for Part 1 real Android drag-out.
+    private func isScrcpyOccluded(
+        scrcpyPID: pid_t,
+        cgRect: CGRect,
+        pillWidth: CGFloat,
+        pillHeight: CGFloat
+    ) -> Bool {
+        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let scrcpyArea = max(1.0, cgRect.width * cgRect.height)
+        let hudZoneCG = CGRect(
+            x: cgRect.midX - pillWidth * 0.5,
+            y: max(0, cgRect.minY - pillHeight - 8),
+            width: pillWidth,
+            height: pillHeight + 36
+        )
+        let hudZoneArea = max(1.0, hudZoneCG.width * hudZoneCG.height)
+
+        for info in windowList {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+            guard alpha > 0.05 else { continue }
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let ownerPID = pid_t(pidNum.int32Value)
+            if ownerPID == selfPID { continue }
+            guard let bounds = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let winRect = CGRect(
+                x: bounds["X"] ?? 0,
+                y: bounds["Y"] ?? 0,
+                width: bounds["Width"] ?? 0,
+                height: bounds["Height"] ?? 0
+            )
+            guard winRect.width > 80, winRect.height > 80 else { continue }
+
+            if ownerPID == scrcpyPID {
+                let match = winRect.intersection(cgRect)
+                if !match.isNull, (match.width * match.height) >= scrcpyArea * 0.50 {
+                    return false
+                }
+                continue
+            }
+
+            let bodyHit = winRect.intersection(cgRect)
+            if !bodyHit.isNull, (bodyHit.width * bodyHit.height) >= scrcpyArea * 0.80 {
+                return true
+            }
+            let hudHit = winRect.intersection(hudZoneCG)
+            if !hudHit.isNull, (hudHit.width * hudHit.height) >= hudZoneArea * 0.55 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func applyPanelContentSize(_ size: NSSize) {
+        let boundsRect = NSRect(origin: .zero, size: size)
+        if let cv = panel?.contentView {
+            if cv.frame != boundsRect {
+                cv.frame = boundsRect
+            }
+            cv.needsLayout = true
+            cv.layoutSubtreeIfNeeded()
+        }
+        if let inner = innerHostView {
+            if inner.frame != boundsRect {
+                inner.frame = boundsRect
+            }
+            inner.needsLayout = true
+            inner.layoutSubtreeIfNeeded()
+        }
+        controlsStackView?.needsLayout = true
+        controlsStackView?.layoutSubtreeIfNeeded()
+    }
+
     private func syncToScrcpyWindow() {
         guard scrcpyPID > 0, let panel else { return }
+
+        if kill(scrcpyPID, 0) != 0 && errno == ESRCH {
+            ScreenMirrorWindow.shared.clearAdoptedScrcpyIfMatches(pid: scrcpyPID)
+            hide()
+            return
+        }
 
         guard let cgRect = queryScrcpyWindowRect() else {
             panel.orderOut(nil)
@@ -1203,13 +1471,6 @@ final class CastControlsHUD: NSObject {
             return
         }
         bootstrapRetryCount = 60
-
-        let scrcpyApp = NSRunningApplication(processIdentifier: scrcpyPID)
-        if scrcpyApp?.isHidden == true {
-            if panel.isVisible { panel.orderOut(nil) }
-            DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
-            return
-        }
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900
         let appKitWinRect = NSRect(
@@ -1263,11 +1524,24 @@ final class CastControlsHUD: NSObject {
             height: pillH
         )
 
-        if panel.frame != targetFrame {
-            panel.setFrame(targetFrame, display: true)
-        }
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
+        let occluded = isScrcpyOccluded(
+            scrcpyPID: scrcpyPID,
+            cgRect: cgRect,
+            pillWidth: pillW,
+            pillHeight: pillH
+        )
+        if occluded && !DragBridgeController.shared.isDragInFlight {
+            if panel.isVisible {
+                panel.orderOut(nil)
+            }
+        } else {
+            if panel.frame != targetFrame {
+                panel.setFrame(targetFrame, display: true)
+            }
+            applyPanelContentSize(targetFrame.size)
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+            }
         }
 
         let videoH = max(0, cgRect.height - titlebarH)
@@ -1338,6 +1612,7 @@ final class CastControlsHUD: NSObject {
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 2
+        stack.detachesHiddenViews = true
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1346,6 +1621,9 @@ final class CastControlsHUD: NSObject {
             stack.centerXAnchor.constraint(equalTo: inner.centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: inner.centerYAnchor),
         ])
+
+        innerHostView = inner
+        controlsStackView = stack
 
         let container = LiquidGlassAppKit.makeGlassContainer(
             frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight),
@@ -1389,10 +1667,12 @@ final class CastControlsHUD: NSObject {
         if isCollapsed {
             batteryLabel?.isHidden = true
         }
-        collapseButton?.image = NSImage(
-            systemSymbolName: isCollapsed ? "slider.horizontal.3" : "chevron.compact.left",
-            accessibilityDescription: isCollapsed ? "Expand Controls" : "Collapse Controls"
-        )
+        let collapsePrimary = isCollapsed ? "slider.horizontal.3" : "chevron.left.2"
+        let collapseFallback = isCollapsed ? "chevron.right" : "chevron.left"
+        let collapseDesc = isCollapsed ? "Expand Controls" : "Collapse Controls"
+        collapseButton?.image = NSImage(systemSymbolName: collapsePrimary, accessibilityDescription: collapseDesc)
+            ?? NSImage(systemSymbolName: collapseFallback, accessibilityDescription: collapseDesc)
+        collapseButton?.isHidden = false
         collapseButton?.toolTip = isCollapsed ? "Expand Cast Controls" : "Collapse Cast Controls"
     }
 
@@ -1515,6 +1795,13 @@ final class CastControlsHUD: NSObject {
         MainActor.assumeIsolated {
             isCollapsed.toggle()
             updateButtonStates()
+            if let p = panel {
+                let targetW = isCollapsed ? Self.collapsedWidth : Self.expandedWidth
+                let newSize = NSSize(width: targetW, height: Self.stripHeight)
+                let newOrigin = NSPoint(x: p.frame.midX - targetW * 0.5, y: p.frame.origin.y)
+                p.setFrame(NSRect(origin: newOrigin, size: newSize), display: true)
+                applyPanelContentSize(newSize)
+            }
             syncToScrcpyWindow()
         }
     }

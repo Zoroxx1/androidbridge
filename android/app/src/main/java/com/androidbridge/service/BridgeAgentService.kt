@@ -145,6 +145,7 @@ class BridgeAgentService : Service() {
     internal val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(6))
     private val mainHandler = Handler(Looper.getMainLooper())
     private val overlayHosts = ConcurrentHashMap<Int, DragOverlayHost>()
+    private val knownDynamicDisplayIds = ConcurrentHashMap.newKeySet<Int>()
     private var displayListener: DisplayManager.DisplayListener? = null
     private var batteryReceiver: android.content.BroadcastReceiver? = null
     @Volatile private var lastBatterySnap: BatteryHandler.Snapshot? = null
@@ -317,51 +318,125 @@ class BridgeAgentService : Service() {
 
     fun reconcileDragOverlays() {
         if (shouldAttachOverlays()) {
-            ensureDragOverlays()
+            ensureDragOverlaysWithRetries()
         } else {
             removeAllDragOverlays()
         }
     }
 
-    fun ensureDragOverlays() {
-        mainHandler.post {
-            if (!shouldAttachOverlays()) {
-                for ((_, host) in overlayHosts) host.detach()
-                overlayHosts.clear()
-                return@post
+    fun ensureDragOverlaysWithRetries() {
+        ensureDragOverlays()
+        for (delayMs in longArrayOf(250L, 800L, 2000L)) {
+            mainHandler.postDelayed({ ensureDragOverlays() }, delayMs)
+        }
+    }
+
+    private fun discoverCandidateDisplays(dm: DisplayManager): List<Display> {
+        val found = LinkedHashMap<Int, Display>()
+        fun record(d: Display?) {
+            if (d != null) {
+                found[d.displayId] = d
             }
-            val canDraw = Settings.canDrawOverlays(this)
+        }
+        try {
+            for (d in dm.displays) record(d)
+        } catch (_: Throwable) {
+        }
+        try {
+            for (d in dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) record(d)
+        } catch (_: Throwable) {
+        }
+        try {
+            for (d in dm.getDisplays("android.hardware.display.category.ALL_INCLUDING_DISABLED")) record(d)
+        } catch (_: Throwable) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val allWin = BridgeAccessibilityService.instance?.windowsOnAllDisplays
+                if (allWin != null) {
+                    for (i in 0 until allWin.size()) {
+                        val did = allWin.keyAt(i)
+                        record(dm.getDisplay(did))
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        for (did in knownDynamicDisplayIds.toList()) {
+            try {
+                record(dm.getDisplay(did))
+            } catch (_: Throwable) {
+            }
+        }
+        for (probeId in 0..32) {
+            if (!found.containsKey(probeId)) {
+                try {
+                    record(dm.getDisplay(probeId))
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return found.values.toList()
+    }
+
+    private fun attachOverlaysOnMainSync(): Boolean {
+        if (!shouldAttachOverlays()) {
+            for ((_, host) in overlayHosts) host.detach()
+            overlayHosts.clear()
+            return false
+        }
+        val canDraw = Settings.canDrawOverlays(this)
+        if (!canDraw) {
             broadcastJson(
                 JsonObject().apply {
                     addProperty("type", "agent_status")
-                    addProperty("canDrawOverlays", canDraw)
+                    addProperty("canDrawOverlays", false)
                 },
             )
-            if (!canDraw) {
-                Log.w(TAG, "DRAG_OVERLAY_MISSING_PERMISSION: canDrawOverlays=false")
-                return@post
+            Log.w(TAG, "DRAG_OVERLAY_MISSING_PERMISSION: canDrawOverlays=false")
+            return false
+        }
+        val dm = getSystemService(DisplayManager::class.java) ?: return false
+        val activeIds = mutableSetOf<Int>()
+        for (display in discoverCandidateDisplays(dm)) {
+            val id = display.displayId
+            activeIds.add(id)
+            val existing = overlayHosts[id]
+            if (existing != null && !existing.isAttached()) {
+                existing.detach()
+                overlayHosts.remove(id)
             }
-            val dm = getSystemService(DisplayManager::class.java) ?: return@post
-            val activeIds = mutableSetOf<Int>()
-            for (display in dm.displays) {
-                val id = display.displayId
-                activeIds.add(id)
-                if (!overlayHosts.containsKey(id)) {
-                    try {
-                        val host = DragOverlayHost(display)
-                        host.attach()
-                        overlayHosts[id] = host
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "Overlay attach skipped on display $id: ${t.message}")
-                    }
+            if (!overlayHosts.containsKey(id)) {
+                try {
+                    val host = DragOverlayHost(display)
+                    host.attach()
+                    overlayHosts[id] = host
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Overlay attach skipped on display $id: ${t.message}")
                 }
             }
-            for ((id, host) in overlayHosts.entries.toList()) {
-                if (!activeIds.contains(id)) {
-                    host.detach()
-                    overlayHosts.remove(id)
-                }
+        }
+        for ((id, host) in overlayHosts.entries.toList()) {
+            if (!activeIds.contains(id)) {
+                host.detach()
+                overlayHosts.remove(id)
             }
+        }
+        val attachedArr = JsonArray()
+        for (id in overlayHosts.keys.sorted()) attachedArr.add(id)
+        broadcastJson(
+            JsonObject().apply {
+                addProperty("type", "agent_status")
+                addProperty("canDrawOverlays", true)
+                add("overlayDisplayIds", attachedArr)
+            },
+        )
+        return overlayHosts.isNotEmpty()
+    }
+
+    fun ensureDragOverlays() {
+        mainHandler.post {
+            attachOverlaysOnMainSync()
         }
     }
 
@@ -375,13 +450,21 @@ class BridgeAgentService : Service() {
     private fun registerDisplayWatcher() {
         val dm = getSystemService(DisplayManager::class.java) ?: return
         val listener = object : DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) { ensureDragOverlays() }
+            override fun onDisplayAdded(displayId: Int) {
+                knownDynamicDisplayIds.add(displayId)
+                Log.i(TAG, "DisplayListener.onDisplayAdded displayId=$displayId")
+                ensureDragOverlaysWithRetries()
+            }
             override fun onDisplayRemoved(displayId: Int) {
+                knownDynamicDisplayIds.remove(displayId)
                 mainHandler.post {
                     overlayHosts.remove(displayId)?.detach()
                 }
             }
-            override fun onDisplayChanged(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                knownDynamicDisplayIds.add(displayId)
+                ensureDragOverlays()
+            }
         }
         displayListener = listener
         dm.registerDisplayListener(listener, mainHandler)
@@ -439,7 +522,13 @@ class BridgeAgentService : Service() {
     }
 
     private inner class DragOverlayHost(private val display: Display) {
-        private val ctx: Context = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        private val ctx: Context = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                createWindowContext(display, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+            } catch (_: Throwable) {
+                createDisplayContext(display).createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             createDisplayContext(display).createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
         } else if (display.displayId == Display.DEFAULT_DISPLAY) {
             this@BridgeAgentService
@@ -538,6 +627,10 @@ class BridgeAgentService : Service() {
             val normY = (centerY / h).coerceIn(0.04, 0.25)
             return 0.5 to normY
         }
+
+        fun isAttached(): Boolean = attached && container.isAttachedToWindow
+
+        fun matchesDrag(dragId: String): Boolean = dragId.isNotEmpty() && activeDragId == dragId
 
         fun attach() {
             if (attached) return
@@ -1082,12 +1175,38 @@ class BridgeAgentService : Service() {
                         releaseDragSession(it)
                     }
                 }
+                "ensure_overlays" -> {
+                    ensureDragOverlaysWithRetries()
+                    sendJson(
+                        JsonObject().apply {
+                            addProperty("type", "overlays_ensured")
+                        },
+                    )
+                }
                 "capture_drag_drop" -> {
                     val dragId = json.get("dragId")?.asString ?: ""
                     val displayId = json.get("displayId")?.asInt ?: Display.DEFAULT_DISPLAY
-                    val host = overlayHosts[displayId] ?: overlayHosts.values.firstOrNull()
-                    if (host != null) {
-                        host.armFullScreenCapture(dragId) {
+                    mainHandler.post {
+                        if (!overlayHosts.containsKey(displayId)) {
+                            attachOverlaysOnMainSync()
+                        }
+                        val targetHost = overlayHosts[displayId]
+                            ?: overlayHosts.values.firstOrNull { it.matchesDrag(dragId) }
+                            ?: overlayHosts.values.firstOrNull()
+                        val dragOwnerHost = overlayHosts.values.firstOrNull { it.matchesDrag(dragId) }
+                        if (dragOwnerHost != null && dragOwnerHost !== targetHost) {
+                            dragOwnerHost.armFullScreenCapture(dragId) {}
+                        }
+                        if (targetHost != null) {
+                            targetHost.armFullScreenCapture(dragId) {
+                                sendJson(
+                                    JsonObject().apply {
+                                        addProperty("type", "capture_armed")
+                                        addProperty("dragId", dragId)
+                                    },
+                                )
+                            }
+                        } else {
                             sendJson(
                                 JsonObject().apply {
                                     addProperty("type", "capture_armed")
@@ -1095,13 +1214,6 @@ class BridgeAgentService : Service() {
                                 },
                             )
                         }
-                    } else {
-                        sendJson(
-                            JsonObject().apply {
-                                addProperty("type", "capture_armed")
-                                addProperty("dragId", dragId)
-                            },
-                        )
                     }
                 }
                 "release_drag" -> {

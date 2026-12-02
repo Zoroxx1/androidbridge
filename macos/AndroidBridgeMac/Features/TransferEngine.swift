@@ -810,10 +810,14 @@ final class TransferEngine: @unchecked Sendable {
                 connection?.send(content: frame, completion: .idempotent)
             }
             sendJSON(["type": "sync_notifications"])
+            sendJSON(["type": "ensure_overlays"])
             let serialSnap = activeSerial
             onConnectionChanged?(true, serialSnap)
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": true, "serial": serialSnap])
+                Task { @MainActor in
+                    ScreenMirrorWindow.shared.adoptExistingScrcpyIfNeeded()
+                }
             }
 
         case "drag_started":
@@ -1395,12 +1399,75 @@ final class TransferEngine: @unchecked Sendable {
         sendJSON(payload)
     }
 
+    func requestEnsureOverlays() {
+        sendJSON(["type": "ensure_overlays"])
+    }
+
     func captureDragDrop(dragId: String, displayId: Int) {
         sendJSON(["type": "capture_drag_drop", "dragId": dragId, "displayId": displayId])
     }
 
     func releaseDrag(dragId: String) {
         sendJSON(["type": "release_drag", "dragId": dragId])
+    }
+
+    /// Injects a short stationary pointer release on the target Android display via ADB so
+    /// DragOverlayHost receives DragEvent.ACTION_DROP even when macOS Accessibility is disabled.
+    func injectAndroidDragRelease(serial: String, displayId: Int, x: Int, y: Int) {
+        let fallbackSerial = currentActiveSerial
+        let rawSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenSerial = rawSerial.isEmpty ? fallbackSerial : rawSerial
+        let adbPath = Self.resolveAdbPath()
+        guard FileManager.default.isExecutableFile(atPath: adbPath) else { return }
+
+        let allowedSerialChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
+        if !chosenSerial.isEmpty, chosenSerial.unicodeScalars.contains(where: { !allowedSerialChars.contains($0) }) {
+            return
+        }
+
+        let clampedX = max(16, min(x, 8192))
+        let clampedY = max(16, min(y, 8192))
+
+        DispatchQueue.global(qos: .userInteractive).async {
+            let adbDir = (adbPath as NSString).deletingLastPathComponent
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+            var args: [String] = []
+            if !chosenSerial.isEmpty {
+                args.append(contentsOf: ["-s", chosenSerial])
+            }
+            args.append("shell")
+            args.append("input")
+            if displayId > 0 {
+                args.append(contentsOf: ["-d", "\(displayId)"])
+            }
+            args.append(contentsOf: [
+                "swipe",
+                "\(clampedX)",
+                "\(clampedY)",
+                "\(clampedX)",
+                "\(clampedY)",
+                "35",
+            ])
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: adbPath)
+            proc.arguments = args
+            proc.environment = env
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
+                    if proc.isRunning { proc.terminate() }
+                }
+                proc.waitUntilExit()
+            } catch {
+                NSLog("AndroidBridge/TransferEngine: injectAndroidDragRelease failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     func setFeature(name: String, enabled: Bool) {

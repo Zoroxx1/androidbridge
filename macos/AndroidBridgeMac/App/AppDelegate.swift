@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ConnectionManager.shared.start()
         TransferEngine.shared.start()
         DragBridgeController.shared.activate()
+        ScreenMirrorWindow.shared.adoptExistingScrcpyIfNeeded()
         WebcamReceiver.shared.installPluginIfNeeded(force: false)
 
         // SEC-04: Register Cmd+Shift+P via Carbon RegisterEventHotKey (no global keyDown logger).
