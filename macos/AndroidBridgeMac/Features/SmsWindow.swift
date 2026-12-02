@@ -193,28 +193,20 @@ final class SmsWindow {
     func show() {
         if window == nil {
             let hosting = NSHostingController(rootView: SmsView())
+            hosting.sizingOptions = [.minSize]
             let newWindow = NSWindow(contentViewController: hosting)
             newWindow.title = "Messages"
-            newWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            newWindow.collectionBehavior = [.fullScreenPrimary]
             newWindow.titlebarAppearsTransparent = true
-            newWindow.setContentSize(NSSize(width: 740, height: 500))
-            newWindow.minSize = NSSize(width: 640, height: 420)
-            newWindow.isReleasedWhenClosed = false
-            newWindow.center()
-            AppVisibilityCoordinator.shared.register(
+            AppVisibilityCoordinator.shared.configureStandardWindow(
                 newWindow,
-                autosaveName: "AndroidBridgeSmsWindow",
-                minSize: NSSize(width: 640, height: 420)
+                autosaveName: "ABSmsWindow",
+                minSize: NSSize(width: 640, height: 460),
+                initialSize: NSSize(width: 820, height: 580)
             )
             window = newWindow
         }
         if let win = window {
-            AppVisibilityCoordinator.shared.present(
-                win,
-                autosaveName: "AndroidBridgeSmsWindow",
-                minSize: NSSize(width: 640, height: 420)
-            )
+            AppVisibilityCoordinator.shared.presentWindow(win)
         }
         if SmsStore.shared.conversations.isEmpty {
             ConnectionManager.shared.send(type: .syncSms)
@@ -274,7 +266,7 @@ struct SmsView: View {
                     .frame(minWidth: 380)
             }
         }
-        .frame(minWidth: 640, minHeight: 420)
+        .frame(minWidth: 640, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
         .abLiquidGlassWindow()
     }
 

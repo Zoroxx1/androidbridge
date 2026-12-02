@@ -77,25 +77,22 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
 
     private init() {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         win.title = "AndroidBridge — Phone Files"
         win.titlebarAppearsTransparent = true
-        win.collectionBehavior = [.fullScreenPrimary]
-        win.minSize = NSSize(width: 680, height: 420)
-        win.isReleasedWhenClosed = false
-        win.center()
 
         super.init(window: win)
         win.delegate = self
         buildUI(in: win)
-        AppVisibilityCoordinator.shared.register(
+        AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
-            autosaveName: "AndroidBridgePhoneFilesWindow",
-            minSize: NSSize(width: 680, height: 420)
+            autosaveName: "ABPhoneFilesWindow",
+            minSize: NSSize(width: 720, height: 480),
+            initialSize: NSSize(width: 980, height: 640)
         )
 
         // FIX-RC2-3: Auto-refresh visible Phone Files window the instant TransferEngine authenticates.
@@ -121,11 +118,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             currentPath = p
         }
         if let win = window {
-            AppVisibilityCoordinator.shared.present(
-                win,
-                autosaveName: "AndroidBridgePhoneFilesWindow",
-                minSize: NSSize(width: 680, height: 420)
-            )
+            AppVisibilityCoordinator.shared.presentWindow(win)
         }
         loadDirectory(currentPath)
     }

@@ -47,33 +47,26 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         BridgeSettingsStore.shared.refreshPermissions()
 
         if let existing = window {
-            AppVisibilityCoordinator.shared.present(
-                existing,
-                autosaveName: "AndroidBridgeSettingsWindow",
-                minSize: NSSize(width: 680, height: 460)
-            )
+            AppVisibilityCoordinator.shared.presentWindow(existing)
             return
         }
 
         let rootView = BridgeSettingsView(nav: navState)
         let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = [.minSize]
         let win = NSWindow(contentViewController: hosting)
         win.title = "AndroidBridge Settings"
-        win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        win.collectionBehavior = [.fullScreenPrimary]
         win.titlebarAppearsTransparent = true
-        win.setContentSize(NSSize(width: 780, height: 540))
-        win.minSize = NSSize(width: 680, height: 460)
-        win.center()
-        win.isReleasedWhenClosed = false
         win.delegate = self
+        AppVisibilityCoordinator.shared.configureStandardWindow(
+            win,
+            autosaveName: "ABSettingsWindow",
+            minSize: NSSize(width: 680, height: 500),
+            initialSize: NSSize(width: 760, height: 580)
+        )
 
         self.window = win
-        AppVisibilityCoordinator.shared.present(
-            win,
-            autosaveName: "AndroidBridgeSettingsWindow",
-            minSize: NSSize(width: 680, height: 460)
-        )
+        AppVisibilityCoordinator.shared.presentWindow(win)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -134,7 +127,7 @@ struct BridgeSettingsView: View {
                 }
             }
         }
-        .frame(minWidth: 680, minHeight: 460)
+        .frame(minWidth: 680, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
     }
 
     @ViewBuilder

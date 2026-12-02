@@ -8,11 +8,14 @@ import SwiftUI
 @MainActor
 final class MenuBarManager: NSObject, ObservableObject {
 
+    static weak var shared: MenuBarManager?
+
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private var cancellables = Set<AnyCancellable>()
 
     func start() {
+        Self.shared = self
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = Self.makeIcon(connected: false)
         item.button?.imagePosition = .imageLeft

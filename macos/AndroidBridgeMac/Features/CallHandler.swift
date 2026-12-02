@@ -511,11 +511,7 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             ConnectionManager.shared.send(type: .syncContacts)
         }
         if let win = panel {
-            AppVisibilityCoordinator.shared.present(
-                win,
-                autosaveName: "AndroidBridgeDialerWindow",
-                minSize: NSSize(width: 340, height: 460)
-            )
+            AppVisibilityCoordinator.shared.presentWindow(win)
         }
     }
 
@@ -544,7 +540,7 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     private func buildPanel() {
-        let initialRect = NSRect(x: 0, y: 0, width: 380, height: 500)
+        let initialRect = NSRect(x: 0, y: 0, width: 430, height: 560)
         let p = NSWindow(
             contentRect: initialRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -553,10 +549,6 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         )
         p.title = "Calls"
         p.titlebarAppearsTransparent = true
-        p.minSize = NSSize(width: 340, height: 460)
-        p.collectionBehavior = [.fullScreenPrimary]
-        p.isReleasedWhenClosed = false
-        p.center()
 
         let tabView = NSTabView(frame: initialRect.insetBy(dx: 8, dy: 8))
         tabView.autoresizingMask = [.width, .height]
@@ -578,10 +570,11 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         tabView.addTabViewItem(keypadTab)
 
         p.contentView = LiquidGlassAppKit.makeWindowBackground(frame: initialRect, contentView: tabView)
-        AppVisibilityCoordinator.shared.register(
+        AppVisibilityCoordinator.shared.configureStandardWindow(
             p,
-            autosaveName: "AndroidBridgeDialerWindow",
-            minSize: NSSize(width: 340, height: 460)
+            autosaveName: "ABCallsWindow",
+            minSize: NSSize(width: 380, height: 480),
+            initialSize: NSSize(width: 430, height: 560)
         )
         panel = p
     }

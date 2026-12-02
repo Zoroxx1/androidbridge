@@ -51,11 +51,7 @@ final class WebcamFeedWindow: NSObject {
         WebcamReceiver.shared.feedLayer = displayLayer
         syncFromReceiver()
         if let win = window {
-            AppVisibilityCoordinator.shared.present(
-                win,
-                autosaveName: "AndroidBridgeWebcamFeedWindow",
-                minSize: NSSize(width: 480, height: 300)
-            )
+            AppVisibilityCoordinator.shared.presentWindow(win)
         }
         showControlsTemporarily()
 
@@ -153,7 +149,7 @@ final class WebcamFeedWindow: NSObject {
         let screenRect = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let w = min(CGFloat(1280), screenRect.width - 40)
         let h = min(CGFloat(720), screenRect.height - 40)
-        let initialRect = NSRect(x: 0, y: 0, width: w, height: h)
+        let initialRect = NSRect(x: 0, y: 0, width: min(w, 800), height: min(h, 520))
 
         let win = NSWindow(
             contentRect: initialRect,
@@ -165,19 +161,15 @@ final class WebcamFeedWindow: NSObject {
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
         win.appearance = NSAppearance(named: .darkAqua)
-        win.level = .normal
         win.backgroundColor = .black
         win.isOpaque = true
         win.hasShadow = true
         win.isMovableByWindowBackground = true
-        win.collectionBehavior = [.fullScreenPrimary]
-        win.isReleasedWhenClosed = false
-        win.minSize = NSSize(width: 480, height: 300)
-        win.center()
-        AppVisibilityCoordinator.shared.register(
+        AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
-            autosaveName: "AndroidBridgeWebcamFeedWindow",
-            minSize: NSSize(width: 480, height: 300)
+            autosaveName: "ABWebcamWindow",
+            minSize: NSSize(width: 480, height: 360),
+            initialSize: initialRect.size
         )
 
         let container = FeedContainerView(frame: NSRect(origin: .zero, size: initialRect.size))

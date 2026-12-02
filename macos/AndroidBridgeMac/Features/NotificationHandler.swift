@@ -452,11 +452,7 @@ final class NotificationsPanel: NSObject {
         }
         NotificationHandler.shared.requestSyncNow()
         if let win = window {
-            AppVisibilityCoordinator.shared.present(
-                win,
-                autosaveName: "AndroidBridgeNotificationsWindow",
-                minSize: NSSize(width: 380, height: 440)
-            )
+            AppVisibilityCoordinator.shared.presentWindow(win)
         }
     }
 
@@ -474,20 +470,17 @@ final class NotificationsPanel: NSObject {
 
     private func buildWindow() {
         let hosting = NSHostingController(rootView: NotificationsCenterView())
+        hosting.sizingOptions = [.minSize]
         let win = NSWindow(contentViewController: hosting)
         win.title = "Notifications"
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = false
-        win.setContentSize(NSSize(width: 440, height: 580))
-        win.minSize = NSSize(width: 380, height: 440)
-        win.collectionBehavior = [.fullScreenPrimary]
-        win.isReleasedWhenClosed = false
-        win.center()
-        AppVisibilityCoordinator.shared.register(
+        AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
-            autosaveName: "AndroidBridgeNotificationsWindow",
-            minSize: NSSize(width: 380, height: 440)
+            autosaveName: "ABNotificationsWindow",
+            minSize: NSSize(width: 420, height: 480),
+            initialSize: NSSize(width: 520, height: 640)
         )
         window = win
     }
@@ -540,7 +533,7 @@ private struct NotificationsCenterView: View {
                 }
             }
             .padding(.top, 8)
-            .frame(minWidth: 380, minHeight: 440)
+            .frame(minWidth: 420, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
             .abLiquidGlassWindow()
         }
     }

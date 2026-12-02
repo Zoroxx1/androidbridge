@@ -269,10 +269,41 @@ final class AppVisibilityCoordinator: NSObject {
         super.init()
     }
 
+    func configureStandardWindow(
+        _ window: NSWindow,
+        autosaveName: String,
+        minSize: NSSize,
+        initialSize: NSSize
+    ) {
+        let keepFullSize = window.styleMask.contains(.fullSizeContentView)
+        var mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        if keepFullSize {
+            mask.insert(.fullSizeContentView)
+        }
+        window.styleMask = mask
+        window.level = .normal
+        window.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
+        window.isReleasedWhenClosed = false
+        window.minSize = minSize
+        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+
+        let hasSavedFrame = UserDefaults.standard.string(forKey: "NSWindow Frame \(autosaveName)") != nil
+        if !hasSavedFrame {
+            window.setContentSize(initialSize)
+            window.center()
+        }
+        window.setFrameAutosaveName(autosaveName)
+        register(window, autosaveName: nil, minSize: minSize)
+    }
+
     func register(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
         window.styleMask.insert([.titled, .closable, .miniaturizable, .resizable])
-        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.level = .normal
+        window.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
         window.isReleasedWhenClosed = false
+        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         if let minSize {
             window.minSize = minSize
         }
@@ -293,17 +324,26 @@ final class AppVisibilityCoordinator: NSObject {
     }
 
     func present(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
+        MenuBarManager.shared?.closePopover()
         register(window, autosaveName: autosaveName, minSize: minSize)
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
-        if window.isMiniaturized {
-            window.deminiaturize(nil)
+        DispatchQueue.main.async {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            window.standardWindowButton(.miniaturizeButton)?.isEnabled = true
+            window.standardWindowButton(.zoomButton)?.isEnabled = true
         }
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        window.standardWindowButton(.miniaturizeButton)?.isEnabled = true
-        window.standardWindowButton(.zoomButton)?.isEnabled = true
+    }
+
+    func presentWindow(_ window: NSWindow) {
+        present(window)
     }
 
     @discardableResult
@@ -311,6 +351,7 @@ final class AppVisibilityCoordinator: NSObject {
         let minimized = managedWindows.allObjects.filter { $0.isMiniaturized }
         guard let target = minimized.first else {
             if let visible = managedWindows.allObjects.first(where: { $0.isVisible }) {
+                NSRunningApplication.current.activate(options: [.activateAllWindows])
                 NSApp.activate(ignoringOtherApps: true)
                 visible.makeKeyAndOrderFront(nil)
                 return true
@@ -321,6 +362,7 @@ final class AppVisibilityCoordinator: NSObject {
             NSApp.setActivationPolicy(.regular)
         }
         target.deminiaturize(nil)
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
         target.makeKeyAndOrderFront(nil)
         return true
@@ -338,8 +380,8 @@ final class AppVisibilityCoordinator: NSObject {
 
     @objc nonisolated private func handleWindowLifecycle(_ notification: Notification) {
         Task { @MainActor in
-            // Delay slightly so `isVisible` / `isMiniaturized` reflect the post-close/minimize state.
-            try? await Task.sleep(nanoseconds: 80_000_000)
+            // 150ms debounce so `isVisible` / `isMiniaturized` settle before policy reconciliation.
+            try? await Task.sleep(nanoseconds: 150_000_000)
             AppVisibilityCoordinator.shared.reconcileActivationPolicy()
         }
     }
