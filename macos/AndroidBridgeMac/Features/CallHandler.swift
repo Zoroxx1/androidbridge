@@ -356,6 +356,53 @@ enum CallHandler {
         startAudio()
     }
 
+    private nonisolated static func installMicTap(
+        on input: AVAudioInputNode,
+        tapFrames: AVAudioFrameCount,
+        inputFormat: AVAudioFormat,
+        targetFormat: AVAudioFormat,
+        converter: AVAudioConverter?
+    ) {
+        input.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { buffer, _ in
+            guard let converter else { return }
+            let ratio = 16_000.0 / inputFormat.sampleRate
+            let outCapacity = max(AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16, 320)
+            guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
+                return
+            }
+            var error: NSError?
+            var consumed = false
+            let status = converter.convert(to: converted, error: &error) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            guard status != .error, converted.frameLength > 0,
+                  let channelData = converted.int16ChannelData else { return }
+            let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
+            let payload = Data(bytes: channelData[0], count: byteCount)
+            Task { @MainActor in
+                guard CallHandler.isAudioActive else { return }
+                ConnectionManager.shared.sendBinary(payload)
+            }
+        }
+    }
+
+    private nonisolated static func schedulePlaybackBuffer(
+        on player: AVAudioPlayerNode,
+        buffer: AVAudioPCMBuffer
+    ) {
+        player.scheduleBuffer(buffer) {
+            Task { @MainActor in
+                CallHandler.queuedPlaybackBuffers = max(CallHandler.queuedPlaybackBuffers - 1, 0)
+            }
+        }
+    }
+
     /// Starts low-latency 16kHz mono 16-bit PCM capture & playback (20ms frames).
     static func startAudio() {
         guard !isAudioActive else { return }
@@ -381,33 +428,13 @@ enum CallHandler {
         // 20ms tap buffer at input sample rate to keep end-to-end latency minimal.
         let tapFrames = max(AVAudioFrameCount(inputFormat.sampleRate * 0.02), 256)
         let converter = AVAudioConverter(from: inputFormat, to: targetFormat)
-        input.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { buffer, _ in
-            guard let converter else { return }
-            let ratio = 16_000.0 / inputFormat.sampleRate
-            let outCapacity = max(AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16, 320)
-            guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
-                return
-            }
-            var error: NSError?
-            var consumed = false
-            let status = converter.convert(to: converted, error: &error) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-            guard status != .error, converted.frameLength > 0,
-                  let channelData = converted.int16ChannelData else { return }
-            let byteCount = Int(converted.frameLength) * MemoryLayout<Int16>.size
-            let payload = Data(bytes: channelData[0], count: byteCount)
-            Task { @MainActor in
-                guard isAudioActive else { return }
-                ConnectionManager.shared.sendBinary(payload)
-            }
-        }
+        Self.installMicTap(
+            on: input,
+            tapFrames: tapFrames,
+            inputFormat: inputFormat,
+            targetFormat: targetFormat,
+            converter: converter
+        )
 
         do {
             try audioEngine.start()
@@ -440,22 +467,18 @@ enum CallHandler {
             memcpy(dst[0], base, Int(frameCount) * MemoryLayout<Int16>.size)
         }
         queuedPlaybackBuffers += 1
-        player.scheduleBuffer(buffer) {
-            Task { @MainActor in
-                queuedPlaybackBuffers = max(queuedPlaybackBuffers - 1, 0)
-            }
-        }
+        Self.schedulePlaybackBuffer(on: player, buffer: buffer)
     }
 
     static func stopAudio() {
         let wasActive = isAudioActive || engine != nil
         isAudioActive = false
         queuedPlaybackBuffers = 0
+        playerNode?.stop()
         if let audioEngine = engine {
             audioEngine.inputNode.removeTap(onBus: 0)
             audioEngine.stop()
         }
-        playerNode?.stop()
         engine = nil
         playerNode = nil
         pcm16Format = nil
