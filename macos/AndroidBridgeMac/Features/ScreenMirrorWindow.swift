@@ -267,7 +267,12 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         requestStartAndShow(dexMode: activeDexMode, hidInputMode: activeHidInputMode)
     }
 
+    private var launchGeneration: UInt64 = 0
+
     func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool? = nil) {
+        launchGeneration &+= 1
+        let currentGen = launchGeneration
+
         var previousPID: pid_t = 0
         if let existing = scrcpyProcess, existing.isRunning {
             previousPID = existing.processIdentifier
@@ -316,7 +321,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             dexMode: dexMode,
             hidInputMode: effectiveHid,
             config: config,
-            previousPID: previousPID
+            previousPID: previousPID,
+            generation: currentGen
         )
     }
 
@@ -327,7 +333,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         dexMode: Bool,
         hidInputMode: Bool,
         config: ScrcpyLaunchConfig,
-        previousPID: pid_t
+        previousPID: pid_t,
+        generation: UInt64
     ) {
         let adbDir = (adbPath as NSString).deletingLastPathComponent
         DispatchQueue.global(qos: .userInitiated).async {
@@ -342,6 +349,14 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     usleep(80_000)
                 }
             }
+            // Terminate any stray scrcpy client processes left over from a rapid restart or previous session.
+            let killLocal = Process()
+            killLocal.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            killLocal.arguments = ["-x", "scrcpy"]
+            killLocal.standardOutput = FileHandle.nullDevice
+            killLocal.standardError = FileHandle.nullDevice
+            try? killLocal.run()
+            killLocal.waitUntilExit()
 
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -401,6 +416,10 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 }
                 return
             }
+
+            // Kill any orphaned scrcpy-server instances on the phone so two encoders / audio captures never run simultaneously.
+            _ = runAdb(["-s", chosenSerial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' 2>/dev/null || true"])
+            usleep(180_000)
 
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: scrcpyPath)
@@ -465,6 +484,11 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 let scrcpyPID = proc.processIdentifier
                 Task { @MainActor in
                     let mgr = ScreenMirrorWindow.shared
+                    guard mgr.launchGeneration == generation else {
+                        // A newer cast launch superseded this one while it was starting; terminate immediately.
+                        if proc.isRunning { proc.terminate() }
+                        return
+                    }
                     mgr.adoptedScrcpyPID = 0
                     mgr.scrcpyProcess = proc
                     mgr.activeCastSerial = chosenSerial
