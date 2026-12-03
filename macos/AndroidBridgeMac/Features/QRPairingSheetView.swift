@@ -82,13 +82,23 @@ final class WirelessAdbAutoConnector {
     private let queue = DispatchQueue(label: "com.androidbridge.adb.autoconnect", qos: .utility)
     private var browser: NWBrowser?
     private var wakeObserver: NSObjectProtocol?
+    private var connObserver: NSObjectProtocol?
     private var lastConnectAttempt: [String: Date] = [:]
 
     private init() {}
 
     func start() {
-        guard browser == nil else { return }
-        startBrowser()
+        if connObserver == nil {
+            connObserver = NotificationCenter.default.addObserver(
+                forName: TransferEngine.connectionStateDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.reconcileBrowserState()
+                }
+            }
+        }
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification,
@@ -96,10 +106,11 @@ final class WirelessAdbAutoConnector {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
-                    self?.restartBrowser()
+                    self?.reconcileBrowserState(forceRestart: true)
                 }
             }
         }
+        reconcileBrowserState()
     }
 
     func stop() {
@@ -109,17 +120,34 @@ final class WirelessAdbAutoConnector {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
         }
+        if let obs = connObserver {
+            NotificationCenter.default.removeObserver(obs)
+            connObserver = nil
+        }
     }
 
-    private func restartBrowser() {
-        browser?.cancel()
-        browser = nil
-        startBrowser()
+    /// Pause mDNS browsing while a device is already connected so zero background discovery
+    /// traffic runs during Mirror/DeX streaming.
+    private func reconcileBrowserState(forceRestart: Bool = false) {
+        if TransferEngine.shared.hasActiveDevice {
+            browser?.cancel()
+            browser = nil
+            return
+        }
+        if forceRestart {
+            browser?.cancel()
+            browser = nil
+        }
+        if browser == nil {
+            startBrowser()
+        }
     }
 
     private func startBrowser() {
+        // Never set includePeerToPeer = true on macOS: Android does not use Apple AWDL,
+        // and enabling AWDL forces periodic 100-250 ms Wi-Fi channel-hop stalls.
         let params = NWParameters.tcp
-        params.includePeerToPeer = true
+        params.includePeerToPeer = false
         let b = NWBrowser(for: .bonjour(type: "_adb-tls-connect._tcp", domain: "local."), using: params)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard !results.isEmpty else { return }
@@ -236,7 +264,7 @@ final class WirelessAdbPairingController: ObservableObject {
 
     private func startPairingBrowser() {
         let params = NWParameters.tcp
-        params.includePeerToPeer = true
+        params.includePeerToPeer = false
         let b = NWBrowser(for: .bonjour(type: "_adb-tls-pairing._tcp", domain: "local."), using: params)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard !results.isEmpty else { return }
@@ -306,7 +334,7 @@ final class WirelessAdbPairingController: ObservableObject {
     private func startConnectBrowserAndConnect(preferredHost: String?) {
         connectBrowser?.cancel()
         let params = NWParameters.tcp
-        params.includePeerToPeer = true
+        params.includePeerToPeer = false
         let b = NWBrowser(for: .bonjour(type: "_adb-tls-connect._tcp", domain: "local."), using: params)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard !results.isEmpty else { return }
