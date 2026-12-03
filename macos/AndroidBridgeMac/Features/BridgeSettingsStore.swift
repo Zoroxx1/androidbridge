@@ -119,6 +119,14 @@ final class BridgeSettingsStore: ObservableObject {
             markCastSettingsDirtyIfActive()
         }
     }
+    @Published var suppressAwdlDuringWirelessCast: Bool {
+        didSet {
+            UserDefaults.standard.set(suppressAwdlDuringWirelessCast, forKey: "settings_suppress_awdl_wireless")
+            if !suppressAwdlDuringWirelessCast {
+                AwdlGuard.shared.stop()
+            }
+        }
+    }
     /// Non-persisted indicator set when Mirror/DeX settings change while a cast session is running.
     @Published var castSettingsDirty: Bool = false
 
@@ -180,6 +188,7 @@ final class BridgeSettingsStore: ObservableObject {
     @Published private(set) var accessibilityGranted: Bool = false
     @Published private(set) var screenCaptureGranted: Bool = false
     @Published private(set) var phoneOverlayGranted: Bool = true
+    @Published private(set) var awdlGuardConfigured: Bool = false
     @Published private(set) var statusBanner: String = ""
 
     private var isBootstrapping = true
@@ -216,6 +225,7 @@ final class BridgeSettingsStore: ObservableObject {
         self.castDefaultHidInput = bool("settings_cast_hid_default", default: false)
         let savedProfile = d.string(forKey: "settings_wireless_stream_profile") ?? "balanced"
         self.wirelessStreamProfile = ["low", "balanced", "smooth"].contains(savedProfile) ? savedProfile : "balanced"
+        self.suppressAwdlDuringWirelessCast = bool("settings_suppress_awdl_wireless", default: true)
 
         self.dragOutEnabled = bool("settings_drag_out_enabled", default: false)
         let dz = d.double(forKey: "settings_drag_dead_zone_px")
@@ -349,6 +359,7 @@ final class BridgeSettingsStore: ObservableObject {
     func refreshPermissions() {
         accessibilityGranted = AXIsProcessTrusted()
         screenCaptureGranted = CGPreflightScreenCaptureAccess()
+        awdlGuardConfigured = AwdlGuard.isConfigured
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
     }
 

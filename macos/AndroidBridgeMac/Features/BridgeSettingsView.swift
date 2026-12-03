@@ -272,6 +272,17 @@ struct BridgeSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
+                    Toggle("Auto-suppress macOS awdl0 during wireless cast", isOn: $settings.suppressAwdlDuringWirelessCast)
+                    HStack(spacing: 6) {
+                        Image(systemName: settings.awdlGuardConfigured ? "checkmark.circle.fill" : "info.circle")
+                            .foregroundStyle(settings.awdlGuardConfigured ? .green : .secondary)
+                        Text(settings.awdlGuardConfigured
+                             ? "AWDL anti-stall guard installed — pauses AirDrop/Handoff radio hops only while casting."
+                             : "One-time setup: run ./tools/setup_awdl_guard.sh in Terminal to enable passwordless awdl0 suppression.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Toggle("Forward phone audio to Mac", isOn: $settings.mirrorAudioForwarding)
                     Toggle("Keep phone awake while casting", isOn: $settings.castStayAwake)
                     Toggle("Turn phone screen off during Mirror Cast (Experimental on Android 17)", isOn: $settings.mirrorTurnScreenOff)

@@ -7,6 +7,71 @@ import Darwin
 import Foundation
 import VideoToolbox
 
+/// Scoped wireless anti-stall guard: suppresses macOS `awdl0` channel-hop sweeps ONLY while
+/// a wireless Mirror/DeX cast is active (requires one-time `./tools/setup_awdl_guard.sh`).
+final class AwdlGuard: @unchecked Sendable {
+    static let shared = AwdlGuard()
+    private static let sudoersPath = "/etc/sudoers.d/androidbridge-awdl"
+
+    static var isConfigured: Bool {
+        FileManager.default.fileExists(atPath: sudoersPath)
+    }
+
+    private let queue = DispatchQueue(label: "com.androidbridge.awdl.guard", qos: .utility)
+    private var timer: DispatchSourceTimer?
+
+    private init() {}
+
+    func start() {
+        queue.async {
+            guard Self.isConfigured else { return }
+            self.stopOnQueue()
+            self.suppressOnce()
+            let t = DispatchSource.makeTimerSource(queue: self.queue)
+            t.schedule(deadline: .now() + 1.5, repeating: 1.5, leeway: .milliseconds(200))
+            t.setEventHandler { [weak self] in
+                self?.suppressOnce()
+            }
+            self.timer = t
+            t.resume()
+            NSLog("AndroidBridge/AwdlGuard: started wireless awdl0 anti-stall guard")
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.stopOnQueue()
+        }
+    }
+
+    private func stopOnQueue() {
+        if let existing = timer {
+            existing.cancel()
+            timer = nil
+            NSLog("AndroidBridge/AwdlGuard: stopped wireless awdl0 anti-stall guard")
+        }
+    }
+
+    private func suppressOnce() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        p.arguments = ["-n", "/sbin/ifconfig", "awdl0", "down"]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+            if p.terminationStatus != 0 {
+                NSLog("AndroidBridge/AwdlGuard: non-interactive sudo returned \(p.terminationStatus); pausing guard")
+                stopOnQueue()
+            }
+        } catch {
+            stopOnQueue()
+        }
+    }
+}
+
 /// Screen mirror — Mac side.
 ///
 /// - Handles `mirror_permission_needed` alert ("Tap 'Start Now' on your phone to begin mirroring.")
@@ -255,6 +320,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         let dexTurnScreenOff: Bool
         let pushTarget: String
         let wirelessStreamProfile: String
+        let suppressAwdl: Bool
     }
 
     var isCastActive: Bool {
@@ -310,7 +376,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             dexDpi: settings.dexDpi,
             dexTurnScreenOff: settings.dexTurnScreenOff,
             pushTarget: pushTarget,
-            wirelessStreamProfile: settings.wirelessStreamProfile
+            wirelessStreamProfile: settings.wirelessStreamProfile,
+            suppressAwdl: settings.suppressAwdlDuringWirelessCast
         )
         settings.castSettingsDirty = false
 
@@ -615,6 +682,11 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 try? stderrHandle?.close()
                 let scrcpyPID = proc.processIdentifier
                 TransferEngine.shared.setScrcpyActive(true)
+                if isWirelessSerial && config.suppressAwdl {
+                    AwdlGuard.shared.start()
+                } else {
+                    AwdlGuard.shared.stop()
+                }
                 Task { @MainActor in
                     let mgr = ScreenMirrorWindow.shared
                     guard mgr.launchGeneration == generation else {
@@ -633,6 +705,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             } catch {
                 try? stderrHandle?.close()
                 TransferEngine.shared.setScrcpyActive(false)
+                AwdlGuard.shared.stop()
                 NSLog("AndroidBridge: scrcpy launch failed: \(error.localizedDescription)")
                 Task { @MainActor in
                     ConnectionManager.shared.setCastActive(false)
@@ -673,6 +746,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             let status = terminated.terminationStatus
             let pid = terminated.processIdentifier
             TransferEngine.shared.setScrcpyActive(false)
+            AwdlGuard.shared.stop()
             if wasDexMode, !serial.isEmpty {
                 // RC-JITTER-3: Clean up global desktop mode flag when DeX closes.
                 DispatchQueue.global(qos: .utility).async {
