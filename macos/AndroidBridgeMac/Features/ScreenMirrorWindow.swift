@@ -243,7 +243,31 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         return (resolvedSerial, dexMode, hidMode)
     }
 
-    func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool = false) {
+    struct ScrcpyLaunchConfig: Sendable {
+        let bitrateMbps: Int
+        let maxFps: Int
+        let stayAwake: Bool
+        let mirrorMaxDimension: Int
+        let audioForwarding: Bool
+        let mirrorTurnScreenOff: Bool
+        let dexResolution: String
+        let dexDpi: Int
+        let dexTurnScreenOff: Bool
+        let pushTarget: String
+    }
+
+    var isCastActive: Bool {
+        if let existing = scrcpyProcess, existing.isRunning { return true }
+        if adoptedScrcpyPID > 0, kill(adoptedScrcpyPID, 0) == 0 { return true }
+        return false
+    }
+
+    func restartActiveCastWithCurrentSettings() {
+        guard isCastActive else { return }
+        requestStartAndShow(dexMode: activeDexMode, hidInputMode: activeHidInputMode)
+    }
+
+    func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool? = nil) {
         if let existing = scrcpyProcess, existing.isRunning {
             existing.terminate()
             scrcpyProcess = nil
@@ -262,6 +286,24 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             return
         }
 
+        let settings = BridgeSettingsStore.shared
+        let effectiveHid = hidInputMode ?? settings.castDefaultHidInput
+        let rawPush = settings.phoneDropFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pushTarget = rawPush.isEmpty ? "/sdcard/Download/AndroidBridge" : rawPush
+        let config = ScrcpyLaunchConfig(
+            bitrateMbps: max(2, min(settings.castBitrateMbps, 32)),
+            maxFps: max(15, min(settings.castMaxFps, 120)),
+            stayAwake: settings.castStayAwake,
+            mirrorMaxDimension: settings.mirrorMaxDimension,
+            audioForwarding: settings.mirrorAudioForwarding,
+            mirrorTurnScreenOff: settings.mirrorTurnScreenOff,
+            dexResolution: settings.dexResolution,
+            dexDpi: settings.dexDpi,
+            dexTurnScreenOff: settings.dexTurnScreenOff,
+            pushTarget: pushTarget
+        )
+        settings.castSettingsDirty = false
+
         let rawHost = ConnectionManager.shared.connectedHost ?? ""
         let phoneIP = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
         Self.launchScrcpyInBackground(
@@ -269,7 +311,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             adbPath: adbPath,
             phoneIP: phoneIP,
             dexMode: dexMode,
-            hidInputMode: hidInputMode
+            hidInputMode: effectiveHid,
+            config: config
         )
     }
 
@@ -278,7 +321,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         adbPath: String,
         phoneIP: String,
         dexMode: Bool,
-        hidInputMode: Bool
+        hidInputMode: Bool,
+        config: ScrcpyLaunchConfig
     ) {
         let adbDir = (adbPath as NSString).deletingLastPathComponent
         DispatchQueue.global(qos: .userInitiated).async {
@@ -351,22 +395,36 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "1"])
             }
 
-            _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", "/sdcard/Download/AndroidBridge"])
+            let cleanPushDir = config.pushTarget.hasSuffix("/") ? String(config.pushTarget.dropLast()) : config.pushTarget
+            let pushTargetArg = cleanPushDir + "/"
+            _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir])
             var args = [
                 "-s", chosenSerial,
                 "--window-title", dexMode ? "AndroidBridge — Desktop (DeX)" : "AndroidBridge — Screen Cast",
-                "--video-bit-rate=8M",
-                "--max-fps=60",
-                "--stay-awake",
+                "--video-bit-rate=\(config.bitrateMbps)M",
+                "--max-fps=\(config.maxFps)",
                 "--mouse-bind=----:++++",
-                "--push-target=/sdcard/Download/AndroidBridge/",
+                "--push-target=\(pushTargetArg)",
             ]
+            if config.stayAwake {
+                args.append("--stay-awake")
+            }
+            if !config.audioForwarding {
+                args.append("--no-audio")
+            }
             if dexMode {
-                args.append(contentsOf: [
-                    "--new-display=1920x1080/240",
-                    "--turn-screen-off",
-                    "--power-off-on-close",
-                ])
+                args.append("--new-display=\(config.dexResolution)/\(config.dexDpi)")
+                if config.dexTurnScreenOff {
+                    args.append("--turn-screen-off")
+                }
+                args.append("--power-off-on-close")
+            } else {
+                if config.mirrorMaxDimension > 0 {
+                    args.append("--max-size=\(config.mirrorMaxDimension)")
+                }
+                if config.mirrorTurnScreenOff {
+                    args.append("--turn-screen-off")
+                }
             }
             if hidInputMode {
                 args.append(contentsOf: ["--mouse=uhid", "--keyboard=uhid"])
@@ -928,12 +986,14 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
 
     private func handleDroppedFinderURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
+        let rawDir = BridgeSettingsStore.shared.phoneDropFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dropDir = rawDir.isEmpty ? "/sdcard/Download/AndroidBridge" : rawDir
         if TransferEngine.shared.hasActiveDevice {
-            flashStatus("Sending \(urls.count) item(s) to /sdcard/Download/AndroidBridge…")
+            flashStatus("Sending \(urls.count) item(s) to \(dropDir)…")
             for url in urls {
                 TransferEngine.shared.push(
                     localURL: url,
-                    toRemoteDir: "/sdcard/Download/AndroidBridge"
+                    toRemoteDir: dropDir
                 ) { [weak self] err in
                     Task { @MainActor in
                         if let err {

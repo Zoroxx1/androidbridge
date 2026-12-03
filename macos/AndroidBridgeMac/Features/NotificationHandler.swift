@@ -291,6 +291,14 @@ final class NotificationHandler: ObservableObject {
         let actions = (json["actions"] as? [String]) ?? []
         let hasReply = (json["has_reply"] as? Bool) ?? actions.contains { $0.localizedCaseInsensitiveContains("reply") }
         let initialSync = (json["initial_sync"] as? Bool) ?? false
+        let settings = BridgeSettingsStore.shared
+
+        // Suppress silenced apps completely on Mac (no banner push and no Notification Center clutter).
+        if settings.isAppMuted(packageName: packageName, appName: app) {
+            UNUserNotificationCenter.current()
+                .removeDeliveredNotifications(withIdentifiers: ["phone-\(id.hashValue)", "phone-\(id)"])
+            return
+        }
 
         if let prevTs = seenKeys[id], prevTs == tsMs,
            let existing = entries.first(where: { $0.id == id }),
@@ -338,21 +346,28 @@ final class NotificationHandler: ObservableObject {
 
         // Hydrated pre-existing notifications populate the window silently without banner storm.
         guard !initialSync else { return }
-        guard BridgeSettingsStore.shared.notificationsEnabled else { return }
+        guard settings.notificationsEnabled else { return }
 
         let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? entry.app : title
-        content.body = body
-        content.subtitle = entry.app
-        if BridgeSettingsStore.shared.notifBannerSound {
+        if settings.notifShowPreview {
+            content.title = title.isEmpty ? entry.app : title
+            content.body = body
+            content.subtitle = entry.app
+        } else {
+            content.title = entry.app
+            content.body = "New notification from \(entry.app)"
+        }
+        if settings.notifBannerSound {
             content.sound = .default
         }
-        content.categoryIdentifier = NotificationRouter.notificationCategoryID
+        if settings.notifShowQuickActions {
+            content.categoryIdentifier = NotificationRouter.notificationCategoryID
+        }
         var info: [String: Any] = ["bridge_id": id]
-        if let otp { info["bridge_otp"] = otp }
+        if settings.notifShowPreview, let otp { info["bridge_otp"] = otp }
         content.userInfo = info
 
-        if let attachment = iconAttachment(base64: iconBase64) {
+        if settings.notifShowPreview, let attachment = iconAttachment(base64: iconBase64) {
             content.attachments = [attachment]
         }
 
@@ -397,6 +412,22 @@ final class NotificationHandler: ObservableObject {
         sendAction(id: id, action: "dismiss")
         UNUserNotificationCenter.current()
             .removeDeliveredNotifications(withIdentifiers: ["phone-\(id.hashValue)", "phone-\(id)"])
+        NotificationsPanel.shared.reloadIfVisible()
+    }
+
+    /// Silences an app on Mac immediately so it stops pushing banners or cluttering Notification Center.
+    func muteApp(for entry: NotificationEntry) {
+        let settings = BridgeSettingsStore.shared
+        settings.muteNotificationApp(packageName: entry.packageName, appName: entry.app)
+        let removed = entries.filter { settings.isAppMuted(packageName: $0.packageName, appName: $0.app) }
+        let bannerIDs = removed.flatMap { ["phone-\($0.id.hashValue)", "phone-\($0.id)"] }
+        if !bannerIDs.isEmpty {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: bannerIDs)
+        }
+        for item in removed {
+            seenKeys.removeValue(forKey: item.id)
+        }
+        entries.removeAll { settings.isAppMuted(packageName: $0.packageName, appName: $0.app) }
         NotificationsPanel.shared.reloadIfVisible()
     }
 
@@ -492,12 +523,14 @@ private final class NotificationsCenterUIState: ObservableObject {
     @Published var replyingID: String?
     @Published var replyDraft: String = ""
     @Published var copiedOTPForID: String?
+    @Published var showMutedPopover: Bool = false
 }
 
 @MainActor
 private struct NotificationsCenterView: View {
     @ObservedObject private var store = NotificationHandler.shared
     @ObservedObject private var connection = ConnectionManager.shared
+    @ObservedObject private var settings = BridgeSettingsStore.shared
     @StateObject private var ui = NotificationsCenterUIState()
 
     private var filteredEntries: [NotificationEntry] {
@@ -553,6 +586,22 @@ private struct NotificationsCenterView: View {
                     .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .accentColor.opacity(0.45))
             }
             Spacer()
+            if !settings.mutedNotificationApps.isEmpty {
+                Button {
+                    ui.showMutedPopover.toggle()
+                } label: {
+                    Label("Muted (\(settings.mutedNotificationApps.count))", systemImage: "bell.slash.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .orange.opacity(0.35), interactive: true)
+                }
+                .buttonStyle(.plain)
+                .help("View or unmute silenced apps")
+                .popover(isPresented: $ui.showMutedPopover, arrowEdge: .bottom) {
+                    mutedAppsPopover
+                }
+            }
             Button {
                 store.requestSyncNow()
             } label: {
@@ -680,6 +729,16 @@ private struct NotificationsCenterView: View {
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.tertiary)
                         Button {
+                            store.muteApp(for: entry)
+                        } label: {
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Silence notifications from \(entry.app) on Mac")
+                        Button {
                             store.dismissFromMac(id: entry.id)
                         } label: {
                             Image(systemName: "xmark")
@@ -733,36 +792,38 @@ private struct NotificationsCenterView: View {
                 }
                 .buttonStyle(.plain)
 
-                if entry.hasReply {
-                    Button {
-                        if ui.replyingID == entry.id {
-                            ui.replyingID = nil
-                        } else {
-                            ui.replyingID = entry.id
-                            ui.replyDraft = ""
+                if settings.notifShowQuickActions {
+                    if entry.hasReply {
+                        Button {
+                            if ui.replyingID == entry.id {
+                                ui.replyingID = nil
+                            } else {
+                                ui.replyingID = entry.id
+                                ui.replyDraft = ""
+                            }
+                        } label: {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
+                                .font(.system(size: 11, weight: .medium))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
                         }
-                    } label: {
-                        Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-                }
 
-                ForEach(entry.actions.filter { !$0.localizedCaseInsensitiveContains("reply") }.prefix(2), id: \.self) { act in
-                    Button {
-                        store.sendAction(id: entry.id, action: act)
-                    } label: {
-                        Text(act)
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(1)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                    ForEach(entry.actions.filter { !$0.localizedCaseInsensitiveContains("reply") }.prefix(2), id: \.self) { act in
+                        Button {
+                            store.sendAction(id: entry.id, action: act)
+                        } label: {
+                            Text(act)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
 
                 Spacer()
@@ -786,6 +847,58 @@ private struct NotificationsCenterView: View {
             }
         }
         .abLiquidGlassCard(cornerRadius: 14, padding: 12)
+    }
+
+    private var mutedAppsPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Silenced Apps")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if settings.mutedNotificationApps.count > 1 {
+                    Button("Unmute All") {
+                        settings.unmuteAllNotificationApps()
+                        store.requestSyncNow()
+                        ui.showMutedPopover = false
+                    }
+                    .controlSize(.small)
+                }
+            }
+            Divider()
+            let muted = settings.sortedMutedNotificationApps
+            if muted.isEmpty {
+                Text("No apps silenced.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(muted, id: \.key) { item in
+                            HStack(spacing: 8) {
+                                Image(systemName: "bell.slash")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                Text(item.name)
+                                    .font(.system(size: 12))
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Unmute") {
+                                    settings.unmuteNotificationApp(key: item.key)
+                                    store.requestSyncNow()
+                                    if settings.mutedNotificationApps.isEmpty {
+                                        ui.showMutedPopover = false
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+        }
+        .padding(12)
+        .frame(width: 260)
     }
 
     private func submitReply(for id: String) {

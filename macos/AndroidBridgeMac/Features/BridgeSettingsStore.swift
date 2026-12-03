@@ -49,23 +49,72 @@ final class BridgeSettingsStore: ObservableObject {
 
     // Mirror & DeX
     @Published var defaultCastMode: String {
-        didSet { UserDefaults.standard.set(defaultCastMode, forKey: "settings_default_cast_mode") }
+        didSet {
+            UserDefaults.standard.set(defaultCastMode, forKey: "settings_default_cast_mode")
+        }
     }
     @Published var castBitrateMbps: Int {
-        didSet { UserDefaults.standard.set(castBitrateMbps, forKey: "settings_cast_bitrate_mbps") }
+        didSet {
+            UserDefaults.standard.set(castBitrateMbps, forKey: "settings_cast_bitrate_mbps")
+            markCastSettingsDirtyIfActive()
+        }
     }
     @Published var castMaxFps: Int {
-        didSet { UserDefaults.standard.set(castMaxFps, forKey: "settings_cast_max_fps") }
+        didSet {
+            UserDefaults.standard.set(castMaxFps, forKey: "settings_cast_max_fps")
+            markCastSettingsDirtyIfActive()
+        }
+    }
+    @Published var mirrorMaxDimension: Int {
+        didSet {
+            UserDefaults.standard.set(mirrorMaxDimension, forKey: "settings_mirror_max_dimension")
+            markCastSettingsDirtyIfActive()
+        }
+    }
+    @Published var mirrorAudioForwarding: Bool {
+        didSet {
+            UserDefaults.standard.set(mirrorAudioForwarding, forKey: "settings_mirror_audio_forwarding")
+            markCastSettingsDirtyIfActive()
+        }
     }
     @Published var castStayAwake: Bool {
-        didSet { UserDefaults.standard.set(castStayAwake, forKey: "settings_cast_stay_awake") }
+        didSet {
+            UserDefaults.standard.set(castStayAwake, forKey: "settings_cast_stay_awake")
+            markCastSettingsDirtyIfActive()
+        }
+    }
+    @Published var mirrorTurnScreenOff: Bool {
+        didSet {
+            UserDefaults.standard.set(mirrorTurnScreenOff, forKey: "settings_mirror_turn_screen_off")
+            markCastSettingsDirtyIfActive()
+        }
+    }
+    @Published var dexResolution: String {
+        didSet {
+            UserDefaults.standard.set(dexResolution, forKey: "settings_dex_resolution")
+            markCastSettingsDirtyIfActive()
+        }
+    }
+    @Published var dexDpi: Int {
+        didSet {
+            UserDefaults.standard.set(dexDpi, forKey: "settings_dex_dpi")
+            markCastSettingsDirtyIfActive()
+        }
     }
     @Published var dexTurnScreenOff: Bool {
-        didSet { UserDefaults.standard.set(dexTurnScreenOff, forKey: "settings_dex_turn_screen_off") }
+        didSet {
+            UserDefaults.standard.set(dexTurnScreenOff, forKey: "settings_dex_turn_screen_off")
+            markCastSettingsDirtyIfActive()
+        }
     }
     @Published var castDefaultHidInput: Bool {
-        didSet { UserDefaults.standard.set(castDefaultHidInput, forKey: "settings_cast_hid_default") }
+        didSet {
+            UserDefaults.standard.set(castDefaultHidInput, forKey: "settings_cast_hid_default")
+            markCastSettingsDirtyIfActive()
+        }
     }
+    /// Non-persisted indicator set when Mirror/DeX settings change while a cast session is running.
+    @Published var castSettingsDirty: Bool = false
 
     // Drag & Drop
     @Published var dragOutEnabled: Bool {
@@ -83,25 +132,35 @@ final class BridgeSettingsStore: ObservableObject {
         }
     }
     @Published var phoneDropFolder: String {
-        didSet { UserDefaults.standard.set(phoneDropFolder, forKey: "settings_phone_drop_folder") }
+        didSet {
+            UserDefaults.standard.set(phoneDropFolder, forKey: "settings_phone_drop_folder")
+            markCastSettingsDirtyIfActive()
+        }
     }
 
     // Clipboard
-    @Published var clipboardPrivacyShield: Bool = true
+    @Published var clipboardPrivacyShield: Bool {
+        didSet { UserDefaults.standard.set(clipboardPrivacyShield, forKey: "settings_clipboard_privacy_shield") }
+    }
     @Published var clipboardSyncImages: Bool {
         didSet { UserDefaults.standard.set(clipboardSyncImages, forKey: "settings_clipboard_sync_images") }
     }
+    @Published var clipboardAutoClearSeconds: Int {
+        didSet { UserDefaults.standard.set(clipboardAutoClearSeconds, forKey: "settings_clipboard_auto_clear_seconds") }
+    }
 
     // Notifications
+    @Published var notifShowPreview: Bool {
+        didSet { UserDefaults.standard.set(notifShowPreview, forKey: "settings_notif_show_preview") }
+    }
     @Published var notifShowQuickActions: Bool {
         didSet { UserDefaults.standard.set(notifShowQuickActions, forKey: "settings_notif_quick_actions") }
-    }
-    @Published var notifMuteDuringFocus: Bool {
-        didSet { UserDefaults.standard.set(notifMuteDuringFocus, forKey: "settings_notif_mute_focus") }
     }
     @Published var notifBannerSound: Bool {
         didSet { UserDefaults.standard.set(notifBannerSound, forKey: "settings_notif_banner_sound") }
     }
+    @Published private(set) var mutedNotificationApps: Set<String> = []
+    @Published private(set) var mutedAppDisplayNames: [String: String] = [:]
 
     // Shortcuts
     @Published var phoneFilesHotKeyEnabled: Bool {
@@ -139,19 +198,32 @@ final class BridgeSettingsStore: ObservableObject {
         self.castBitrateMbps = br > 0 ? br : 8
         let fps = d.integer(forKey: "settings_cast_max_fps")
         self.castMaxFps = fps > 0 ? fps : 60
+        self.mirrorMaxDimension = d.integer(forKey: "settings_mirror_max_dimension")
+        self.mirrorAudioForwarding = bool("settings_mirror_audio_forwarding", default: true)
         self.castStayAwake = bool("settings_cast_stay_awake", default: true)
+        self.mirrorTurnScreenOff = bool("settings_mirror_turn_screen_off", default: false)
+        let savedDexRes = d.string(forKey: "settings_dex_resolution") ?? "1920x1080"
+        self.dexResolution = ["1920x1080", "2560x1440", "2560x1600"].contains(savedDexRes) ? savedDexRes : "1920x1080"
+        let savedDexDpi = d.integer(forKey: "settings_dex_dpi")
+        self.dexDpi = [160, 200, 240].contains(savedDexDpi) ? savedDexDpi : 200
         self.dexTurnScreenOff = bool("settings_dex_turn_screen_off", default: true)
         self.castDefaultHidInput = bool("settings_cast_hid_default", default: false)
 
-        self.dragOutEnabled = bool("settings_drag_out_enabled", default: true)
+        self.dragOutEnabled = bool("settings_drag_out_enabled", default: false)
         let dz = d.double(forKey: "settings_drag_dead_zone_px")
         self.dragDeadZonePx = dz >= 6 ? dz : 12.0
         self.phoneDropFolder = d.string(forKey: "settings_phone_drop_folder") ?? "/sdcard/Download/AndroidBridge"
 
+        self.clipboardPrivacyShield = bool("settings_clipboard_privacy_shield", default: true)
         self.clipboardSyncImages = bool("settings_clipboard_sync_images", default: true)
+        self.clipboardAutoClearSeconds = d.integer(forKey: "settings_clipboard_auto_clear_seconds")
+
+        self.notifShowPreview = bool("settings_notif_show_preview", default: true)
         self.notifShowQuickActions = bool("settings_notif_quick_actions", default: true)
-        self.notifMuteDuringFocus = bool("settings_notif_mute_focus", default: false)
         self.notifBannerSound = bool("settings_notif_banner_sound", default: true)
+        let savedMuted = d.stringArray(forKey: "settings_notif_muted_apps") ?? []
+        self.mutedNotificationApps = Set(savedMuted)
+        self.mutedAppDisplayNames = (d.dictionary(forKey: "settings_notif_muted_app_names") as? [String: String]) ?? [:]
         self.phoneFilesHotKeyEnabled = bool("settings_hotkey_phone_files", default: true)
 
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
@@ -170,6 +242,63 @@ final class BridgeSettingsStore: ObservableObject {
             Task { @MainActor in
                 self?.refreshPermissions()
             }
+        }
+    }
+
+    static func notificationAppKey(packageName: String, appName: String) -> String {
+        let pkg = packageName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !pkg.isEmpty { return pkg }
+        return appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func isAppMuted(packageName: String, appName: String) -> Bool {
+        let pkgKey = packageName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !pkgKey.isEmpty, mutedNotificationApps.contains(pkgKey) { return true }
+        let appKey = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !appKey.isEmpty, mutedNotificationApps.contains(appKey) { return true }
+        return false
+    }
+
+    func muteNotificationApp(packageName: String, appName: String) {
+        let key = Self.notificationAppKey(packageName: packageName, appName: appName)
+        guard !key.isEmpty else { return }
+        let display = appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? key : appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        mutedNotificationApps.insert(key)
+        mutedAppDisplayNames[key] = display
+        persistMutedApps()
+        statusBanner = "Silenced notifications from \(display)"
+    }
+
+    func unmuteNotificationApp(key: String) {
+        let display = mutedAppDisplayNames[key] ?? key
+        mutedNotificationApps.remove(key)
+        mutedAppDisplayNames.removeValue(forKey: key)
+        persistMutedApps()
+        statusBanner = "Unmuted notifications from \(display)"
+    }
+
+    func unmuteAllNotificationApps() {
+        mutedNotificationApps.removeAll()
+        mutedAppDisplayNames.removeAll()
+        persistMutedApps()
+        statusBanner = "Unmuted all apps"
+    }
+
+    var sortedMutedNotificationApps: [(key: String, name: String)] {
+        mutedNotificationApps
+            .map { key in (key: key, name: mutedAppDisplayNames[key] ?? key) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private func persistMutedApps() {
+        UserDefaults.standard.set(Array(mutedNotificationApps).sorted(), forKey: "settings_notif_muted_apps")
+        UserDefaults.standard.set(mutedAppDisplayNames, forKey: "settings_notif_muted_app_names")
+    }
+
+    private func markCastSettingsDirtyIfActive() {
+        guard !isBootstrapping else { return }
+        if ScreenMirrorWindow.shared.isCastActive {
+            castSettingsDirty = true
         }
     }
 

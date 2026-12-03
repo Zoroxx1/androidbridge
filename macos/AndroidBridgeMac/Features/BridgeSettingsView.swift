@@ -211,7 +211,29 @@ struct BridgeSettingsView: View {
     // MARK: 3. Mirror & DeX
     private var mirrorDexTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            GroupBox("Cast Defaults") {
+            if ScreenMirrorWindow.shared.isCastActive && settings.castSettingsDirty {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Cast settings updated")
+                            .font(.callout.weight(.semibold))
+                        Text("Restart the active Mirror / DeX stream to apply the new flags.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Apply & Restart Active Stream") {
+                        ScreenMirrorWindow.shared.restartActiveCastWithCurrentSettings()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .abLiquidGlass(cornerRadius: 10, tint: .accentColor.opacity(0.18))
+            }
+
+            GroupBox("Stream Quality & Input") {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("Default mode", selection: $settings.defaultCastMode) {
                         Text("Mirror Cast").tag("mirror")
@@ -225,15 +247,46 @@ struct BridgeSettingsView: View {
                         Text("12 Mbps (High)").tag(12)
                         Text("16 Mbps (Sharpest)").tag(16)
                     }
+                    Text("Higher bit rates look sharper over USB or 5 GHz Wi-Fi; lower values reduce stutter on busy networks.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
                     Picker("Max frame rate", selection: $settings.castMaxFps) {
                         Text("30 fps").tag(30)
                         Text("60 fps").tag(60)
                     }
 
+                    Picker("Mirror max resolution", selection: $settings.mirrorMaxDimension) {
+                        Text("Native (Full)").tag(0)
+                        Text("1920 px").tag(1920)
+                        Text("1600 px").tag(1600)
+                        Text("1280 px").tag(1280)
+                    }
+
+                    Toggle("Forward phone audio to Mac", isOn: $settings.mirrorAudioForwarding)
                     Toggle("Keep phone awake while casting", isOn: $settings.castStayAwake)
-                    Toggle("Turn phone screen off in DeX mode", isOn: $settings.dexTurnScreenOff)
+                    Toggle("Turn phone screen off during Mirror Cast", isOn: $settings.mirrorTurnScreenOff)
                     Toggle("Use hardware UHID mouse & keyboard by default", isOn: $settings.castDefaultHidInput)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            GroupBox("Samsung DeX Display") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("DeX resolution", selection: $settings.dexResolution) {
+                        Text("1920×1080 (Full HD)").tag("1920x1080")
+                        Text("2560×1440 (QHD)").tag("2560x1440")
+                        Text("2560×1600 (MacBook 16:10)").tag("2560x1600")
+                    }
+
+                    Picker("DeX display density (DPI)", selection: $settings.dexDpi) {
+                        Text("160 dpi (More space)").tag(160)
+                        Text("200 dpi (Balanced)").tag(200)
+                        Text("240 dpi (Larger UI)").tag(240)
+                    }
+
+                    Toggle("Turn phone screen off in DeX mode", isOn: $settings.dexTurnScreenOff)
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -305,13 +358,20 @@ struct BridgeSettingsView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Enable two-way clipboard sync", isOn: $settings.clipboardEnabled)
                     Toggle("Sync copied images", isOn: $settings.clipboardSyncImages)
-                    HStack(spacing: 8) {
-                        Image(systemName: "lock.fill")
-                            .foregroundStyle(.green)
-                        Text("Password-manager privacy shield is always active (ConcealedType on macOS, EXTRA_IS_SENSITIVE on Android).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    Toggle("Password-manager privacy shield", isOn: $settings.clipboardPrivacyShield)
+                    Text("Skips concealed and transient pasteboard items from 1Password, Bitwarden, Keychain, and other password managers.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Picker("Auto-clear synced phone clipboard", selection: $settings.clipboardAutoClearSeconds) {
+                        Text("Off").tag(0)
+                        Text("After 30 seconds").tag(30)
+                        Text("After 60 seconds").tag(60)
+                        Text("After 2 minutes").tag(120)
                     }
+                    Text("Clears items received from your phone automatically if nothing newer has been copied on your Mac.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -325,12 +385,52 @@ struct BridgeSettingsView: View {
             GroupBox("Notification Mirroring") {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Mirror Android notifications on Mac", isOn: $settings.notificationsEnabled)
+                    Toggle("Show message preview in macOS banners", isOn: $settings.notifShowPreview)
                     Toggle("Show quick reply & action buttons", isOn: $settings.notifShowQuickActions)
-                    Toggle("Mute mirrored alerts during macOS Focus", isOn: $settings.notifMuteDuringFocus)
+                    Toggle("Play sound for mirrored banners", isOn: $settings.notifBannerSound)
                     HStack {
                         Spacer()
                         Button("Open macOS Notification Settings") {
                             settings.openNotificationsSettings()
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            GroupBox("Silenced Apps") {
+                VStack(alignment: .leading, spacing: 8) {
+                    let muted = settings.sortedMutedNotificationApps
+                    if muted.isEmpty {
+                        Text("No silenced apps. Click the bell-slash button on any card in the Notifications window to stop that app from pushing notifications to your Mac.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(muted, id: \.key) { item in
+                            HStack {
+                                Image(systemName: "bell.slash.fill")
+                                    .foregroundStyle(.secondary)
+                                Text(item.name)
+                                    .font(.callout)
+                                Spacer()
+                                Button("Unmute") {
+                                    settings.unmuteNotificationApp(key: item.key)
+                                    NotificationHandler.shared.requestSyncNow()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        if muted.count > 1 {
+                            Divider()
+                            HStack {
+                                Spacer()
+                                Button("Unmute All") {
+                                    settings.unmuteAllNotificationApps()
+                                    NotificationHandler.shared.requestSyncNow()
+                                }
+                                .controlSize(.small)
+                            }
                         }
                     }
                 }

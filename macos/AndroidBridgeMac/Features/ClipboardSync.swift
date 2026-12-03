@@ -33,6 +33,7 @@ final class ClipboardSync {
     private var stateCancellable: AnyCancellable?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var defaultsObserver: NSObjectProtocol?
+    private var autoClearWorkItem: DispatchWorkItem?
 
     /// Timestamp of the last frame we produced or consumed.
     private var lastTouchedAt: TimeInterval = 0
@@ -91,6 +92,8 @@ final class ClipboardSync {
     func stop() {
         started = false
         stopTimer()
+        autoClearWorkItem?.cancel()
+        autoClearWorkItem = nil
         stateCancellable?.cancel()
         stateCancellable = nil
         let wsCenter = NSWorkspace.shared.notificationCenter
@@ -153,15 +156,18 @@ final class ClipboardSync {
         // Inside the echo window this change came from the phone: do not send it back.
         if Date().timeIntervalSince1970 - lastTouchedAt < echoWindow { return }
 
+        let settings = BridgeSettingsStore.shared
+
         // SEC-03 / FIX-RC2-9: Check concealed/transient pasteboard markers BEFORE reading any bytes.
-        if let types = pasteboard.types, !Self.concealedTypes.isDisjoint(with: types) {
+        if settings.clipboardPrivacyShield,
+           let types = pasteboard.types, !Self.concealedTypes.isDisjoint(with: types) {
             NSLog("AndroidBridge/ClipboardSync: SEC-03 Password Shield skipped concealed pasteboard item")
             ConnectionManager.shared.recordActivity("🛡 Password Shield: skipped sensitive clipboard item")
             return
         }
 
         // Images first: a copied screenshot is the common case worth getting right.
-        if let pngData = normalizedImagePNGData() {
+        if settings.clipboardSyncImages, let pngData = normalizedImagePNGData() {
             let base64 = pngData.base64EncodedString()
             lastTouchedAt = Date().timeIntervalSince1970
             ConnectionManager.shared.send(
@@ -250,23 +256,45 @@ final class ClipboardSync {
         let content = Packet.string(json, "content")
         guard !content.isEmpty else { return }
 
-        // Mark it ours so the poll above does not bounce it straight back.
-        lastTouchedAt = Date().timeIntervalSince1970
-
-        pasteboard.clearContents()
-
+        let settings = BridgeSettingsStore.shared
         if content.hasPrefix("base64:") {
+            guard settings.clipboardSyncImages else { return }
             let encoded = String(content.dropFirst("base64:".count))
             guard let data = Data(base64Encoded: encoded) else { return }
             if let image = NSImage(data: data) {
+                lastTouchedAt = Date().timeIntervalSince1970
+                pasteboard.clearContents()
                 pasteboard.writeObjects([image])
                 lastChangeCount = pasteboard.changeCount
+                scheduleAutoClearIfNeeded(expectedChangeCount: lastChangeCount)
                 return
             }
             // Not a decodable image — fall through and treat it as text.
         }
 
+        // Mark it ours so the poll above does not bounce it straight back.
+        lastTouchedAt = Date().timeIntervalSince1970
+        pasteboard.clearContents()
         pasteboard.setString(content, forType: .string)
         lastChangeCount = pasteboard.changeCount
+        scheduleAutoClearIfNeeded(expectedChangeCount: lastChangeCount)
+    }
+
+    private func scheduleAutoClearIfNeeded(expectedChangeCount: Int) {
+        autoClearWorkItem?.cancel()
+        autoClearWorkItem = nil
+        let delay = BridgeSettingsStore.shared.clipboardAutoClearSeconds
+        guard delay > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                guard self.pasteboard.changeCount == expectedChangeCount else { return }
+                self.lastTouchedAt = Date().timeIntervalSince1970
+                self.pasteboard.clearContents()
+                self.lastChangeCount = self.pasteboard.changeCount
+            }
+        }
+        autoClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
     }
 }
