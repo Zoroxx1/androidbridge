@@ -169,6 +169,7 @@ final class DragBridgeController: NSObject {
         scrcpyPID: pid_t,
         active: Bool
     ) {
+        let serialChanged = (self.serial != serial) && !serial.isEmpty
         self.serial = serial
         self.isDexMode = dexMode
         self.scrcpyPID = scrcpyPID
@@ -193,7 +194,9 @@ final class DragBridgeController: NSObject {
             return
         }
 
-        TransferEngine.shared.updatePreferredSerial(serial)
+        if serialChanged {
+            TransferEngine.shared.updatePreferredSerial(serial)
+        }
         ensureMonitors()
         ensureEventTap()
         setEventTapEnabled(active)
@@ -406,7 +409,9 @@ final class DragBridgeController: NSObject {
     }
 
     private func ensureMonitors() {
-        if dragMonitor == nil {
+        // Only install high-frequency leftMouseDragged monitor when legacy edge-drag is enabled;
+        // avoids spawning 60-120 MainActor Tasks/sec during normal Mirror/DeX scrolling and UI use.
+        if isEnabled, dragMonitor == nil {
             dragMonitor = Self.installGlobalMouseMonitor()
         }
         if rightClickMonitor == nil {

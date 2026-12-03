@@ -513,12 +513,26 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
 
             let cleanPushDir = config.pushTarget.hasSuffix("/") ? String(config.pushTarget.dropLast()) : config.pushTarget
             let pushTargetArg = cleanPushDir + "/"
-            _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir])
-
             let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
-            // Clamp wireless bitrate ceiling to 8M (scrcpy native default, matching Round 3 e0eaa9c
-            // and saving 23 B on Android app_process cmdline) while honoring 4M low-bandwidth overrides.
-            let effectiveBitrateMbps: Int = isWirelessSerial ? min(config.bitrateMbps, 8) : config.bitrateMbps
+            if isWirelessSerial {
+                // Single-round-trip preflight: create drop folder + silence background Wi-Fi/BLE/Nearby scans
+                // that hijack the phone's Wi-Fi chip for 4-5 s during hotspot streaming.
+                _ = runAdb([
+                    "-s", chosenSerial, "shell",
+                    "mkdir -p '\(cleanPushDir)' && settings put global wifi_scan_always_enabled 0; settings put global ble_scan_always_enabled 0; settings put system nearby_scanning_enabled 0"
+                ], timeoutSec: 3.0)
+            } else {
+                _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir], timeoutSec: 3.0)
+            }
+
+            // Match proven smooth wireless scrcpy headroom (4M Mirror / 5M DeX at default 8M setting;
+            // cap wireless ceiling at 6M so high USB bitrates never congest hotspot Wi-Fi).
+            let effectiveBitrateMbps: Int
+            if isWirelessSerial {
+                effectiveBitrateMbps = (config.bitrateMbps == 8) ? (dexMode ? 5 : 4) : min(config.bitrateMbps, 6)
+            } else {
+                effectiveBitrateMbps = config.bitrateMbps
+            }
 
             var args = [
                 "-s", chosenSerial,
@@ -1743,13 +1757,13 @@ final class CastControlsHUD: NSObject {
     }
 
     /// Event-driven AXObserver (.commonModes) + workspace Space/App observers + low-frequency 1.5s
-    /// safety-net timer when AXObserver is active (0% idle CPU impact; 0.10s fallback in Zero-AX mode).
+    /// safety-net timer when AXObserver is active (0.50s lightweight fallback in Zero-AX mode).
     private func startObservingScrcpy() {
         stopObservingScrcpy()
         guard scrcpyPID > 0 else { return }
 
         attachAXObserverIfPossible()
-        scheduleFallbackTimer(interval: axObserver != nil ? 1.5 : 0.10)
+        scheduleFallbackTimer(interval: axObserver != nil ? 1.5 : 0.50)
         workspaceObservers = Self.installWorkspaceObservers()
     }
 
