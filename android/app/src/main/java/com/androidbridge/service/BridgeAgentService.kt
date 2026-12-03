@@ -1304,22 +1304,55 @@ class BridgeAgentService : Service() {
                     val normY = json.get("normY")?.asFloat ?: 0.5f
                     val dexMode = json.get("dexMode")?.asBoolean ?: false
                     val action = json.get("action")?.asString ?: "send"
+
+                    val resolvedFiles = LinkedHashMap<String, File>()
+                    if (action == "send") {
+                        val checkedGroups = BridgeAccessibilityService.findCheckedItemLabelGroups(dexMode)
+                        for (group in checkedGroups) {
+                            val f = resolveLabelsToLocalFile(group)
+                            if (f != null && f.exists()) {
+                                resolvedFiles[f.canonicalPath] = f
+                            }
+                        }
+                    }
+
                     val labels = BridgeAccessibilityService.findFileLabelsAtPoint(normX, normY, dexMode)
-                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action labels=$labels")
-                    val resolved = resolveLabelsToLocalFile(labels)
-                    if (resolved != null && resolved.exists()) {
-                        val parentDir = if (resolved.isDirectory) resolved.canonicalPath else (resolved.parentFile?.canonicalPath ?: "/sdcard")
+                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action checked=${resolvedFiles.size} labels=$labels")
+                    if (resolvedFiles.isEmpty()) {
+                        val single = resolveLabelsToLocalFile(labels)
+                        if (single != null && single.exists()) {
+                            resolvedFiles[single.canonicalPath] = single
+                        }
+                    }
+
+                    val fileList = resolvedFiles.values.toList()
+                    if (fileList.isNotEmpty()) {
+                        val first = fileList.first()
+                        val parentDir = if (first.isDirectory) first.canonicalPath else (first.parentFile?.canonicalPath ?: "/sdcard")
+                        val itemsArr = JsonArray()
+                        for (f in fileList) {
+                            itemsArr.add(
+                                JsonObject().apply {
+                                    addProperty("path", f.canonicalPath)
+                                    addProperty("name", f.name)
+                                    addProperty("size", if (f.isFile) f.length() else 0L)
+                                    addProperty("isDir", f.isDirectory)
+                                    addProperty("mime", guessMime(f))
+                                },
+                            )
+                        }
                         sendJson(
                             JsonObject().apply {
                                 addProperty("type", if (action == "send") "resolved_file_send" else "locate_file_result")
                                 addProperty("found", true)
                                 addProperty("action", action)
-                                addProperty("path", resolved.canonicalPath)
+                                addProperty("path", first.canonicalPath)
                                 addProperty("parentDir", parentDir)
-                                addProperty("name", resolved.name)
-                                addProperty("size", if (resolved.isFile) resolved.length() else 0L)
-                                addProperty("isDir", resolved.isDirectory)
-                                addProperty("mime", guessMime(resolved))
+                                addProperty("name", first.name)
+                                addProperty("size", if (first.isFile) first.length() else 0L)
+                                addProperty("isDir", first.isDirectory)
+                                addProperty("mime", guessMime(first))
+                                add("items", itemsArr)
                             },
                         )
                     } else {

@@ -901,18 +901,37 @@ final class TransferEngine: @unchecked Sendable {
 
         case "resolved_file_send":
             let found = (json["found"] as? Bool) ?? false
-            let path = json["path"] as? String ?? ""
-            let name = json["name"] as? String ?? "file"
-            let size = (json["size"] as? NSNumber)?.int64Value ?? 0
-            let isDir = (json["isDir"] as? Bool) ?? false
             let reason = json["reason"] as? String ?? ""
+            var resolvedItems: [AgentFileItem] = []
+            if let rawItems = json["items"] as? [[String: Any]], !rawItems.isEmpty {
+                resolvedItems = rawItems.compactMap { item in
+                    guard let p = item["path"] as? String, !p.isEmpty else { return nil }
+                    return AgentFileItem(
+                        name: item["name"] as? String ?? URL(fileURLWithPath: p).lastPathComponent,
+                        path: p,
+                        isDir: (item["isDir"] as? Bool) ?? false,
+                        size: (item["size"] as? NSNumber)?.int64Value ?? 0,
+                        mtime: 0,
+                        mime: item["mime"] as? String ?? "application/octet-stream"
+                    )
+                }
+            } else if let path = json["path"] as? String, !path.isEmpty {
+                resolvedItems = [
+                    AgentFileItem(
+                        name: json["name"] as? String ?? "file",
+                        path: path,
+                        isDir: (json["isDir"] as? Bool) ?? false,
+                        size: (json["size"] as? NSNumber)?.int64Value ?? 0,
+                        mtime: 0,
+                        mime: json["mime"] as? String ?? "application/octet-stream"
+                    )
+                ]
+            }
+            let itemsSnap = resolvedItems
             Task { @MainActor in
-                DragBridgeController.shared.handleResolvedFileSend(
+                DragBridgeController.shared.handleResolvedFilesSend(
                     found: found,
-                    path: path,
-                    name: name,
-                    size: size,
-                    isDir: isDir,
+                    items: itemsSnap,
                     reason: reason
                 )
             }

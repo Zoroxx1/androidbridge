@@ -63,6 +63,11 @@ class BridgeAccessibilityService : AccessibilityService() {
             val service = instance ?: return emptyList()
             return service.inspectFileLabelsAtPoint(normX, normY, dexMode)
         }
+
+        fun findCheckedItemLabelGroups(dexMode: Boolean): List<List<String>> {
+            val service = instance ?: return emptyList()
+            return service.inspectCheckedItemLabelGroups(dexMode)
+        }
     }
 
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
@@ -461,6 +466,119 @@ class BridgeAccessibilityService : AccessibilityService() {
         }
 
         return hits.sortedBy { it.first }.map { it.second }.distinct()
+    }
+
+    /** Finds all multi-selected (checked/selected) file tiles on screen and returns one label list per item. */
+    private fun inspectCheckedItemLabelGroups(dexMode: Boolean): List<List<String>> {
+        if (BridgeAgentService.instance == null && !isMirrorInputAuthorized()) return emptyList()
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        var displayW = resources.displayMetrics.widthPixels
+        var displayH = resources.displayMetrics.heightPixels
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val allDisplays = windowsOnAllDisplays
+                val dm = getSystemService(android.hardware.display.DisplayManager::class.java)
+                var chosenDisplayId = android.view.Display.DEFAULT_DISPLAY
+                if (dexMode) {
+                    for (i in 0 until allDisplays.size()) {
+                        val did = allDisplays.keyAt(i)
+                        if (did != android.view.Display.DEFAULT_DISPLAY) {
+                            chosenDisplayId = did
+                        }
+                    }
+                }
+                dm?.getDisplay(chosenDisplayId)?.let { disp ->
+                    val outMetrics = android.util.DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    disp.getRealMetrics(outMetrics)
+                    if (outMetrics.widthPixels > 0 && outMetrics.heightPixels > 0) {
+                        displayW = outMetrics.widthPixels
+                        displayH = outMetrics.heightPixels
+                    }
+                }
+                allDisplays.get(chosenDisplayId)?.forEach { win ->
+                    win.root?.let { roots.add(it) }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (roots.isEmpty()) {
+            rootInActiveWindow?.let { roots.add(it) }
+        }
+        if (roots.isEmpty()) return emptyList()
+
+        val groupsByRect = LinkedHashMap<String, LinkedHashSet<String>>()
+
+        fun collectLabels(node: AccessibilityNodeInfo, out: LinkedHashSet<String>, depth: Int) {
+            if (depth > 4 || node.isPassword) return
+            node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let { out.add(it) }
+            node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let { out.add(it) }
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                collectLabels(c, out, depth + 1)
+                @Suppress("DEPRECATION")
+                c.recycle()
+            }
+        }
+
+        fun walk(node: AccessibilityNodeInfo) {
+            if (node.isPassword) return
+            val isMarked = (node.isCheckable && node.isChecked) || node.isSelected
+            if (isMarked) {
+                // Walk up 1-3 levels to find the enclosing file tile/row container.
+                var container: AccessibilityNodeInfo? = node
+                var bestTile: AccessibilityNodeInfo = node
+                var hops = 0
+                while (hops < 3) {
+                    val parent = container?.parent ?: break
+                    val pr = Rect()
+                    parent.getBoundsInScreen(pr)
+                    val fitsTile = pr.width() in 80..(displayW * 0.96).toInt() && pr.height() in 60..(displayH * 0.38).toInt()
+                    if (fitsTile) {
+                        if (bestTile !== node) {
+                            @Suppress("DEPRECATION")
+                            bestTile.recycle()
+                        }
+                        bestTile = parent
+                        container = parent
+                    } else {
+                        @Suppress("DEPRECATION")
+                        parent.recycle()
+                        break
+                    }
+                    hops++
+                }
+                val tileRect = Rect()
+                bestTile.getBoundsInScreen(tileRect)
+                // Ignore top action-bar 'Select all' checkboxes or category filter tabs near the top.
+                if (tileRect.top > (displayH * 0.10).toInt() && tileRect.width() >= 80 && tileRect.height() >= 60) {
+                    val key = "${tileRect.left},${tileRect.top},${tileRect.right},${tileRect.bottom}"
+                    val bucket = groupsByRect.getOrPut(key) { LinkedHashSet() }
+                    collectLabels(bestTile, bucket, 0)
+                }
+                if (bestTile !== node) {
+                    @Suppress("DEPRECATION")
+                    bestTile.recycle()
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)
+                @Suppress("DEPRECATION")
+                child.recycle()
+            }
+        }
+
+        for (root in roots) {
+            try {
+                walk(root)
+            } finally {
+                @Suppress("DEPRECATION")
+                root.recycle()
+            }
+        }
+        return groupsByRect.values.map { it.toList() }.filter { it.isNotEmpty() }
     }
 
     fun openSettings(context: Context) {

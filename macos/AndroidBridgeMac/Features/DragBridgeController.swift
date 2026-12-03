@@ -530,8 +530,8 @@ final class DragBridgeController: NSObject {
         CastControlsHUD.shared.triggerBackKey()
     }
 
-    func handleResolvedFileSend(found: Bool, path: String, name: String, size: Int64, isDir: Bool, reason: String) {
-        guard found, !path.isEmpty else {
+    func handleResolvedFilesSend(found: Bool, items: [AgentFileItem], reason: String) {
+        guard found, !items.isEmpty else {
             ConnectionManager.shared.recordActivity(reason.isEmpty ? "No file detected under cursor" : reason)
             return
         }
@@ -539,34 +539,64 @@ final class DragBridgeController: NSObject {
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
         let targetDir = downloadsDir.appendingPathComponent("AndroidBridge", isDirectory: true)
         try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-        let safeName = Self.sanitizedLeafName(name)
-        var dest = targetDir.appendingPathComponent(safeName)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            let ns = safeName as NSString
-            let stem = ns.deletingPathExtension
-            let ext = ns.pathExtension
-            for n in 2...999 {
-                let candidate = targetDir.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
-                if !FileManager.default.fileExists(atPath: candidate.path) {
-                    dest = candidate
-                    break
+
+        final class ResultsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var urls: [URL] = []
+            private var firstErr: Error?
+            func add(_ u: URL) { lock.lock(); urls.append(u); lock.unlock() }
+            func setErr(_ e: Error) { lock.lock(); if firstErr == nil { firstErr = e }; lock.unlock() }
+            func snapshot() -> ([URL], Error?) { lock.lock(); defer { lock.unlock() }; return (urls, firstErr) }
+        }
+        let box = ResultsBox()
+        let group = DispatchGroup()
+        let popPoint = lastContextScreenPoint == .zero ? NSEvent.mouseLocation : lastContextScreenPoint
+        var reservedPaths = Set<String>()
+
+        for item in items {
+            let safeName = Self.sanitizedLeafName(item.name)
+            var dest = targetDir.appendingPathComponent(safeName)
+            if FileManager.default.fileExists(atPath: dest.path) || reservedPaths.contains(dest.path) {
+                let ns = safeName as NSString
+                let stem = ns.deletingPathExtension
+                let ext = ns.pathExtension
+                for n in 2...999 {
+                    let candidate = targetDir.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
+                    if !FileManager.default.fileExists(atPath: candidate.path) && !reservedPaths.contains(candidate.path) {
+                        dest = candidate
+                        break
+                    }
                 }
             }
-        }
-        let finalDest = dest
-        let popPoint = lastContextScreenPoint == .zero ? NSEvent.mouseLocation : lastContextScreenPoint
-        TransferEngine.shared.fetch(
-            source: .path(path),
-            isDir: isDir,
-            expectedSize: size,
-            to: finalDest
-        ) { err in
-            Task { @MainActor in
+            reservedPaths.insert(dest.path)
+            let finalDest = dest
+            group.enter()
+            TransferEngine.shared.fetch(
+                source: .path(item.path),
+                isDir: item.isDir,
+                expectedSize: item.size,
+                to: finalDest
+            ) { err in
                 if let err {
-                    ConnectionManager.shared.recordActivity("Direct send failed: \(err.localizedDescription)")
+                    box.setErr(err)
                 } else {
-                    ConnectionManager.shared.recordActivity("Received \(finalDest.lastPathComponent)")
-                    DragReadyChip.shared.showLocalFiles([finalDest], near: popPoint)
+                    box.add(finalDest)
+                }
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) {
+            let (downloaded, firstErr) = box.snapshot()
+            Task { @MainActor in
+                if !downloaded.isEmpty {
+                    let msg = downloaded.count == 1
+                        ? "Received \(downloaded[0].lastPathComponent)"
+                        : "Received \(downloaded.count) files"
+                    ConnectionManager.shared.recordActivity(msg)
+                    DragReadyChip.shared.showLocalFiles(downloaded, near: popPoint)
+                } else if let firstErr {
+                    ConnectionManager.shared.recordActivity("Direct send failed: \(firstErr.localizedDescription)")
                 }
             }
         }
