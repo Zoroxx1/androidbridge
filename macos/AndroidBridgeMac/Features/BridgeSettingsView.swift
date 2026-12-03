@@ -264,17 +264,17 @@ struct BridgeSettingsView: View {
                     }
 
                     Picker("Wireless jitter buffer", selection: $settings.wirelessStreamProfile) {
-                        Text("Low Latency (25 ms / 100 ms)").tag("low")
-                        Text("Balanced (65 ms / 180 ms)").tag("balanced")
-                        Text("Smooth Hotspot (130 ms / 240 ms)").tag("smooth")
+                        Text("Low Latency (50 ms / 100 ms)").tag("low")
+                        Text("Balanced (200 ms / 200 ms)").tag("balanced")
+                        Text("Smooth Hotspot (300 ms / 300 ms)").tag("smooth")
                     }
-                    Text("Uses client-side PTS pacing on wireless ADB to absorb Wi-Fi/hotspot channel-hop stalls. Wired USB always uses zero-latency defaults.")
+                    Text("Uses client-side lockstep PTS pacing on wireless ADB (0 bytes on Android cmdline) to absorb Wi-Fi/hotspot stalls. Wired USB always uses zero-latency defaults.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     Toggle("Forward phone audio to Mac", isOn: $settings.mirrorAudioForwarding)
                     Toggle("Keep phone awake while casting", isOn: $settings.castStayAwake)
-                    Toggle("Turn phone screen off during Mirror Cast", isOn: $settings.mirrorTurnScreenOff)
+                    Toggle("Turn phone screen off during Mirror Cast (Experimental on Android 17)", isOn: $settings.mirrorTurnScreenOff)
                     Toggle("Use hardware UHID mouse & keyboard by default", isOn: $settings.castDefaultHidInput)
                 }
                 .padding(8)

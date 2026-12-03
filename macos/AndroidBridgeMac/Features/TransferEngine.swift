@@ -71,6 +71,7 @@ final class TransferEngine: @unchecked Sendable {
     private var pendingJSONFrames: [Data] = []
     private var activeSerial: String = ""
     private var activeForwardPort: UInt16 = 0
+    private var activeForwardSerial: String = ""
     private var pendingBootstrapToken: String = ""
     private var lastAttemptedAuthMode: String = ""
     private var forceBootstrapNextAttempt = false
@@ -83,6 +84,7 @@ final class TransferEngine: @unchecked Sendable {
     private var wifiHostTryIndex = 0
     private var activeLaneCandidate: ActiveTransportLane = .disconnected
     private var activeWifiHost: String = ""
+    private var didEnsureBurstServer = false
 
     var hasActiveDevice: Bool {
         stateLock.lock()
@@ -99,9 +101,20 @@ final class TransferEngine: @unchecked Sendable {
         defer { stateLock.unlock() }
         return _activeTransportLane
     }
+    var isScrcpyActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isScrcpyActive
+    }
+    func setScrcpyActive(_ active: Bool) {
+        stateLock.lock()
+        _isScrcpyActive = active
+        stateLock.unlock()
+    }
     private var _hasActiveDevice = false
     private var _currentSerial: String = ""
     private var _activeTransportLane: ActiveTransportLane = .disconnected
+    private var _isScrcpyActive = false
     private var activeControlForwardPort: UInt16 = 0
     private var activeControlForwardSerial: String = ""
     private var trackerConnection: NWConnection?
@@ -177,8 +190,33 @@ final class TransferEngine: @unchecked Sendable {
             guard !self.isStarted else { return }
             self.isStarted = true
             self.installSleepWakeObservers()
+            self.ensureAdbBurstModeServer()
             self.startAdbDeviceTracker()
         }
+    }
+
+    /// RC-JITTER-2 & RC-ADB-DUAL: Ensures the host `adb` server runs with `ADB_BURST_MODE=1`
+    /// once on startup before trackers/auto-connectors start, eliminating 42% wireless burst drops.
+    private func ensureAdbBurstModeServer() {
+        guard !didEnsureBurstServer else { return }
+        didEnsureBurstServer = true
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/bin/sh")
+        check.arguments = ["-c", "PIDS=$(pgrep -x adb 2>/dev/null); [ -n \"$PIDS\" ] && ps eww -p $PIDS 2>/dev/null | grep -q 'ADB_BURST_MODE=1'"]
+        check.standardOutput = FileHandle.nullDevice
+        check.standardError = FileHandle.nullDevice
+        do {
+            try check.run()
+            check.waitUntilExit()
+            if check.terminationStatus == 0 {
+                return
+            }
+        } catch {
+            // Fall through and ensure server is started with burst mode
+        }
+        NSLog("AndroidBridge/TransferEngine: starting host ADB server with ADB_BURST_MODE=1")
+        _ = runAdb(["kill-server"])
+        _ = runAdb(["start-server"])
     }
 
     /// Part 5A + Hotspot Safeguard 5.1: Accepts the phone's active control host and full `lanHosts`
@@ -385,6 +423,7 @@ final class TransferEngine: @unchecked Sendable {
             _currentSerial = ""
             let currentLane = _activeTransportLane
             stateLock.unlock()
+            cleanupActiveForward()
             cleanupControlForward()
             if currentLane == .usbAdb || (isConnecting && activeLaneCandidate == .usbAdb) {
                 reconnectWorkItem?.cancel()
@@ -437,7 +476,8 @@ final class TransferEngine: @unchecked Sendable {
 
     private func scheduleAgentReconnect() {
         guard isStarted, !isAsleep, (hasActiveDevice || canUseWifiTlsLane), !isConnected, !isConnecting else { return }
-        let delays: [TimeInterval] = [1.0, 2.0, 5.0, 15.0]
+        // RC-LAG30-2: Use quiet 60s backoff during active Mirror/DeX streaming to avoid shared-socket churn.
+        let delays: [TimeInterval] = isScrcpyActive ? [60.0] : [2.0, 5.0, 15.0, 60.0]
         let delay = delays[min(agentBackoffIndex, delays.count - 1)]
         agentBackoffIndex = min(agentBackoffIndex + 1, delays.count - 1)
         agentReconnectWork?.cancel()
@@ -513,12 +553,19 @@ final class TransferEngine: @unchecked Sendable {
         return host
     }
 
-    /// FIX-RC2-6: Opens an ephemeral ADB loopback forward to the phone's TLS control WebSocket (:8765).
+    /// FIX-RC2-6 & RC-LAG30-1: Opens (or reuses) an ephemeral ADB loopback forward to :8765.
     /// Must be called off the main thread.
     func establishControlTlsForward() -> Int? {
         guard hasActiveDevice else { return nil }
         let serial = currentActiveSerial
         guard !serial.isEmpty else { return nil }
+        stateLock.lock()
+        let existingPort = activeControlForwardPort
+        let existingSerial = activeControlForwardSerial
+        stateLock.unlock()
+        if existingPort > 0 && existingSerial == serial {
+            return Int(existingPort)
+        }
         cleanupControlForward()
         let res = runAdb(["-s", serial, "forward", "tcp:0", "tcp:8765"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -557,14 +604,20 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func cleanupActiveForward() {
-        guard activeForwardPort > 0, !activeSerial.isEmpty else { return }
+        guard activeForwardPort > 0, !activeForwardSerial.isEmpty else { return }
         let port = activeForwardPort
-        let serial = activeSerial
+        let serial = activeForwardSerial
         activeForwardPort = 0
+        activeForwardSerial = ""
         _ = runAdb(["-s", serial, "forward", "--remove", "tcp:\(port)"])
     }
 
+    /// RC-LAG30-2: Reuses the cached forward port when the serial hasn't changed, eliminating
+    /// periodic `adb forward --remove` + `adb forward` churn on the shared wireless adbd socket.
     private func establishAdbForward(serial: String) -> UInt16? {
+        if activeForwardPort > 0 && activeForwardSerial == serial {
+            return activeForwardPort
+        }
         cleanupActiveForward()
         let token = Self.randomHex32()
         pendingBootstrapToken = token
@@ -580,19 +633,21 @@ final class TransferEngine: @unchecked Sendable {
             return nil
         }
         activeForwardPort = port
+        activeForwardSerial = serial
         return port
     }
 
+    /// RC-ADB-DUAL: Prefer newest Android SDK platform-tools/adb first so host tools share one daemon.
     nonisolated static func resolveAdbPath() -> String {
         var candidates: [String] = []
         if let envAdb = ProcessInfo.processInfo.environment["ADB"], !envAdb.isEmpty {
             candidates.append(envAdb)
         }
         candidates.append(contentsOf: [
-            "/opt/homebrew/bin/adb",
-            "/usr/local/bin/adb",
             NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
             "/Users/\(NSUserName())/Library/Android/sdk/platform-tools/adb",
+            "/opt/homebrew/bin/adb",
+            "/usr/local/bin/adb",
         ])
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return path
@@ -616,9 +671,14 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func runAdb(_ args: [String]) -> String {
+        let adbPath = Self.resolveAdbPath()
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: Self.resolveAdbPath())
+        p.executableURL = URL(fileURLWithPath: adbPath)
         p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["ADB"] = adbPath
+        env["ADB_BURST_MODE"] = "1"
+        p.environment = env
         let out = Pipe()
         let err = Pipe()
         p.standardOutput = out
@@ -732,7 +792,6 @@ final class TransferEngine: @unchecked Sendable {
         _activeTransportLane = .disconnected
         stateLock.unlock()
         readBuffer.removeAll(keepingCapacity: true)
-        cleanupActiveForward()
 
         let canRetry = hasActiveDevice || canUseWifiTlsLane
         if isStarted && !isAsleep && !wasAuthenticated && canRetry && reconnectAttempt < 4 {

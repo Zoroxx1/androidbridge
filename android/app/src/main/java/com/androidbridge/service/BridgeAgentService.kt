@@ -382,14 +382,6 @@ class BridgeAgentService : Service() {
             } catch (_: Throwable) {
             }
         }
-        for (probeId in 0..32) {
-            if (!found.containsKey(probeId)) {
-                try {
-                    record(dm.getDisplay(probeId))
-                } catch (_: Throwable) {
-                }
-            }
-        }
         return found.values.toList()
     }
 
@@ -476,6 +468,10 @@ class BridgeAgentService : Service() {
                 }
             }
             override fun onDisplayChanged(displayId: Int) {
+                // RC-JITTER-4: Ignore routine Samsung LTPO VRR refresh-rate/brightness steps
+                // when overlays are disabled or this display already has an attached host.
+                if (!shouldAttachOverlays()) return
+                if (overlayHosts[displayId]?.isAttached() == true) return
                 knownDynamicDisplayIds.add(displayId)
                 ensureDragOverlays()
             }

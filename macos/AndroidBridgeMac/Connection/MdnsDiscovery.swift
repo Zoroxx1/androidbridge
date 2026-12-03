@@ -62,6 +62,9 @@ final class MdnsDiscovery: NSObject {
     private func deliver(host candidate: String, port: Int) {
         guard !resolved else { return }
         resolved = true
+        // Stop browsing immediately once resolved so Bonjour does not keep scanning during Mirror/DeX.
+        browsing = false
+        browser.stop()
 
         let host: String
         if candidate.contains(":") {

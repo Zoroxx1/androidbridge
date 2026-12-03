@@ -83,6 +83,7 @@ final class WirelessAdbAutoConnector {
     private var browser: NWBrowser?
     private var wakeObserver: NSObjectProtocol?
     private var connObserver: NSObjectProtocol?
+    private var adbObserver: NSObjectProtocol?
     private var lastConnectAttempt: [String: Date] = [:]
 
     private init() {}
@@ -91,6 +92,17 @@ final class WirelessAdbAutoConnector {
         if connObserver == nil {
             connObserver = NotificationCenter.default.addObserver(
                 forName: TransferEngine.connectionStateDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.reconcileBrowserState()
+                }
+            }
+        }
+        if adbObserver == nil {
+            adbObserver = NotificationCenter.default.addObserver(
+                forName: TransferEngine.adbDeviceDetectedNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
@@ -124,6 +136,10 @@ final class WirelessAdbAutoConnector {
             NotificationCenter.default.removeObserver(obs)
             connObserver = nil
         }
+        if let obs = adbObserver {
+            NotificationCenter.default.removeObserver(obs)
+            adbObserver = nil
+        }
     }
 
     /// Pause mDNS browsing while a device is already connected so zero background discovery
@@ -144,7 +160,7 @@ final class WirelessAdbAutoConnector {
     }
 
     private func startBrowser() {
-        // Never set includePeerToPeer = true on macOS: Android does not use Apple AWDL,
+        // Never enable AWDL peer-to-peer on macOS: Android does not use Apple AWDL,
         // and enabling AWDL forces periodic 100-250 ms Wi-Fi channel-hop stalls.
         let params = NWParameters.tcp
         params.includePeerToPeer = false
@@ -161,24 +177,37 @@ final class WirelessAdbAutoConnector {
 
     func attemptAutoConnectFromMdns() {
         guard BridgeSettingsStore.shared.autoConnectAdb else { return }
-        if TransferEngine.shared.hasActiveDevice { return }
+        if TransferEngine.shared.hasActiveDevice {
+            reconcileBrowserState()
+            return
+        }
 
         Task { @MainActor [weak self] in
-            let endpoints = await Task.detached(priority: .utility) {
-                Self.queryAdbMdnsEndpoints(serviceType: "_adb-tls-connect._tcp")
+            let result: (alreadyOnline: Bool, endpoints: [String]) = await Task.detached(priority: .utility) {
+                // RC-CRASH-2: Skip adb connect whenever ANY transport is already online as 'device'
+                // to prevent duplicate entries in `adb devices`.
+                let devOut = Self.runAdb(["devices"])
+                let hasOnline = devOut.split(separator: "\n").dropFirst().contains { line in
+                    let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                    return parts.count >= 2 && parts[1] == "device"
+                }
+                if hasOnline { return (true, []) }
+                return (false, Self.queryAdbMdnsEndpoints(serviceType: "_adb-tls-connect._tcp"))
             }.value
-            guard let self, !endpoints.isEmpty else { return }
+            guard let self else { return }
+            if result.alreadyOnline {
+                self.reconcileBrowserState()
+                return
+            }
+            guard let firstEp = result.endpoints.first else { return }
             let now = Date()
-            for ep in endpoints {
-                if let prev = self.lastConnectAttempt[ep], now.timeIntervalSince(prev) < 15 {
-                    continue
-                }
-                self.lastConnectAttempt[ep] = now
-                let targetEp = ep
-                Task.detached(priority: .utility) {
-                    let out = Self.runAdb(["connect", targetEp])
-                    NSLog("AndroidBridge/WirelessAdbAutoConnector: adb connect \(targetEp) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
-                }
+            if let prev = self.lastConnectAttempt[firstEp], now.timeIntervalSince(prev) < 15 {
+                return
+            }
+            self.lastConnectAttempt[firstEp] = now
+            Task.detached(priority: .utility) {
+                let out = Self.runAdb(["connect", firstEp])
+                NSLog("AndroidBridge/WirelessAdbAutoConnector: adb connect \(firstEp) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
         }
     }
@@ -198,9 +227,14 @@ final class WirelessAdbAutoConnector {
     }
 
     nonisolated static func runAdb(_ args: [String]) -> String {
+        let adbPath = TransferEngine.resolveAdbPath()
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: TransferEngine.resolveAdbPath())
+        p.executableURL = URL(fileURLWithPath: adbPath)
         p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["ADB"] = adbPath
+        env["ADB_BURST_MODE"] = "1"
+        p.environment = env
         let out = Pipe()
         let err = Pipe()
         p.standardOutput = out

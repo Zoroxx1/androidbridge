@@ -9,7 +9,7 @@ mkdir -p "$TELEMETRY_DIR"
 NOW_IST="$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S IST')"
 
 find_adb() {
-  for p in "$(command -v adb 2>/dev/null || true)" /opt/homebrew/bin/adb /usr/local/bin/adb "$HOME/Library/Android/sdk/platform-tools/adb"; do
+  for p in "${ADB:-}" "$HOME/Library/Android/sdk/platform-tools/adb" /opt/homebrew/bin/adb /usr/local/bin/adb "$(command -v adb 2>/dev/null || true)"; do
     if [ -n "$p" ] && [ -x "$p" ]; then
       echo "$p"
       return 0
@@ -148,6 +148,10 @@ debt_sched_rate = scan([r'scheduleAtFixedRate'], ['android'])
 debt_timers = scan([r'Timer\.scheduledTimer'], ['macos'])
 debt_cgwin = scan([r'CGWindowListCopyWindowInfo'], ['macos'])
 debt_vtdec = scan([r'VTDecompressionSessionDecodeFrame'], ['macos'])
+check_awdl_p2p = scan([r'includePeerToPeer\s*=\s*true'], ['macos'])
+check_burst_mode = scan([r'ADB_BURST_MODE'], ['macos'])
+check_cmdline_guard = scan([r'estimateServerCmdlineBytes'], ['macos'])
+check_audio_96k = scan([r'--audio-bit-rate=96K'], ['macos'])
 
 def fmt(name, arr):
     sample = ', '.join(arr[:12]) + (f' (+{len(arr)-12} more)' if len(arr) > 12 else '')
@@ -159,6 +163,10 @@ print(fmt('Check: /tmp/AndroidBridge', tmp_ab))
 print(fmt('Check: addGlobalMonitorForEvents(matching: .keyDown)', global_keydown))
 print(fmt('Check: EXTRA_IS_SENSITIVE', extra_sensitive))
 print(fmt('Check: ConcealedType', concealed_type))
+print(fmt('Check: includePeerToPeer=true (must be 0)', check_awdl_p2p))
+print(fmt('Check: --audio-bit-rate=96K (must be 0)', check_audio_96k))
+print(fmt('Check: ADB_BURST_MODE wiring', check_burst_mode))
+print(fmt('Check: Samsung <215B cmdline guard', check_cmdline_guard))
 print(fmt('Network/IPC listeners (ServerSocket/LocalServerSocket/WebSocketServer/NWListener/NWBrowser/NsdManager)', listeners))
 print(fmt('Plaintext ws:// or http:// literals', plaintext_urls))
 print(fmt('Debt: @unchecked Sendable', debt_unchecked))
@@ -228,6 +236,30 @@ run_live() {
       "$ADB_BIN" forward --list 2>&1 || true
       echo "--- overlay appops ---"
       "$ADB_BIN" shell appops get com.androidbridge SYSTEM_ALERT_WINDOW 2>&1 || true
+      echo '```'
+      echo ""
+      echo "## Radio Topology & Stream Health (Zero PII)"
+      echo '```'
+      local ONLINE_TRANSPORTS BURST_OK DUAL_RADIO FREQ_MHZ BAND_STATUS DESKTOP_FLAG WIFI_SCAN
+      ONLINE_TRANSPORTS="$("$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device"{c++} END{print c+0}')"
+      BURST_OK="NO"
+      if ps eww -p "$(pgrep -x adb 2>/dev/null | tr '\n' ',')" 2>/dev/null | grep -q 'ADB_BURST_MODE=1'; then
+        BURST_OK="YES"
+      fi
+      DUAL_RADIO="$("$ADB_BIN" shell 'W=$(ip -4 addr show wlan0 2>/dev/null | grep -c "inet "); S=$(ip -4 addr show swlan0 2>/dev/null | grep -c "inet "); A=$(ip -4 addr show ap0 2>/dev/null | grep -c "inet "); if [ "$W" -gt 0 ] && [ $((S + A)) -gt 0 ]; then echo true; else echo false; fi' 2>/dev/null | tr -d '\r')"
+      FREQ_MHZ="$("$ADB_BIN" shell 'dumpsys wifi 2>/dev/null | sed -n "s/.*frequency= *\([0-9][0-9]*\).*/\1/p" | head -n 1' 2>/dev/null | tr -d '\r')"
+      BAND_STATUS="UNKNOWN"
+      if [ -n "$FREQ_MHZ" ]; then
+        if [ "$FREQ_MHZ" -ge 5000 ] 2>/dev/null; then BAND_STATUS="OK_5GHZ_BAND (${FREQ_MHZ}MHz)"; else BAND_STATUS="WARN_24GHZ_BAND (${FREQ_MHZ}MHz)"; fi
+      fi
+      DESKTOP_FLAG="$("$ADB_BIN" shell settings get global force_desktop_mode_on_external_displays 2>/dev/null | tr -d '\r')"
+      WIFI_SCAN="$("$ADB_BIN" shell settings get global wifi_scan_always_enabled 2>/dev/null | tr -d '\r')"
+      echo "ONLINE_ADB_TRANSPORTS=$ONLINE_TRANSPORTS"
+      echo "HOST_ADB_BURST_MODE=$BURST_OK"
+      echo "DUAL_RADIO_STA_SAP=${DUAL_RADIO:-unknown}"
+      echo "RADIO_BAND=$BAND_STATUS"
+      echo "FORCE_DESKTOP_MODE_GLOBAL=${DESKTOP_FLAG:-unknown}"
+      echo "WIFI_SCAN_ALWAYS_ENABLED=${WIFI_SCAN:-unknown}"
       echo '```'
       echo ""
       echo "## Device Properties"

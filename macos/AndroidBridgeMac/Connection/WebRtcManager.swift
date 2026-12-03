@@ -33,7 +33,7 @@ final class WebRtcManager: NSObject, @unchecked Sendable {
         let configuration = RTCConfiguration()
         configuration.iceServers = [RTCIceServer(urlStrings: [Self.stunServer])]
         configuration.sdpSemantics = .unifiedPlan
-        configuration.continualGatheringPolicy = .gatherContinually
+        configuration.continualGatheringPolicy = .gatherOnce
 
         let constraints = RTCMediaConstraints(
             mandatoryConstraints: nil,

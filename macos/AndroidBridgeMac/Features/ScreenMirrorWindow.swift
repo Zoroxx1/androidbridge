@@ -328,6 +328,42 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         )
     }
 
+    /// RC-CRASH-1: Conservative byte estimator for Android `app_process` `/proc/self/cmdline`
+    /// (base 98 B including wireless `tunnel_forward=true` worst case + server-forwarded key=value\0).
+    /// Samsung `libsfplugin_ccodec.so` stack-smashes around 255 B; keep strictly < 215 B.
+    nonisolated static func estimateServerCmdlineBytes(for cliArgs: [String]) -> Int {
+        var total = 98
+        for arg in cliArgs {
+            if arg.hasPrefix("--video-bit-rate=") {
+                let v = String(arg.dropFirst("--video-bit-rate=".count))
+                let bps = v.hasSuffix("M") ? (Int(v.dropLast()) ?? 8) * 1_000_000 : (Int(v) ?? 8_000_000)
+                total += "video_bit_rate=\(bps)".utf8.count + 1
+            } else if arg.hasPrefix("--audio-bit-rate=") {
+                let v = String(arg.dropFirst("--audio-bit-rate=".count))
+                total += "audio_bit_rate=\(v)000".utf8.count + 1
+            } else if arg.hasPrefix("--max-fps=") {
+                let v = String(arg.dropFirst("--max-fps=".count))
+                total += "max_fps=\(v)".utf8.count + 1
+            } else if arg.hasPrefix("--max-size=") {
+                let v = String(arg.dropFirst("--max-size=".count))
+                total += "max_size=\(v)".utf8.count + 1
+            } else if arg.hasPrefix("--new-display=") {
+                let v = String(arg.dropFirst("--new-display=".count))
+                total += "new_display=\(v)".utf8.count + 1
+            } else if arg == "--stay-awake" {
+                total += "stay_awake=true".utf8.count + 1
+            } else if arg == "--power-off-on-close" {
+                total += "power_off_on_close=true".utf8.count + 1
+            } else if arg == "--no-audio" {
+                total += "audio=false".utf8.count + 1
+            } else if arg.hasPrefix("--video-codec-options=") {
+                let v = String(arg.dropFirst("--video-codec-options=".count))
+                total += "video_codec_options=\(v)".utf8.count + 1
+            }
+        }
+        return total
+    }
+
     private nonisolated static func launchScrcpyInBackground(
         scrcpyPath: String,
         adbPath: String,
@@ -340,6 +376,17 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
     ) {
         let adbDir = (adbPath as NSString).deletingLastPathComponent
         DispatchQueue.global(qos: .userInitiated).async {
+            // RC-CRASH-3: Check launchGeneration BEFORE terminating anything.
+            let stillCurrentSem = DispatchSemaphore(value: 0)
+            final class BoolBox: @unchecked Sendable { var value = false }
+            let currentBox = BoolBox()
+            Task { @MainActor in
+                currentBox.value = (ScreenMirrorWindow.shared.launchGeneration == generation)
+                stillCurrentSem.signal()
+            }
+            stillCurrentSem.wait()
+            guard currentBox.value else { return }
+
             if previousPID > 0 {
                 let deadline = Date().addingTimeInterval(0.9)
                 while Date() < deadline && kill(previousPID, 0) == 0 {
@@ -350,19 +397,13 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     usleep(80_000)
                 }
             }
-            let killLocal = Process()
-            killLocal.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            killLocal.arguments = ["-x", "scrcpy"]
-            killLocal.standardOutput = FileHandle.nullDevice
-            killLocal.standardError = FileHandle.nullDevice
-            try? killLocal.run()
-            killLocal.waitUntilExit()
 
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             env["ADB"] = adbPath
+            env["ADB_BURST_MODE"] = "1"
 
-            func runAdb(_ args: [String]) -> String {
+            func runAdb(_ args: [String], timeoutSec: TimeInterval = 5.0) -> String {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: adbPath)
                 p.arguments = args
@@ -373,6 +414,9 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 p.standardError = errPipe
                 do {
                     try p.run()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSec) {
+                        if p.isRunning { p.terminate() }
+                    }
                     p.waitUntilExit()
                 } catch {
                     return error.localizedDescription
@@ -391,17 +435,50 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 }
             }
 
-            var serials = onlineSerials()
-            var targetSerial: String? = serials.first
+            /// RC-CRASH-2: Group transports by ro.serialno, prefer USB -> direct ip:port -> mDNS,
+            /// and disconnect duplicate wireless endpoints for the same physical device.
+            func resolveCanonicalSerialAndPruneDuplicates() -> String? {
+                var serials = onlineSerials()
+                if serials.isEmpty, !phoneIP.isEmpty {
+                    let target = "\(phoneIP):5555"
+                    _ = runAdb(["connect", target], timeoutSec: 3.0)
+                    serials = onlineSerials()
+                }
+                guard !serials.isEmpty else { return nil }
+                if serials.count == 1 { return serials[0] }
 
-            if targetSerial == nil, !phoneIP.isEmpty {
-                let target = "\(phoneIP):5555"
-                _ = runAdb(["connect", target])
-                serials = onlineSerials()
-                targetSerial = serials.first(where: { $0 == target }) ?? serials.first
+                func priority(for s: String) -> Int {
+                    if !s.contains(":") && !s.contains("_adb-tls") { return 0 } // USB
+                    if s.contains(":") { return 1 } // direct IPv4:port
+                    return 2 // mDNS _adb-tls-connect._tcp
+                }
+
+                var byHardwareId: [String: [String]] = [:]
+                for s in serials {
+                    let hw = runAdb(["-s", s, "shell", "getprop", "ro.serialno"], timeoutSec: 1.5)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if hw.isEmpty || hw.lowercased().contains("error") || hw.lowercased().contains("offline") {
+                        if s.contains(":") { _ = runAdb(["disconnect", s], timeoutSec: 1.5) }
+                        continue
+                    }
+                    byHardwareId[hw, default: []].append(s)
+                }
+                var chosen: String?
+                for (_, group) in byHardwareId {
+                    let sorted = group.sorted { priority(for: $0) < priority(for: $1) }
+                    if let winner = sorted.first {
+                        if chosen == nil || priority(for: winner) < priority(for: chosen!) {
+                            chosen = winner
+                        }
+                        for dup in sorted.dropFirst() where dup.contains(":") {
+                            _ = runAdb(["disconnect", dup], timeoutSec: 1.5)
+                        }
+                    }
+                }
+                return chosen ?? serials.sorted { priority(for: $0) < priority(for: $1) }.first
             }
 
-            guard let chosenSerial = targetSerial else {
+            guard let chosenSerial = resolveCanonicalSerialAndPruneDuplicates() else {
                 let hint = phoneIP.isEmpty
                     ? "Make sure your phone is connected in AndroidBridge first, then plug in USB once and run: adb tcpip 5555"
                     : "Could not reach ADB on \(phoneIP):5555. Plug your phone in via USB once and run: adb tcpip 5555 (or enable Wireless Debugging and run adb connect)."
@@ -429,36 +506,47 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 _ = runAdb(["-s", chosenSerial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
                 _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "enable_freeform_support", "1"])
                 _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "1"])
+            } else {
+                // RC-JITTER-3: Always clear dirty DeX global flag when starting normal Mirror Cast.
+                _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "0"])
             }
 
             let cleanPushDir = config.pushTarget.hasSuffix("/") ? String(config.pushTarget.dropLast()) : config.pushTarget
             let pushTargetArg = cleanPushDir + "/"
             _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir])
+
+            let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
+            // RC-LAG30-4: Default wireless headroom (4M Mirror / 5M DeX when user is on default 8M)
+            // while honoring explicit low/high overrides and omitting --video-bit-rate when == 8M (saves 23 B).
+            let effectiveBitrateMbps: Int = (isWirelessSerial && config.bitrateMbps == 8)
+                ? (dexMode ? 5 : 4)
+                : config.bitrateMbps
+
             var args = [
                 "-s", chosenSerial,
                 "--window-title", dexMode ? "AndroidBridge — Desktop (DeX)" : "AndroidBridge — Screen Cast",
-                "--video-bit-rate=\(config.bitrateMbps)M",
                 "--max-fps=\(config.maxFps)",
                 "--mouse-bind=----:++++",
                 "--push-target=\(pushTargetArg)",
             ]
-            let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
+            if effectiveBitrateMbps != 8 {
+                args.append("--video-bit-rate=\(effectiveBitrateMbps)M")
+            }
             if config.stayAwake {
                 args.append("--stay-awake")
             }
             if isWirelessSerial {
+                // RC-JITTER-2 & RC-LAG30-4: Client-side lockstep buffers (0 B on Android app_process argv).
                 let (videoBufMs, audioBufMs): (Int, Int) = switch config.wirelessStreamProfile {
-                case "low": (25, 100)
-                case "smooth": (130, 240)
-                default: (65, 180)
+                case "low": (50, 100)
+                case "smooth": (300, 300)
+                default: (200, 200)
                 }
-                // Client-side PTS pacing & audio jitter buffer (0 bytes added to Android app_process cmdline).
                 args.append("--video-buffer=\(videoBufMs)")
                 if !config.audioForwarding {
                     args.append("--no-audio")
                 } else {
                     args.append("--audio-buffer=\(audioBufMs)")
-                    args.append("--audio-bit-rate=96K")
                 }
             } else if !config.audioForwarding {
                 args.append("--no-audio")
@@ -467,12 +555,12 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 args.append("--new-display=\(config.dexResolution)/\(config.dexDpi)")
                 if config.dexTurnScreenOff {
                     args.append("--turn-screen-off")
+                    args.append("--power-off-on-close")
                 }
-                args.append("--power-off-on-close")
             } else {
-                let effectiveMaxDim = (config.mirrorMaxDimension > 0) ? config.mirrorMaxDimension : (isWirelessSerial ? 1600 : 0)
-                if effectiveMaxDim > 0 {
-                    args.append("--max-size=\(effectiveMaxDim)")
+                // RC-CRASH-1: Only pass --max-size when user explicitly sets a cap > 0 (saves 14 B).
+                if config.mirrorMaxDimension > 0 {
+                    args.append("--max-size=\(config.mirrorMaxDimension)")
                 }
                 if config.mirrorTurnScreenOff {
                     args.append("--turn-screen-off")
@@ -481,6 +569,16 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             if hidInputMode {
                 args.append(contentsOf: ["--mouse=uhid", "--keyboard=uhid"])
             }
+
+            // RC-CRASH-1 Hard Samsung <215 B cmdline guard.
+            var estBytes = Self.estimateServerCmdlineBytes(for: args)
+            if estBytes > 215, let stayIdx = args.firstIndex(of: "--stay-awake") {
+                args.remove(at: stayIdx)
+                _ = runAdb(["-s", chosenSerial, "shell", "svc", "power", "stayon", isWirelessSerial ? "wireless" : "usb"], timeoutSec: 2.0)
+                estBytes = Self.estimateServerCmdlineBytes(for: args)
+                NSLog("AndroidBridge/ScreenMirror: trimmed --stay-awake out-of-band to keep Samsung cmdline safe (est=\(estBytes) B)")
+            }
+            NSLog("AndroidBridge/ScreenMirror: launching scrcpy (wireless=\(isWirelessSerial), estCmdline=\(estBytes) B)")
             proc.arguments = args
 
             let stderrLogURL = Self.prepareScrcpyStderrLogFile()
@@ -489,12 +587,19 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = stderrHandle ?? FileHandle.nullDevice
 
-            Self.installScrcpyTerminationHandler(proc: proc, stderrLogURL: stderrLogURL)
+            Self.installScrcpyTerminationHandler(
+                proc: proc,
+                stderrLogURL: stderrLogURL,
+                serial: chosenSerial,
+                wasDexMode: dexMode,
+                adbPath: adbPath
+            )
 
             do {
                 try proc.run()
                 try? stderrHandle?.close()
                 let scrcpyPID = proc.processIdentifier
+                TransferEngine.shared.setScrcpyActive(true)
                 Task { @MainActor in
                     let mgr = ScreenMirrorWindow.shared
                     guard mgr.launchGeneration == generation else {
@@ -511,6 +616,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 }
             } catch {
                 try? stderrHandle?.close()
+                TransferEngine.shared.setScrcpyActive(false)
                 NSLog("AndroidBridge: scrcpy launch failed: \(error.localizedDescription)")
                 Task { @MainActor in
                     ScreenMirrorWindow.shared.show()
@@ -539,10 +645,33 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         return logURL
     }
 
-    private nonisolated static func installScrcpyTerminationHandler(proc: Process, stderrLogURL: URL?) {
+    private nonisolated static func installScrcpyTerminationHandler(
+        proc: Process,
+        stderrLogURL: URL?,
+        serial: String,
+        wasDexMode: Bool,
+        adbPath: String
+    ) {
         proc.terminationHandler = { terminated in
             let status = terminated.terminationStatus
             let pid = terminated.processIdentifier
+            TransferEngine.shared.setScrcpyActive(false)
+            if wasDexMode, !serial.isEmpty {
+                // RC-JITTER-3: Clean up global desktop mode flag when DeX closes.
+                DispatchQueue.global(qos: .utility).async {
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: adbPath)
+                    p.arguments = ["-s", serial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "0"]
+                    var env = ProcessInfo.processInfo.environment
+                    env["ADB"] = adbPath
+                    env["ADB_BURST_MODE"] = "1"
+                    p.environment = env
+                    p.standardOutput = FileHandle.nullDevice
+                    p.standardError = FileHandle.nullDevice
+                    try? p.run()
+                    p.waitUntilExit()
+                }
+            }
             var errTail = ""
             if status != 0, status != 15, let stderrLogURL,
                let data = try? Data(contentsOf: stderrLogURL), !data.isEmpty {

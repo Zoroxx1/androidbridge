@@ -172,7 +172,10 @@ final class ConnectionManager: ObservableObject {
             connectSocket(host: wirelessIP, port: 8765)
             return
         }
-        if TransferEngine.shared.hasActiveDevice {
+        // RC-LAG30-1: Do not spawn adb forward + 5s TLS handshake over shared wireless ADB
+        // when unpaired (no pairing token and no manual pairing code in flight).
+        let hasCredentials = (KeychainManager.load() != nil) || (pendingPairingCode != nil)
+        if TransferEngine.shared.hasActiveDevice && hasCredentials {
             tryingAdbControlForward = false
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let fwdPort = TransferEngine.shared.establishControlTlsForward()
@@ -271,7 +274,8 @@ final class ConnectionManager: ObservableObject {
         state = .searching
         retryTimer?.invalidate()
 
-        let delay: TimeInterval = retries < 12 ? 3 : 20
+        let isMirrorActive = ScreenMirrorWindow.shared.isCastActive
+        let delay: TimeInterval = isMirrorActive ? 60 : (retries < 12 ? 3 : 20)
         retries += 1
         retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
@@ -284,11 +288,14 @@ final class ConnectionManager: ObservableObject {
                 if self.retries % 2 == 1, let gateway = currentGateway {
                     self.endpoint = (gateway, 8765)
                     self.connectSocket(host: gateway, port: 8765)
-                } else if let endpoint = self.endpoint, self.retries % 3 != 0 {
+                } else if let endpoint = self.endpoint, (self.retries % 3 != 0 || ScreenMirrorWindow.shared.isCastActive) {
                     self.connectSocket(host: endpoint.host, port: endpoint.port)
                 } else {
-                    self.mdns.stop()
-                    self.mdns.start()
+                    // RC-LAG30-1: Never cycle mdns.stop()/start() while Mirror/DeX is actively streaming.
+                    if !ScreenMirrorWindow.shared.isCastActive {
+                        self.mdns.stop()
+                        self.mdns.start()
+                    }
                     if let target = currentGateway ?? self.endpoint?.host {
                         self.endpoint = (target, 8765)
                         self.connectSocket(host: target, port: 8765)
