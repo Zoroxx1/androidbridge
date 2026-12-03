@@ -1180,6 +1180,57 @@ private final class CastStripHoverView: NSView {
 }
 
 @MainActor
+private final class CastStripGrabHandle: NSView {
+    var onDragBegan: ((NSPoint) -> Void)?
+    var onDragMoved: ((NSPoint) -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    private let iconView = NSImageView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 18).isActive = true
+        heightAnchor.constraint(equalToConstant: 18).isActive = true
+
+        iconView.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "Move Control Bar")
+        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+        iconView.contentTintColor = NSColor(white: 0.78, alpha: 1.0)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 12),
+            iconView.heightAnchor.constraint(equalToConstant: 12),
+        ])
+        toolTip = "Drag to move control bar"
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        NSCursor.closedHand.push()
+        onDragBegan?(NSEvent.mouseLocation)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        onDragMoved?(NSEvent.mouseLocation)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        NSCursor.pop()
+        onDragEnded?()
+    }
+}
+
+@MainActor
 final class CastControlsHUD: NSObject {
     static let shared = CastControlsHUD()
 
@@ -1198,8 +1249,18 @@ final class CastControlsHUD: NSObject {
     private var scrcpyPID: pid_t = 0
     private var cachedDexDisplayId: String?
 
+    /// Session-only user drag offset (relative to scrcpy window origin, or screen origin in fullscreen).
+    /// Always reset to nil every time scrcpy starts in Mirror or DeX mode.
+    private var customOffsetFromAnchor: NSPoint?
+    private var isUserDraggingBar: Bool = false
+    private var dragStartMouseScreen: NSPoint = .zero
+    private var dragStartPanelOrigin: NSPoint = .zero
+    private var lastAnchorOrigin: NSPoint = .zero
+    private var lastVisibleFrame: NSRect = .zero
+
     private var innerHostView: CastStripHoverView?
     private var controlsStackView: NSStackView?
+    private var grabHandle: CastStripGrabHandle?
     private var actionButtons: [NSButton] = []
     private var modeButton: NSButton?
     private var hidButton: NSButton?
@@ -1210,8 +1271,8 @@ final class CastControlsHUD: NSObject {
     var currentScrcpyPID: pid_t { scrcpyPID }
     var currentSerial: String { serial }
 
-    private static let expandedWidth: CGFloat = 268
-    private static let collapsedWidth: CGFloat = 32
+    private static let expandedWidth: CGFloat = 286
+    private static let collapsedWidth: CGFloat = 50
     private static let stripHeight: CGFloat = 24
     private static let idleAlpha: CGFloat = 0.62
     private static let hoverAlpha: CGFloat = 1.0
@@ -1238,6 +1299,8 @@ final class CastControlsHUD: NSObject {
         self.cachedDexDisplayId = nil
         self.bootstrapRetryCount = 0
         self.isHovered = false
+        self.customOffsetFromAnchor = nil
+        self.isUserDraggingBar = false
         if panel == nil {
             buildPanel()
             observeBattery()
@@ -1259,6 +1322,8 @@ final class CastControlsHUD: NSObject {
         scrcpyPID = 0
         cachedDexDisplayId = nil
         isHovered = false
+        customOffsetFromAnchor = nil
+        isUserDraggingBar = false
         panel?.orderOut(nil)
         DragBridgeController.shared.hide()
     }
@@ -1266,10 +1331,49 @@ final class CastControlsHUD: NSObject {
     private func setHovered(_ hovering: Bool) {
         guard isHovered != hovering, let panel else { return }
         isHovered = hovering
-        let targetAlpha = hovering ? Self.hoverAlpha : Self.idleAlpha
+        let targetAlpha = (hovering || isUserDraggingBar) ? Self.hoverAlpha : Self.idleAlpha
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.15
             panel.animator().alphaValue = targetAlpha
+        }
+    }
+
+    private func handleGrabDragBegan(at screenPt: NSPoint) {
+        guard let panel else { return }
+        isUserDraggingBar = true
+        dragStartMouseScreen = screenPt
+        dragStartPanelOrigin = panel.frame.origin
+        panel.alphaValue = Self.hoverAlpha
+    }
+
+    private func handleGrabDragMoved(to screenPt: NSPoint) {
+        guard isUserDraggingBar, let panel else { return }
+        let dx = screenPt.x - dragStartMouseScreen.x
+        let dy = screenPt.y - dragStartMouseScreen.y
+        var nextOrigin = NSPoint(
+            x: dragStartPanelOrigin.x + dx,
+            y: dragStartPanelOrigin.y + dy
+        )
+        let clampFrame = lastVisibleFrame.width > 0
+            ? lastVisibleFrame
+            : (NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900))
+        nextOrigin.x = min(max(nextOrigin.x, clampFrame.minX + 4), clampFrame.maxX - panel.frame.width - 4)
+        nextOrigin.y = min(max(nextOrigin.y, clampFrame.minY + 4), clampFrame.maxY - panel.frame.height - 4)
+        let rounded = NSPoint(x: round(nextOrigin.x), y: round(nextOrigin.y))
+        panel.setFrameOrigin(rounded)
+        customOffsetFromAnchor = NSPoint(
+            x: rounded.x - lastAnchorOrigin.x,
+            y: rounded.y - lastAnchorOrigin.y
+        )
+    }
+
+    private func handleGrabDragEnded() {
+        isUserDraggingBar = false
+        if !isHovered, let panel {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                panel.animator().alphaValue = Self.idleAlpha
+            }
         }
     }
 
@@ -1573,40 +1677,58 @@ final class CastControlsHUD: NSObject {
         let isFullscreen = (cgRect.width >= screenFrame.width - 2 && cgRect.height >= screenFrame.height - 2)
         let titlebarH: CGFloat = isFullscreen ? 0 : 28
 
+        let anchorOrigin = isFullscreen ? screenFrame.origin : appKitWinRect.origin
+        lastAnchorOrigin = anchorOrigin
+        lastVisibleFrame = visibleFrame
+
         let pillW = isCollapsed ? Self.collapsedWidth : Self.expandedWidth
         let pillH = Self.stripHeight
-        let centeredX = min(
-            max(appKitWinRect.midX - pillW * 0.5, visibleFrame.minX + 6),
+        let rightAlignedX = min(
+            max(appKitWinRect.maxX - pillW, visibleFrame.minX + 6),
             visibleFrame.maxX - pillW - 6
         )
 
         let targetOrigin: NSPoint
-        if isFullscreen {
-            // Fullscreen DeX / Cast: top-center floating translucent capsule
+        if isUserDraggingBar {
+            targetOrigin = panel.frame.origin
+        } else if let customOffset = customOffsetFromAnchor {
             targetOrigin = NSPoint(
-                x: screenFrame.midX - pillW * 0.5,
-                y: visibleFrame.maxY - pillH - 6
+                x: min(max(anchorOrigin.x + customOffset.x, visibleFrame.minX + 4), visibleFrame.maxX - pillW - 4),
+                y: min(max(anchorOrigin.y + customOffset.y, visibleFrame.minY + 4), visibleFrame.maxY - pillH - 4)
+            )
+        } else if isFullscreen {
+            // Fullscreen DeX / Mirror: default to top-right corner so top-center phone status/content is never covered
+            targetOrigin = NSPoint(
+                x: visibleFrame.maxX - pillW - 14,
+                y: visibleFrame.maxY - pillH - 8
             )
         } else if appKitWinRect.width >= pillW + 88 {
-            // Primary windowed position: anchored in top-right of scrcpy's 28pt macOS titlebar,
+            // Wide windowed Mirror / DeX: anchored in top-right of scrcpy's 28pt macOS titlebar,
             // guaranteeing >= 78pt clearance from traffic-light buttons and 0px video occlusion.
             let titlebarX = max(appKitWinRect.maxX - pillW - 10, appKitWinRect.minX + 78)
             targetOrigin = NSPoint(
                 x: titlebarX,
                 y: appKitWinRect.maxY - 26
             )
+        } else if appKitWinRect.maxX + 8 + pillW <= visibleFrame.maxX {
+            // Narrow portrait Mirror window: default right outside the top-right edge so traffic lights & video stay 100% clear
+            targetOrigin = NSPoint(
+                x: appKitWinRect.maxX + 8,
+                y: min(appKitWinRect.maxY - pillH - 2, visibleFrame.maxY - pillH - 4)
+            )
         } else if appKitWinRect.maxY + 4 + pillH <= visibleFrame.maxY {
-            // Narrow portrait Mirror window: sit flush 4pt above titlebar so traffic lights & video stay 100% clear
-            targetOrigin = NSPoint(x: centeredX, y: appKitWinRect.maxY + 4)
+            // Near right screen edge: right-aligned 4pt above titlebar
+            targetOrigin = NSPoint(x: rightAlignedX, y: appKitWinRect.maxY + 4)
         } else if appKitWinRect.minY - pillH - 4 >= visibleFrame.minY {
-            // Portrait window pushed up against menu bar: dock 4pt below window
-            targetOrigin = NSPoint(x: centeredX, y: appKitWinRect.minY - pillH - 4)
-        } else if appKitWinRect.maxX + 6 + pillW <= visibleFrame.maxX {
-            targetOrigin = NSPoint(x: appKitWinRect.maxX + 6, y: min(appKitWinRect.maxY - pillH, visibleFrame.maxY - pillH - 4))
-        } else if appKitWinRect.minX - 6 - pillW >= visibleFrame.minX {
-            targetOrigin = NSPoint(x: appKitWinRect.minX - 6 - pillW, y: min(appKitWinRect.maxY - pillH, visibleFrame.maxY - pillH - 4))
+            // Pushed against menu bar & right edge: right-aligned 4pt below window
+            targetOrigin = NSPoint(x: rightAlignedX, y: appKitWinRect.minY - pillH - 4)
+        } else if appKitWinRect.minX - 8 - pillW >= visibleFrame.minX {
+            targetOrigin = NSPoint(
+                x: appKitWinRect.minX - 8 - pillW,
+                y: min(appKitWinRect.maxY - pillH - 2, visibleFrame.maxY - pillH - 4)
+            )
         } else {
-            targetOrigin = NSPoint(x: centeredX, y: visibleFrame.maxY - pillH - 4)
+            targetOrigin = NSPoint(x: visibleFrame.maxX - pillW - 10, y: visibleFrame.maxY - pillH - 6)
         }
 
         let targetFrame = NSRect(
@@ -1627,12 +1749,12 @@ final class CastControlsHUD: NSObject {
             cgRect: cgRect,
             hudZoneCG: hudZoneCG
         )
-        if occluded && !DragBridgeController.shared.isDragInFlight {
+        if occluded && !DragBridgeController.shared.isDragInFlight && !isUserDraggingBar {
             if panel.isVisible {
                 panel.orderOut(nil)
             }
         } else {
-            if panel.frame != targetFrame {
+            if !isUserDraggingBar && panel.frame != targetFrame {
                 panel.setFrame(targetFrame, display: true)
             }
             applyPanelContentSize(targetFrame.size)
@@ -1688,6 +1810,12 @@ final class CastControlsHUD: NSObject {
             self?.setHovered(hovering)
         }
 
+        let grab = CastStripGrabHandle(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+        grab.onDragBegan = { [weak self] pt in self?.handleGrabDragBegan(at: pt) }
+        grab.onDragMoved = { [weak self] pt in self?.handleGrabDragMoved(to: pt) }
+        grab.onDragEnded = { [weak self] in self?.handleGrabDragEnded() }
+        grabHandle = grab
+
         let backBtn = makeIconBtn("chevron.left", tooltip: "Back", action: #selector(tapBack))
         let homeBtn = makeIconBtn("circle", tooltip: "Home", action: #selector(tapHome))
         let recentsBtn = makeIconBtn("square.on.square", tooltip: "Recents", action: #selector(tapRecents))
@@ -1715,7 +1843,7 @@ final class CastControlsHUD: NSObject {
         hidButton = hidBtn
         collapseButton = toggleBtn
 
-        let stack = NSStackView(views: actionButtons + [batLabel, toggleBtn])
+        let stack = NSStackView(views: [grab] + actionButtons + [batLabel, toggleBtn])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 1

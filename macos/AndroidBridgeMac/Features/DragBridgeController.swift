@@ -490,7 +490,7 @@ final class DragBridgeController: NSObject {
         let dragId = activeDragId
         TransferEngine.shared.captureDragDrop(dragId: dragId, displayId: activeDisplayId)
         captureFallbackTimer?.invalidate()
-        captureFallbackTimer = Timer.scheduledTimer(withTimeInterval: 0.035, repeats: false) { [weak self] _ in
+        captureFallbackTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.exitTriggered, !self.dropInjectedForCurrentDrag, self.activeDragId == dragId else { return }
                 self.performSyntheticScrcpyMouseUp()
@@ -505,7 +505,7 @@ final class DragBridgeController: NSObject {
         let dispW = phoneDisplayWidth > 0 ? phoneDisplayWidth : (isDexMode ? 1920 : 1080)
         let dispH = phoneDisplayHeight > 0 ? phoneDisplayHeight : (isDexMode ? 1080 : 2340)
         let dropPxX = max(64, Int(dispW * 0.5))
-        let dropPxY = max(64, Int(dispH * 0.5))
+        let dropPxY = max(140, Int(dispH * 0.22))
         let targetDisplayId = activeDisplayId
         let targetSerial = serial
         let dragIdSnap = activeDragId
@@ -513,20 +513,26 @@ final class DragBridgeController: NSObject {
 
         if axTrusted, scrcpyPID > 0 {
             let contentRect = activeContentRect()
-            let targetPt = CGPoint(
-                x: contentRect.midX.isFinite ? contentRect.midX : currentCGVideoRect.midX,
-                y: contentRect.midY.isFinite ? contentRect.midY : currentCGVideoRect.midY
-            )
+            let targetX = contentRect.midX.isFinite ? contentRect.midX : currentCGVideoRect.midX
+            let targetY = (contentRect.minY + contentRect.height * 0.22).isFinite
+                ? (contentRect.minY + contentRect.height * 0.22)
+                : currentCGVideoRect.midY
+            let targetPt = CGPoint(x: targetX, y: targetY)
+            let nudgePt = CGPoint(x: targetX + 3, y: targetY + 3)
             let pid = scrcpyPID
             if targetPt.x.isFinite, targetPt.y.isFinite {
-                // Move pointer inside the newly expanded MATCH_PARENT DragOverlayHost first so
-                // Android's DragState dispatches ACTION_DRAG_ENTERED/LOCATION onto DragOverlayHost
-                // instead of Samsung ShellDragAndDrop intercepting ACTION_DROP.
-                if let dragEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: targetPt, mouseButton: .left) {
-                    dragEvt.postToPid(pid)
+                // Move pointer inside the committed MATCH_PARENT DragOverlayHost (upper-center,
+                // away from Samsung One UI's center Pop-up View trigger zone) before releasing.
+                if let dragEvt1 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: targetPt, mouseButton: .left) {
+                    dragEvt1.postToPid(pid)
                 }
-                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.025) {
-                    if let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.020) {
+                    if let dragEvt2 = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: nudgePt, mouseButton: .left) {
+                        dragEvt2.postToPid(pid)
+                    }
+                }
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.045) {
+                    if let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: nudgePt, mouseButton: .left) {
                         upEvt.postToPid(pid)
                     }
                 }
@@ -944,9 +950,14 @@ private final class DragEventTapState: @unchecked Sendable {
             if type == .leftMouseUp {
                 isMouseDownInside = false
                 suppressScrcpy = false
+                lock.unlock()
+                // NEVER swallow leftMouseUp system-wide: Finder/Desktop MUST receive the drop!
+                return Unmanaged.passUnretained(event)
             }
+            // Once cursor exits scrcpy, pass all macOS drag events through immediately so
+            // NSDraggingSession tracks smoothly with zero lag across Finder and Desktop.
             lock.unlock()
-            return nil
+            return Unmanaged.passUnretained(event)
         }
 
         switch type {

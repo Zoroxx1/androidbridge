@@ -604,12 +604,19 @@ class BridgeAgentService : Service() {
                     params = makeFullCaptureParams()
                     try {
                         wm.updateViewLayout(container, params)
+                        container.requestLayout()
                         Log.i(TAG, "DragOverlayHost armed MATCH_PARENT alpha=0.85 on display=${display.displayId} dragId=$dragId")
                     } catch (t: Throwable) {
                         Log.w(TAG, "DragOverlayHost arm failed: ${t.message}")
+                        onArmed()
+                        return@post
                     }
+                    // Wait ~55ms (3+ vsync frames) so SurfaceFlinger & InputDispatcher commit the
+                    // MATCH_PARENT touchableRegion before Mac posts the synthetic drop.
+                    mainHandler.postDelayed({ onArmed() }, 55L)
+                } else {
+                    onArmed()
                 }
-                onArmed()
             }
         }
 
