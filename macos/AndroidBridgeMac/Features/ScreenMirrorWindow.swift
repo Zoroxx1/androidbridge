@@ -268,11 +268,14 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
     }
 
     func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool? = nil) {
+        var previousPID: pid_t = 0
         if let existing = scrcpyProcess, existing.isRunning {
+            previousPID = existing.processIdentifier
             existing.terminate()
             scrcpyProcess = nil
         }
         if adoptedScrcpyPID > 0 {
+            if previousPID == 0 { previousPID = adoptedScrcpyPID }
             kill(adoptedScrcpyPID, SIGTERM)
             adoptedScrcpyPID = 0
         }
@@ -312,7 +315,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             phoneIP: phoneIP,
             dexMode: dexMode,
             hidInputMode: effectiveHid,
-            config: config
+            config: config,
+            previousPID: previousPID
         )
     }
 
@@ -322,10 +326,23 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         phoneIP: String,
         dexMode: Bool,
         hidInputMode: Bool,
-        config: ScrcpyLaunchConfig
+        config: ScrcpyLaunchConfig,
+        previousPID: pid_t
     ) {
         let adbDir = (adbPath as NSString).deletingLastPathComponent
         DispatchQueue.global(qos: .userInitiated).async {
+            // Wait briefly for the previous scrcpy process to exit cleanly so two encoders/virtual displays never contend.
+            if previousPID > 0 {
+                let deadline = Date().addingTimeInterval(0.9)
+                while Date() < deadline && kill(previousPID, 0) == 0 {
+                    usleep(40_000)
+                }
+                if kill(previousPID, 0) == 0 {
+                    kill(previousPID, SIGKILL)
+                    usleep(80_000)
+                }
+            }
+
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             env["ADB"] = adbPath

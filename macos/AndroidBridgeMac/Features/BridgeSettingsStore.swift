@@ -205,7 +205,7 @@ final class BridgeSettingsStore: ObservableObject {
         let savedDexRes = d.string(forKey: "settings_dex_resolution") ?? "1920x1080"
         self.dexResolution = ["1920x1080", "2560x1440", "2560x1600"].contains(savedDexRes) ? savedDexRes : "1920x1080"
         let savedDexDpi = d.integer(forKey: "settings_dex_dpi")
-        self.dexDpi = [160, 200, 240].contains(savedDexDpi) ? savedDexDpi : 200
+        self.dexDpi = [160, 200, 240].contains(savedDexDpi) ? savedDexDpi : 240
         self.dexTurnScreenOff = bool("settings_dex_turn_screen_off", default: true)
         self.castDefaultHidInput = bool("settings_cast_hid_default", default: false)
 
@@ -293,6 +293,20 @@ final class BridgeSettingsStore: ObservableObject {
     private func persistMutedApps() {
         UserDefaults.standard.set(Array(mutedNotificationApps).sorted(), forKey: "settings_notif_muted_apps")
         UserDefaults.standard.set(mutedAppDisplayNames, forKey: "settings_notif_muted_app_names")
+    }
+
+    func resetCastDefaults() {
+        castBitrateMbps = 8
+        castMaxFps = 60
+        mirrorMaxDimension = 0
+        mirrorAudioForwarding = true
+        castStayAwake = true
+        mirrorTurnScreenOff = false
+        dexResolution = "1920x1080"
+        dexDpi = 240
+        dexTurnScreenOff = true
+        castDefaultHidInput = false
+        statusBanner = "Reset Mirror & DeX settings to smooth defaults"
     }
 
     private func markCastSettingsDirtyIfActive() {

@@ -234,7 +234,7 @@ enum CallHandler {
         NotificationRouter.activate()
     }
 
-    /// Initiates an outgoing call from Mac on the paired Android phone.
+    /// Initiates an outgoing call from Mac on the paired Android phone without hijacking phone/Mac audio.
     static func dialOut(number: String) {
         let cleaned = number.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
@@ -244,7 +244,6 @@ enum CallHandler {
             type: .dialOut,
             fields: ["number": cleaned]
         )
-        startAudio()
     }
 
     /// Cuts / hangs up an ongoing or dialing call from Mac.
@@ -342,7 +341,6 @@ enum CallHandler {
         )
         if value == "accept" {
             CallState.shared.beginPhase(.active)
-            startAudio()
         } else {
             stopAudio()
             CallState.shared.beginPhase(.idle)
@@ -353,7 +351,6 @@ enum CallHandler {
         if CallState.shared.phase == .ringing || CallState.shared.phase == .dialing {
             CallState.shared.beginPhase(.active)
         }
-        startAudio()
     }
 
     private nonisolated static func installMicTap(
@@ -478,6 +475,7 @@ enum CallHandler {
         if let audioEngine = engine {
             audioEngine.inputNode.removeTap(onBus: 0)
             audioEngine.stop()
+            audioEngine.reset()
         }
         engine = nil
         playerNode = nil

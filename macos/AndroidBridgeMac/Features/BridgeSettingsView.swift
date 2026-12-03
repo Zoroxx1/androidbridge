@@ -291,6 +291,20 @@ struct BridgeSettingsView: View {
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+
+            HStack {
+                Text("Recommended for smooth 60 fps wireless cast: 8 Mbps, 60 fps, Audio ON, DeX 1920×1080 / 240 dpi.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Reset to Smooth Defaults") {
+                    settings.resetCastDefaults()
+                    if ScreenMirrorWindow.shared.isCastActive {
+                        ScreenMirrorWindow.shared.restartActiveCastWithCurrentSettings()
+                    }
+                }
+                .controlSize(.small)
+            }
         }
     }
 

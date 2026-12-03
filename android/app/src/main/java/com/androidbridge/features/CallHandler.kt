@@ -81,6 +81,7 @@ class CallHandler(
     var isAudioActive: Boolean = false
         private set
 
+    private val audioLock = Any()
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
@@ -119,13 +120,13 @@ class CallHandler(
                 "contact_name" to contactName(num),
             ),
         )
-        startAudioRelay()
     }
 
     private fun onCallIdle() {
         val wasActive = callActiveOrRinging || isAudioActive
         callActiveOrRinging = false
         stopAudioRelay()
+        scheduleAudioModeRecovery()
         if (wasActive) {
             sink.sendPacket(Packet.build(Packet.TYPE to Packet.CALL_ENDED))
             Log.d("CallHandler", "Call ended — notified Mac")
@@ -302,7 +303,6 @@ class CallHandler(
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             appContext.startActivity(intent)
             Log.d("CallHandler", "Dialing out to $cleaned")
-            startAudioRelay()
         } catch (t: Throwable) {
             Log.w(TAG, "dialOut failed: ${t.message}")
         }
@@ -322,7 +322,6 @@ class CallHandler(
                     "contact_name" to contactName(num),
                 ),
             )
-            startAudioRelay()
         } catch (t: Throwable) {
             Log.w(TAG, "accept failed: ${t.message}")
         }
@@ -331,6 +330,7 @@ class CallHandler(
     private fun endOrDeclineCall() {
         callActiveOrRinging = false
         stopAudioRelay()
+        scheduleAudioModeRecovery()
         try {
             @Suppress("DEPRECATION")
             telecom.endCall()
@@ -343,69 +343,75 @@ class CallHandler(
     }
 
     private fun startAudioRelay() {
-        if (audioJob != null) return
-        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            Log.w(TAG, "RECORD_AUDIO missing — cannot start audio relay")
-            return
-        }
-        isAudioActive = true
-        ensureAudioTrack()
+        synchronized(audioLock) {
+            if (!callActiveOrRinging) {
+                Log.d(TAG, "Ignoring startAudioRelay while call is idle")
+                return
+            }
+            if (audioJob != null || audioRecord != null) return
+            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                Log.w(TAG, "RECORD_AUDIO missing — cannot start audio relay")
+                return
+            }
+            isAudioActive = true
+            ensureAudioTrack()
 
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(CHUNK_BYTES * 2)
-
-        val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            val minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                minBuf,
-            )
-        } catch (t: Throwable) {
-            Log.w(TAG, "AudioRecord init failed: ${t.message}")
-            stopAudioRelay()
-            return
-        }
+            ).coerceAtLeast(CHUNK_BYTES * 2)
 
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            stopAudioRelay()
-            return
-        }
+            val record = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf,
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "AudioRecord init failed: ${t.message}")
+                stopAudioRelay()
+                return
+            }
 
-        try {
-            if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(record.audioSessionId)?.apply {
-                    enabled = true
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                record.release()
+                stopAudioRelay()
+                return
+            }
+
+            try {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    echoCanceler = AcousticEchoCanceler.create(record.audioSessionId)?.apply {
+                        enabled = true
+                    }
+                }
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
+                        enabled = true
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+
+            audioRecord = record
+            sink.sendPacket(Packet.build(Packet.TYPE to Packet.AUDIO_START))
+            record.startRecording()
+
+            audioJob = ioScope.launch {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+                val buffer = ByteArray(CHUNK_BYTES)
+                while (isActive && isAudioActive) {
+                    val read = record.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        sink.sendBinary(buffer.copyOf(read))
+                    }
                 }
             }
-            if (NoiseSuppressor.isAvailable()) {
-                noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
-                    enabled = true
-                }
-            }
-        } catch (_: Throwable) {
+            Log.i(TAG, "call audio relay started (16kHz mono, 20ms frames)")
         }
-
-        audioRecord = record
-        sink.sendPacket(Packet.build(Packet.TYPE to Packet.AUDIO_START))
-        record.startRecording()
-
-        audioJob = ioScope.launch {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val buffer = ByteArray(CHUNK_BYTES)
-            while (isActive && isAudioActive) {
-                val read = record.read(buffer, 0, buffer.size)
-                if (read > 0) {
-                    sink.sendBinary(buffer.copyOf(read))
-                }
-            }
-        }
-        Log.i(TAG, "call audio relay started (16kHz mono, 20ms frames)")
     }
 
     private fun ensureAudioTrack() {
@@ -448,41 +454,57 @@ class CallHandler(
     }
 
     fun stopAudioRelay() {
-        val wasActive = isAudioActive || audioJob != null || audioRecord != null || audioTrack != null
-        isAudioActive = false
-        audioJob?.cancel()
-        audioJob = null
-        try {
-            echoCanceler?.release()
-            noiseSuppressor?.release()
-        } catch (_: Throwable) {
-        }
-        echoCanceler = null
-        noiseSuppressor = null
-        try {
-            audioRecord?.stop()
-            audioRecord?.release()
-        } catch (_: Throwable) {
-        }
-        audioRecord = null
-        try {
-            audioTrack?.stop()
-            audioTrack?.release()
-        } catch (_: Throwable) {
-        }
-        audioTrack = null
-        if (wasActive) {
+        val wasActive: Boolean
+        synchronized(audioLock) {
+            wasActive = isAudioActive || audioJob != null || audioRecord != null || audioTrack != null
+            isAudioActive = false
+            audioJob?.cancel()
+            audioJob = null
             try {
-                audioManager.isMicrophoneMute = false
-                @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = false
-                if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                    audioManager.mode = AudioManager.MODE_NORMAL
-                }
+                echoCanceler?.release()
+                noiseSuppressor?.release()
             } catch (_: Throwable) {
             }
+            echoCanceler = null
+            noiseSuppressor = null
+            try {
+                audioRecord?.stop()
+                audioRecord?.release()
+            } catch (_: Throwable) {
+            }
+            audioRecord = null
+            try {
+                audioTrack?.stop()
+                audioTrack?.release()
+            } catch (_: Throwable) {
+            }
+            audioTrack = null
+        }
+        resetPhoneAudioRoutingIfNeeded()
+        if (wasActive) {
             sink.sendPacket(Packet.build(Packet.TYPE to Packet.AUDIO_STOP))
             Log.i(TAG, "audio relay stopped")
+        }
+    }
+
+    private fun resetPhoneAudioRoutingIfNeeded() {
+        try {
+            audioManager.isMicrophoneMute = false
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = false
+            if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_NORMAL
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun scheduleAudioModeRecovery() {
+        ioScope.launch {
+            kotlinx.coroutines.delay(1_200L)
+            if (!callActiveOrRinging && !isAudioActive) {
+                resetPhoneAudioRoutingIfNeeded()
+            }
         }
     }
 
