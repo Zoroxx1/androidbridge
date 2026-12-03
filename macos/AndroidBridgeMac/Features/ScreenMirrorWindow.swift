@@ -516,11 +516,14 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir])
 
             let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
-            // RC-LAG30-4: Default wireless headroom (4M Mirror / 5M DeX when user is on default 8M)
-            // while honoring explicit low/high overrides and omitting --video-bit-rate when == 8M (saves 23 B).
-            let effectiveBitrateMbps: Int = (isWirelessSerial && config.bitrateMbps == 8)
-                ? (dexMode ? 5 : 4)
-                : config.bitrateMbps
+            // RC-LAG60: Clamp wireless bitrate ceiling to 6M (default 4M Mirror / 5M DeX at 8M setting)
+            // so high saved USB bitrates (12M/16M) never saturate Wi-Fi/hotspot links.
+            let effectiveBitrateMbps: Int
+            if isWirelessSerial {
+                effectiveBitrateMbps = (config.bitrateMbps == 8) ? (dexMode ? 5 : 4) : min(config.bitrateMbps, 6)
+            } else {
+                effectiveBitrateMbps = config.bitrateMbps
+            }
 
             var args = [
                 "-s", chosenSerial,
@@ -536,11 +539,11 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 args.append("--stay-awake")
             }
             if isWirelessSerial {
-                // RC-JITTER-2 & RC-LAG30-4: Client-side lockstep buffers (0 B on Android app_process argv).
+                // Responsive client-side PTS pacing buffers (0 B on Android app_process argv).
                 let (videoBufMs, audioBufMs): (Int, Int) = switch config.wirelessStreamProfile {
-                case "low": (50, 100)
-                case "smooth": (300, 300)
-                default: (200, 200)
+                case "low": (35, 100)
+                case "smooth": (130, 220)
+                default: (65, 140)
                 }
                 args.append("--video-buffer=\(videoBufMs)")
                 if !config.audioForwarding {
@@ -558,9 +561,10 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     args.append("--power-off-on-close")
                 }
             } else {
-                // RC-CRASH-1: Only pass --max-size when user explicitly sets a cap > 0 (saves 14 B).
-                if config.mirrorMaxDimension > 0 {
-                    args.append("--max-size=\(config.mirrorMaxDimension)")
+                // Cap wireless Mirror at 1600px by default (total cmdline ~162 B, safely < 215 B Samsung limit).
+                let effectiveMaxDim = (config.mirrorMaxDimension > 0) ? config.mirrorMaxDimension : (isWirelessSerial ? 1600 : 0)
+                if effectiveMaxDim > 0 {
+                    args.append("--max-size=\(effectiveMaxDim)")
                 }
                 if config.mirrorTurnScreenOff {
                     args.append("--turn-screen-off")
@@ -611,6 +615,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     mgr.activeCastSerial = chosenSerial
                     mgr.activeDexMode = dexMode
                     mgr.activeHidInputMode = hidInputMode
+                    ConnectionManager.shared.setCastActive(true)
                     CastControlsHUD.shared.show(serial: chosenSerial, dexMode: dexMode, hidInputMode: hidInputMode, scrcpyPID: scrcpyPID)
                     TransferEngine.shared.requestEnsureOverlays()
                 }
@@ -619,6 +624,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 TransferEngine.shared.setScrcpyActive(false)
                 NSLog("AndroidBridge: scrcpy launch failed: \(error.localizedDescription)")
                 Task { @MainActor in
+                    ConnectionManager.shared.setCastActive(false)
                     ScreenMirrorWindow.shared.show()
                     ConnectionManager.shared.send(type: .mirrorStart)
                 }
@@ -684,6 +690,9 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     mgr.scrcpyProcess = nil
                     mgr.activeCastSerial = nil
                     CastControlsHUD.shared.hide()
+                }
+                if !mgr.isCastActive {
+                    ConnectionManager.shared.setCastActive(false)
                 }
                 if status != 0, status != 15, !errTail.isEmpty {
                     NSLog("[MirrorClickGuard] scrcpy exited (\(status)): \(errTail)")

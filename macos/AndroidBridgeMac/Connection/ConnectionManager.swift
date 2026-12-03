@@ -60,6 +60,7 @@ final class ConnectionManager: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if case .connected = self.state { return }
+                if ScreenMirrorWindow.shared.isCastActive { return }
                 if self.state != .idle && self.socket == nil {
                     self.tryNextFallbackEndpoint()
                 }
@@ -269,17 +270,40 @@ final class ConnectionManager: ObservableObject {
         current.disconnect()
     }
 
+    /// Pauses background `.searching` retries & mDNS sweeps while scrcpy is actively streaming
+    /// so zero 60s TLS/ADB-forward reconnect attempts can stall the shared wireless adbd socket.
+    func setCastActive(_ active: Bool) {
+        if active {
+            if case .searching = state {
+                retryTimer?.invalidate()
+                retryTimer = nil
+                mdns.stop()
+            }
+        } else {
+            if case .searching = state, socket == nil {
+                scheduleRetry()
+            }
+        }
+    }
+
     private func scheduleRetry() {
         guard state != .idle else { return }
         state = .searching
         retryTimer?.invalidate()
+        retryTimer = nil
 
-        let isMirrorActive = ScreenMirrorWindow.shared.isCastActive
-        let delay: TimeInterval = isMirrorActive ? 60 : (retries < 12 ? 3 : 20)
+        // RC-LAG60: Completely pause background .searching retries while Mirror/DeX is streaming.
+        // setCastActive(false) resumes discovery immediately when scrcpy closes.
+        if ScreenMirrorWindow.shared.isCastActive {
+            return
+        }
+
+        let delay: TimeInterval = retries < 12 ? 3 : 20
         retries += 1
         retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.state == .searching, self.socket == nil else { return }
+                guard !ScreenMirrorWindow.shared.isCastActive else { return }
                 if TransferEngine.shared.hasActiveDevice {
                     self.tryNextFallbackEndpoint()
                     return
@@ -288,14 +312,11 @@ final class ConnectionManager: ObservableObject {
                 if self.retries % 2 == 1, let gateway = currentGateway {
                     self.endpoint = (gateway, 8765)
                     self.connectSocket(host: gateway, port: 8765)
-                } else if let endpoint = self.endpoint, (self.retries % 3 != 0 || ScreenMirrorWindow.shared.isCastActive) {
+                } else if let endpoint = self.endpoint, self.retries % 3 != 0 {
                     self.connectSocket(host: endpoint.host, port: endpoint.port)
                 } else {
-                    // RC-LAG30-1: Never cycle mdns.stop()/start() while Mirror/DeX is actively streaming.
-                    if !ScreenMirrorWindow.shared.isCastActive {
-                        self.mdns.stop()
-                        self.mdns.start()
-                    }
+                    self.mdns.stop()
+                    self.mdns.start()
                     if let target = currentGateway ?? self.endpoint?.host {
                         self.endpoint = (target, 8765)
                         self.connectSocket(host: target, port: 8765)

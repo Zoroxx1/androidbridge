@@ -110,6 +110,17 @@ final class TransferEngine: @unchecked Sendable {
         stateLock.lock()
         _isScrcpyActive = active
         stateLock.unlock()
+        ioQueue.async {
+            if active {
+                self.agentReconnectWork?.cancel()
+                self.agentReconnectWork = nil
+                self.reconnectWorkItem?.cancel()
+                self.reconnectWorkItem = nil
+            } else if self.isStarted && !self.isAsleep && !self.isConnected && !self.isConnecting && (self.hasActiveDevice || self.canUseWifiTlsLane) {
+                self.agentBackoffIndex = 0
+                self.scheduleAgentReconnect()
+            }
+        }
     }
     private var _hasActiveDevice = false
     private var _currentSerial: String = ""
@@ -475,14 +486,15 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func scheduleAgentReconnect() {
-        guard isStarted, !isAsleep, (hasActiveDevice || canUseWifiTlsLane), !isConnected, !isConnecting else { return }
-        // RC-LAG30-2: Use quiet 60s backoff during active Mirror/DeX streaming to avoid shared-socket churn.
-        let delays: [TimeInterval] = isScrcpyActive ? [60.0] : [2.0, 5.0, 15.0, 60.0]
+        // RC-LAG60: Completely pause background agent reconnects while Mirror/DeX is streaming.
+        // setScrcpyActive(false) resumes immediately when scrcpy closes.
+        guard isStarted, !isAsleep, !isScrcpyActive, (hasActiveDevice || canUseWifiTlsLane), !isConnected, !isConnecting else { return }
+        let delays: [TimeInterval] = [2.0, 5.0, 15.0, 60.0]
         let delay = delays[min(agentBackoffIndex, delays.count - 1)]
         agentBackoffIndex = min(agentBackoffIndex + 1, delays.count - 1)
         agentReconnectWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isStarted, !self.isAsleep, (self.hasActiveDevice || self.canUseWifiTlsLane), !self.isConnected, !self.isConnecting else { return }
+            guard let self, self.isStarted, !self.isAsleep, !self.isScrcpyActive, (self.hasActiveDevice || self.canUseWifiTlsLane), !self.isConnected, !self.isConnecting else { return }
             self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
         }
         agentReconnectWork = work
@@ -794,7 +806,7 @@ final class TransferEngine: @unchecked Sendable {
         readBuffer.removeAll(keepingCapacity: true)
 
         let canRetry = hasActiveDevice || canUseWifiTlsLane
-        if isStarted && !isAsleep && !wasAuthenticated && canRetry && reconnectAttempt < 4 {
+        if isStarted && !isAsleep && !isScrcpyActive && !wasAuthenticated && canRetry && reconnectAttempt < 4 {
             let graceDelays: [TimeInterval] = [0.25, 0.5, 1.0, 2.0]
             let delay = graceDelays[min(reconnectAttempt, graceDelays.count - 1)]
             reconnectAttempt += 1
