@@ -77,10 +77,11 @@ final class DragBridgeController: NSObject {
     private var eventTapSource: CFRunLoopSource?
     private let tapState = DragEventTapState()
 
-    var isEnabled: Bool = true {
+    /// Legacy Mirror/DeX edge-drag-out interception is disabled in favor of instant
+    /// Pick & Share -> DragReadyChip (right-click context menu & control bar button).
+    var isEnabled: Bool = false {
         didSet {
             if !isEnabled {
-                setEventTapEnabled(false)
                 cancelActiveDrag()
             }
         }
@@ -173,7 +174,7 @@ final class DragBridgeController: NSObject {
 
         tapState.updateGeometry(cgVideoRect: cgVideoRect, scrcpyPID: scrcpyPID, isDexMode: dexMode, deadZonePx: deadZonePx)
 
-        if (!active || !isEnabled) && !macSessionActive {
+        if !active && !macSessionActive {
             phoneDragActive = false
             exitTriggered = false
             dropInjectedForCurrentDrag = false
@@ -191,7 +192,7 @@ final class DragBridgeController: NSObject {
         TransferEngine.shared.updatePreferredSerial(serial)
         ensureMonitors()
         ensureEventTap()
-        setEventTapEnabled(active && isEnabled)
+        setEventTapEnabled(active)
         if hostWindow == nil {
             buildHostWindow()
         }
@@ -430,11 +431,46 @@ final class DragBridgeController: NSObject {
 
     // ------------------------------------------------------------- STAGE 2: Targeted CGEvent Dead-Zone Tap (0% Idle CPU)
 
+    func showScrcpyContextMenu(at screenPoint: NSPoint) {
+        guard isActiveCast else { return }
+        let menu = NSMenu(title: "AndroidBridge")
+        menu.autoenablesItems = false
+
+        let sendItem = NSMenuItem(title: "Send File from Phone…", action: #selector(menuPickFileFromPhone), keyEquivalent: "")
+        sendItem.target = self
+        sendItem.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Send File from Phone")
+        menu.addItem(sendItem)
+
+        let filesItem = NSMenuItem(title: "Open Phone Files", action: #selector(menuOpenPhoneFiles), keyEquivalent: "")
+        filesItem.target = self
+        filesItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "Open Phone Files")
+        menu.addItem(filesItem)
+
+        menu.addItem(.separator())
+
+        let backItem = NSMenuItem(title: "Back", action: #selector(menuSendBack), keyEquivalent: "")
+        backItem.target = self
+        backItem.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")
+        menu.addItem(backItem)
+
+        menu.popUp(positioning: nil, at: screenPoint, in: nil)
+    }
+
+    @objc private func menuPickFileFromPhone() {
+        CastControlsHUD.shared.triggerPickFileFromPhone()
+    }
+
+    @objc private func menuOpenPhoneFiles() {
+        PhoneFilesWindow.shared.show()
+    }
+
+    @objc private func menuSendBack() {
+        CastControlsHUD.shared.triggerBackKey()
+    }
+
     private func ensureEventTap() {
         guard eventTap == nil, AXIsProcessTrusted() else { return }
-        let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue)
-            | (1 << CGEventType.leftMouseDragged.rawValue)
-            | (1 << CGEventType.leftMouseUp.rawValue)
+        let mask: CGEventMask = (1 << CGEventType.rightMouseDown.rawValue)
         let refcon = Unmanaged.passUnretained(tapState).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -444,7 +480,7 @@ final class DragBridgeController: NSObject {
             callback: dragBridgeEventTapCallback,
             userInfo: refcon
         ) else {
-            NSLog("[DragBridge] CGEvent.tapCreate unavailable (Accessibility required for touch-slop dead zone)")
+            NSLog("[DragBridge] CGEvent.tapCreate unavailable for right-click context menu")
             return
         }
         tapState.setTap(tap)
@@ -961,6 +997,18 @@ private final class DragEventTapState: @unchecked Sendable {
         }
 
         switch type {
+        case .rightMouseDown:
+            if pid > 0 && rect.width > 10 && rect.contains(loc) && !event.flags.contains(.maskAlternate) {
+                lock.unlock()
+                Task { @MainActor in
+                    let mousePt = NSEvent.mouseLocation
+                    DragBridgeController.shared.showScrcpyContextMenu(at: mousePt)
+                }
+                return nil
+            }
+            lock.unlock()
+            return Unmanaged.passUnretained(event)
+
         case .leftMouseDown:
             if pid > 0 && rect.width > 10 && rect.contains(loc) {
                 isMouseDownInside = true

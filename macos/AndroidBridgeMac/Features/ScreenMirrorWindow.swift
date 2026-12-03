@@ -358,6 +358,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 "--video-bit-rate=8M",
                 "--max-fps=60",
                 "--stay-awake",
+                "--mouse-bind=++++:bhsn",
                 "--push-target=/sdcard/Download/AndroidBridge/",
             ]
             if dexMode {
@@ -1275,7 +1276,7 @@ final class CastControlsHUD: NSObject {
     var currentScrcpyPID: pid_t { scrcpyPID }
     var currentSerial: String { serial }
 
-    private static let expandedWidth: CGFloat = 286
+    private static let expandedWidth: CGFloat = 310
     private static let collapsedWidth: CGFloat = 50
     private static let stripHeight: CGFloat = 24
     private static let idleAlpha: CGFloat = 0.62
@@ -1890,12 +1891,13 @@ final class CastControlsHUD: NSObject {
         let homeBtn = makeIconBtn("circle", tooltip: "Home", action: #selector(tapHome))
         let recentsBtn = makeIconBtn("square.on.square", tooltip: "Recents", action: #selector(tapRecents))
         let appsBtn = makeIconBtn("square.grid.2x2", tooltip: "Apps Drawer", action: #selector(tapApps))
+        let sendBtn = makeIconBtn("square.and.arrow.up", tooltip: "Pick & Send File from Phone to Mac", action: #selector(pickFileFromPhone))
         let filesBtn = makeIconBtn("folder", tooltip: "Open Phone Files (⌘⇧P)", action: #selector(openPhoneFiles))
         let powerBtn = makeIconBtn("power", tooltip: "Phone Screen On/Off", action: #selector(tapPower))
         let modeBtn = makeIconBtn("desktopcomputer", tooltip: "Switch DeX / Normal Cast", action: #selector(toggleCastMode))
         let hidBtn = makeIconBtn(
             "keyboard",
-            tooltip: "Hardware UHID Input (captures cursor for gaming/DeX right-click; standard mode supports drag-out)",
+            tooltip: "Hardware UHID Input (captures cursor for gaming/DeX right-click)",
             action: #selector(toggleHidMode)
         )
         let toggleBtn = makeIconBtn("chevron.left.2", tooltip: "Collapse Controls", action: #selector(toggleCollapse))
@@ -1908,7 +1910,7 @@ final class CastControlsHUD: NSObject {
         batLabel.isHidden = true
         batteryLabel = batLabel
 
-        actionButtons = [backBtn, homeBtn, recentsBtn, appsBtn, filesBtn, powerBtn, modeBtn, hidBtn]
+        actionButtons = [backBtn, homeBtn, recentsBtn, appsBtn, sendBtn, filesBtn, powerBtn, modeBtn, hidBtn]
         modeButton = modeBtn
         hidButton = hidBtn
         collapseButton = toggleBtn
@@ -2080,6 +2082,21 @@ final class CastControlsHUD: NSObject {
     }
     @objc nonisolated private func tapPower() {
         MainActor.assumeIsolated { sendKeyEvent("KEYCODE_POWER", targetVirtualDisplay: false) }
+    }
+
+    func triggerPickFileFromPhone() {
+        let did = isDexMode ? (Int(cachedDexDisplayId ?? "0") ?? 0) : 0
+        TransferEngine.shared.requestPickFileOnPhone(displayId: did)
+    }
+
+    func triggerBackKey() {
+        sendKeyEvent("KEYCODE_BACK")
+    }
+
+    @objc nonisolated private func pickFileFromPhone() {
+        MainActor.assumeIsolated {
+            triggerPickFileFromPhone()
+        }
     }
 
     @objc nonisolated private func openPhoneFiles() {

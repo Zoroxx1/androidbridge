@@ -117,7 +117,6 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         bindActions()
         maybeAskForBatteryWhitelist()
         maybeAskForAllFilesAccess()
-        maybeAskForOverlayPermission()
         handleIncomingIntent(intent)
     }
 
@@ -159,7 +158,6 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         if (BridgeService.instance == null) {
             BridgeService.start(this)
         }
-        BridgeAgentService.instance?.ensureDragOverlays()
         refreshStatus()
         refreshPairingCard()
         if (notificationsAccessGranted() &&

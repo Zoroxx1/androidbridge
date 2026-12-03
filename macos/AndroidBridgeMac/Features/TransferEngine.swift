@@ -1489,4 +1489,8 @@ final class TransferEngine: @unchecked Sendable {
     func openPhoneNotificationSettings() {
         sendJSON(["type": "open_notif_settings"])
     }
+
+    func requestPickFileOnPhone(displayId: Int = 0) {
+        sendJSON(["type": "pick_file_to_mac", "displayId": displayId])
+    }
 }

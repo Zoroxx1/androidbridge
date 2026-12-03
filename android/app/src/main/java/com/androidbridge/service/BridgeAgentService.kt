@@ -157,7 +157,7 @@ class BridgeAgentService : Service() {
     private var running = false
 
     @Volatile
-    private var dragOutEnabled = true
+    private var dragOutEnabled = false
 
     private val bootstrapLock = Any()
     private var usbBootstrapToken: String = ""
@@ -1278,6 +1278,25 @@ class BridgeAgentService : Service() {
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                         )
                     } catch (_: Throwable) {
+                    }
+                }
+                "pick_file_to_mac" -> {
+                    val targetDisplayId = json.get("displayId")?.asInt ?: Display.DEFAULT_DISPLAY
+                    mainHandler.post {
+                        try {
+                            val pickIntent = Intent(this@BridgeAgentService, com.androidbridge.ui.MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                putExtra("action", "send_file")
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && targetDisplayId > 0) {
+                                val opts = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(targetDisplayId)
+                                startActivity(pickIntent, opts.toBundle())
+                            } else {
+                                startActivity(pickIntent)
+                            }
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "pick_file_to_mac failed: ${t.message}")
+                        }
                     }
                 }
             }
