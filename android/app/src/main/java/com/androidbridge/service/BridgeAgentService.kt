@@ -1830,7 +1830,7 @@ class BridgeAgentService : Service() {
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val mgr = getSystemService(NotificationManager::class.java) ?: return
-        val ch = NotificationChannel(CHANNEL_ID, "AndroidBridge Agent", NotificationManager.IMPORTANCE_LOW).apply {
+        val ch = NotificationChannel(CHANNEL_ID, "AndroidBridge Agent", NotificationManager.IMPORTANCE_MIN).apply {
             setShowBadge(false)
             setSound(null, null)
         }
@@ -1841,7 +1841,7 @@ class BridgeAgentService : Service() {
         val notif = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_bridge)
             .setContentTitle("AndroidBridge connected")
-            .setContentText("High-speed file & drag bridge active")
+            .setContentText("Connected to Mac")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()

@@ -30,7 +30,9 @@ final class DragBridgeController: NSObject {
     private var hostWindow: NSWindow?
     private var hostView: DragBridgeSurfaceView?
     private var dragMonitor: Any?
+    private var rightClickMonitor: Any?
     private var keyMonitor: Any?
+    private var lastContextMenuAt: CFAbsoluteTime = 0
 
     private var serial: String = ""
     private var isDexMode: Bool = false
@@ -389,9 +391,24 @@ final class DragBridgeController: NSObject {
         }
     }
 
+    private nonisolated static func installGlobalRightClickMonitor() -> Any? {
+        NSEvent.addGlobalMonitorForEvents(matching: .rightMouseDown) { event in
+            if event.modifierFlags.contains(.option) { return }
+            let loc = NSEvent.mouseLocation
+            Task { @MainActor in
+                let ctrl = DragBridgeController.shared
+                guard ctrl.isActiveCast, ctrl.currentVideoRect.contains(loc) else { return }
+                ctrl.showScrcpyContextMenu(at: loc)
+            }
+        }
+    }
+
     private func ensureMonitors() {
         if dragMonitor == nil {
             dragMonitor = Self.installGlobalMouseMonitor()
+        }
+        if rightClickMonitor == nil {
+            rightClickMonitor = Self.installGlobalRightClickMonitor()
         }
         if keyMonitor == nil {
             keyMonitor = Self.installLocalEscapeMonitor()
@@ -433,6 +450,11 @@ final class DragBridgeController: NSObject {
 
     func showScrcpyContextMenu(at screenPoint: NSPoint) {
         guard isActiveCast else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastContextMenuAt > 0.25 else { return }
+        lastContextMenuAt = now
+
+        if hostWindow == nil { buildHostWindow() }
         let menu = NSMenu(title: "AndroidBridge")
         menu.autoenablesItems = false
 
@@ -453,7 +475,18 @@ final class DragBridgeController: NSObject {
         backItem.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")
         menu.addItem(backItem)
 
-        menu.popUp(positioning: nil, at: screenPoint, in: nil)
+        if let win = hostWindow, let view = hostView {
+            win.setFrame(NSRect(x: screenPoint.x, y: screenPoint.y, width: 2, height: 2), display: false)
+            win.level = .popUpMenu
+            win.ignoresMouseEvents = false
+            win.orderFrontRegardless()
+            menu.popUp(positioning: nil, at: NSPoint(x: 2, y: 0), in: view)
+            win.ignoresMouseEvents = true
+            win.orderOut(nil)
+            win.level = .screenSaver
+        } else {
+            menu.popUp(positioning: nil, at: screenPoint, in: nil)
+        }
     }
 
     @objc private func menuPickFileFromPhone() {
