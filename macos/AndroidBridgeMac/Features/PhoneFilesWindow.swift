@@ -433,9 +433,10 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
                             return
                         }
                     }
-                    self.statusLabel.stringValue = "\(self.items.count) items · Drag out to Mac or drop files here"
+                    let laneTag = TransferEngine.shared.activeTransportLane.rawValue
+                    self.statusLabel.stringValue = "\(self.items.count) items · \(laneTag) · Drag out to Mac or drop files here"
                 case .failure(let err):
-                    self.statusLabel.stringValue = "Agent offline (\(err.localizedDescription)) — check ADB connection"
+                    self.statusLabel.stringValue = "Agent offline (\(err.localizedDescription)) — check Wi-Fi or ADB connection"
                 }
             }
         }

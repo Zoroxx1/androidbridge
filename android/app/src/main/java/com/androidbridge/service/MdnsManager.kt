@@ -42,6 +42,7 @@ class MdnsManager(context: Context) {
             serviceName = SERVICE_NAME
             serviceType = SERVICE_TYPE
             port = PORT
+            setAttribute("agentPort", BridgeAgentService.TLS_PORT.toString())
         }
 
         val registrationListener = object : NsdManager.RegistrationListener {

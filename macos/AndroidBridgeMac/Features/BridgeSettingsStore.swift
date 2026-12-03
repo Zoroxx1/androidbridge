@@ -113,6 +113,12 @@ final class BridgeSettingsStore: ObservableObject {
             markCastSettingsDirtyIfActive()
         }
     }
+    @Published var wirelessStreamProfile: String {
+        didSet {
+            UserDefaults.standard.set(wirelessStreamProfile, forKey: "settings_wireless_stream_profile")
+            markCastSettingsDirtyIfActive()
+        }
+    }
     /// Non-persisted indicator set when Mirror/DeX settings change while a cast session is running.
     @Published var castSettingsDirty: Bool = false
 
@@ -208,6 +214,8 @@ final class BridgeSettingsStore: ObservableObject {
         self.dexDpi = [160, 200, 240].contains(savedDexDpi) ? savedDexDpi : 240
         self.dexTurnScreenOff = bool("settings_dex_turn_screen_off", default: true)
         self.castDefaultHidInput = bool("settings_cast_hid_default", default: false)
+        let savedProfile = d.string(forKey: "settings_wireless_stream_profile") ?? "balanced"
+        self.wirelessStreamProfile = ["low", "balanced", "smooth"].contains(savedProfile) ? savedProfile : "balanced"
 
         self.dragOutEnabled = bool("settings_drag_out_enabled", default: false)
         let dz = d.double(forKey: "settings_drag_dead_zone_px")
@@ -306,6 +314,7 @@ final class BridgeSettingsStore: ObservableObject {
         dexDpi = 240
         dexTurnScreenOff = true
         castDefaultHidInput = false
+        wirelessStreamProfile = "balanced"
         statusBanner = "Reset Mirror & DeX settings to smooth defaults"
     }
 

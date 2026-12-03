@@ -50,6 +50,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import com.androidbridge.R
 import com.androidbridge.features.BatteryHandler
+import com.androidbridge.security.DeviceIdentity
 import com.androidbridge.shared.BridgePrefs
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -64,6 +65,10 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -91,6 +96,7 @@ class BridgeAgentService : Service() {
     companion object {
         private const val TAG = "AndroidBridge/agent"
         private const val ABSTRACT_SOCKET_NAME = "com.androidbridge.agent.v2"
+        const val TLS_PORT = 7789
         private const val PROTOCOL_VERSION = 2
         private const val CHUNK_SIZE = 256 * 1024
         private const val MAX_LIST_LIMIT = 2000
@@ -154,6 +160,9 @@ class BridgeAgentService : Service() {
     private var serverSocket: LocalServerSocket? = null
 
     @Volatile
+    private var tlsServerSocket: SSLServerSocket? = null
+
+    @Volatile
     private var running = false
 
     @Volatile
@@ -201,6 +210,11 @@ class BridgeAgentService : Service() {
         } catch (_: Throwable) {
         }
         serverSocket = null
+        try {
+            tlsServerSocket?.close()
+        } catch (_: Throwable) {
+        }
+        tlsServerSocket = null
         for (c in clients) c.close()
         clients.clear()
         for (job in dragExpiryJobs.values) job.cancel()
@@ -883,7 +897,31 @@ class BridgeAgentService : Service() {
         return mac.doFinal(message.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
 
-    private fun verifyAuth(mode: String, nonce: String, providedHmac: String): Boolean {
+    private interface AgentTransport {
+        val inputStream: InputStream
+        val outputStream: OutputStream
+        val isTls: Boolean
+        fun setSoTimeout(timeoutMs: Int)
+        fun close()
+    }
+
+    private class LocalSocketTransport(private val socket: LocalSocket) : AgentTransport {
+        override val inputStream: InputStream get() = socket.inputStream
+        override val outputStream: OutputStream get() = socket.outputStream
+        override val isTls: Boolean = false
+        override fun setSoTimeout(timeoutMs: Int) { socket.soTimeout = timeoutMs }
+        override fun close() { try { socket.close() } catch (_: Throwable) {} }
+    }
+
+    private class SslSocketTransport(private val socket: SSLSocket) : AgentTransport {
+        override val inputStream: InputStream get() = socket.inputStream
+        override val outputStream: OutputStream get() = socket.outputStream
+        override val isTls: Boolean = true
+        override fun setSoTimeout(timeoutMs: Int) { socket.soTimeout = timeoutMs }
+        override fun close() { try { socket.close() } catch (_: Throwable) {} }
+    }
+
+    private fun verifyAuth(mode: String, nonce: String, providedHmac: String, allowUsbBootstrap: Boolean): Boolean {
         if (providedHmac.length != 64) return false
         return when (mode) {
             "paired" -> {
@@ -893,6 +931,7 @@ class BridgeAgentService : Service() {
                 MessageDigest.isEqual(expected.toByteArray(Charsets.UTF_8), providedHmac.lowercase().toByteArray(Charsets.UTF_8))
             }
             "usb_bootstrap" -> {
+                if (!allowUsbBootstrap) return false
                 val token = synchronized(bootstrapLock) {
                     if (usbBootstrapToken.isNotEmpty() && SystemClock.elapsedRealtime() <= usbBootstrapExpiresAt) {
                         usbBootstrapToken
@@ -916,7 +955,7 @@ class BridgeAgentService : Service() {
         }
     }
 
-    // ------------------------------------------------------------- Abstract UNIX Domain Socket Server (SEC-01)
+    // ------------------------------------------------------------- Abstract UNIX + Wi-Fi TLS Dual-Lane Server (SEC-01 & Part 5A)
 
     private fun startServer() {
         running = true
@@ -937,11 +976,49 @@ class BridgeAgentService : Service() {
                         try { socket.close() } catch (_: Throwable) {}
                         continue
                     }
-                    val session = ClientSession(socket)
+                    val session = ClientSession(LocalSocketTransport(socket))
                     serviceScope.launch { session.runLoop() }
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "agent server failed: ${t.message}")
+            }
+        }
+        startTlsServer()
+    }
+
+    private fun startTlsServer() {
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val sslCtx = DeviceIdentity.sslContext(this@BridgeAgentService) ?: run {
+                    Log.e(TAG, "Part 5A TLS listener skipped: DeviceIdentity sslContext unavailable")
+                    return@launch
+                }
+                val factory = sslCtx.serverSocketFactory
+                val ss = (factory.createServerSocket(TLS_PORT, 16, InetAddress.getByName("0.0.0.0")) as SSLServerSocket).apply {
+                    reuseAddress = true
+                }
+                tlsServerSocket = ss
+                Log.i(TAG, "BridgeAgentService Wi-Fi TLS listening on 0.0.0.0:$TLS_PORT")
+                while (running) {
+                    val rawSocket = try {
+                        ss.accept() as SSLSocket
+                    } catch (_: Throwable) {
+                        if (!running) break else continue
+                    }
+                    serviceScope.launch(Dispatchers.IO) {
+                        try {
+                            rawSocket.soTimeout = 5_000
+                            rawSocket.startHandshake()
+                            val session = ClientSession(SslSocketTransport(rawSocket))
+                            session.runLoop()
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Part 5A Wi-Fi TLS client rejected: ${t.message}")
+                            try { rawSocket.close() } catch (_: Throwable) {}
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Part 5A Wi-Fi TLS server failed: ${t.message}")
             }
         }
     }
@@ -1016,9 +1093,9 @@ class BridgeAgentService : Service() {
 
     // ------------------------------------------------------------- Per-Client Framing Session
 
-    private inner class ClientSession(private val socket: LocalSocket) {
-        private val input = DataInputStream(BufferedInputStream(socket.inputStream, 65536))
-        private val output = DataOutputStream(BufferedOutputStream(socket.outputStream, 65536))
+    private inner class ClientSession(private val transport: AgentTransport) {
+        private val input = DataInputStream(BufferedInputStream(transport.inputStream, 65536))
+        private val output = DataOutputStream(BufferedOutputStream(transport.outputStream, 65536))
         private val writeLock = Any()
         private val cancelledIds = ConcurrentHashMap.newKeySet<Int>()
         private val activePushes = ConcurrentHashMap<Int, PushState>()
@@ -1073,10 +1150,7 @@ class BridgeAgentService : Service() {
             reconcileDragOverlays()
             for (push in activePushes.values) push.abort()
             activePushes.clear()
-            try {
-                socket.close()
-            } catch (_: Throwable) {
-            }
+            transport.close()
         }
 
         fun runLoop() {
@@ -1084,7 +1158,7 @@ class BridgeAgentService : Service() {
             secureRandom.nextBytes(nonceBytes)
             val nonceHex = nonceBytes.joinToString("") { "%02x".format(it) }
             try {
-                socket.soTimeout = 5_000
+                transport.setSoTimeout(5_000)
                 sendJson(
                     JsonObject().apply {
                         addProperty("type", "hello")
@@ -1107,13 +1181,13 @@ class BridgeAgentService : Service() {
                 val msgType = authJson.get("type")?.asString ?: ""
                 val mode = authJson.get("mode")?.asString ?: ""
                 val hmac = authJson.get("hmac")?.asString ?: ""
-                if (msgType != "auth" || !verifyAuth(mode, nonceHex, hmac)) {
-                    Log.w(TAG, "SEC-01 auth failed mode=$mode")
+                if (msgType != "auth" || !verifyAuth(mode, nonceHex, hmac, allowUsbBootstrap = !transport.isTls)) {
+                    Log.w(TAG, "SEC-01 auth failed mode=$mode tls=${transport.isTls}")
                     sendError(0, "unauthorized", "unauthorized")
                     return
                 }
                 authenticated = true
-                socket.soTimeout = 0
+                transport.setSoTimeout(0)
                 clients.add(this)
                 reconcileDragOverlays()
                 sendJson(JsonObject().apply { addProperty("type", "auth_ok") })

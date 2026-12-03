@@ -49,6 +49,8 @@ targets:
         NSLocalNetworkUsageDescription: "AndroidBridge discovers your paired Android phone on the local Wi-Fi network."
         NSBonjourServices:
           - _androidbridge._tcp
+          - _adb-tls-pairing._tcp
+          - _adb-tls-connect._tcp
         NSAppleEventsUsageDescription: "AndroidBridge reads the active browser tab URL to hand it off to your phone."
     dependencies:
       - package: Starscream

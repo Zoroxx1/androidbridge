@@ -41,12 +41,19 @@ enum AgentFetchSource: Sendable {
 /// - Disk-cached thumbnails in `~/Library/Caches/AndroidBridgeThumbs` keyed by `path + mtime`.
 final class TransferEngine: @unchecked Sendable {
 
+    enum ActiveTransportLane: String, Sendable {
+        case disconnected = "Disconnected"
+        case usbAdb = "USB / ADB"
+        case wifiTls = "Wi-Fi TLS"
+    }
+
     static let shared = TransferEngine()
 
     static let connectionStateDidChangeNotification = Notification.Name("AndroidBridgeTransferEngineConnectionChanged")
     static let adbDeviceDetectedNotification = Notification.Name("AndroidBridgeTransferEngineAdbDeviceDetected")
 
     private static let abstractSocketName = "com.androidbridge.agent.v2"
+    private static let defaultWifiTlsPort: UInt16 = 7789
     private static let protocolVersion = 2
     private static let chunkSize = 256 * 1024
     private static let frameJSON: UInt8 = 0x01
@@ -71,6 +78,11 @@ final class TransferEngine: @unchecked Sendable {
     private var reconnectWorkItem: DispatchWorkItem?
     private var agentReconnectWork: DispatchWorkItem?
     private var agentBackoffIndex = 0
+    private var wifiAgentHosts: [String] = []
+    private var wifiAgentPort: UInt16 = defaultWifiTlsPort
+    private var wifiHostTryIndex = 0
+    private var activeLaneCandidate: ActiveTransportLane = .disconnected
+    private var activeWifiHost: String = ""
 
     var hasActiveDevice: Bool {
         stateLock.lock()
@@ -82,8 +94,14 @@ final class TransferEngine: @unchecked Sendable {
         defer { stateLock.unlock() }
         return _currentSerial
     }
+    var activeTransportLane: ActiveTransportLane {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _activeTransportLane
+    }
     private var _hasActiveDevice = false
     private var _currentSerial: String = ""
+    private var _activeTransportLane: ActiveTransportLane = .disconnected
     private var activeControlForwardPort: UInt16 = 0
     private var activeControlForwardSerial: String = ""
     private var trackerConnection: NWConnection?
@@ -160,6 +178,36 @@ final class TransferEngine: @unchecked Sendable {
             self.isStarted = true
             self.installSleepWakeObservers()
             self.startAdbDeviceTracker()
+        }
+    }
+
+    /// Part 5A + Hotspot Safeguard 5.1: Accepts the phone's active control host and full `lanHosts`
+    /// list (`swlan0` hotspot + `wlan0`) so TransferEngine can connect over pin-verified Wi-Fi TLS :7789
+    /// with zero USB cable or ADB forward required.
+    func updateWirelessAgentHint(primaryHost: String?, lanHosts: [String], port: Int = 7789) {
+        var ordered: [String] = []
+        func appendIfValid(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return }
+            guard trimmed != "127.0.0.1" else { return }
+            var addr = in_addr()
+            guard trimmed.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return }
+            if !ordered.contains(trimmed) {
+                ordered.append(trimmed)
+            }
+        }
+        appendIfValid(primaryHost)
+        for host in lanHosts {
+            appendIfValid(host)
+        }
+        let resolvedHosts = ordered
+        let resolvedPort = UInt16(clamping: port > 0 ? port : Int(Self.defaultWifiTlsPort))
+        ioQueue.async {
+            self.wifiAgentHosts = resolvedHosts
+            self.wifiAgentPort = resolvedPort
+            self.wifiHostTryIndex = 0
+            if self.isStarted && !self.isAsleep && !self.isConnected && !self.isConnecting && !resolvedHosts.isEmpty {
+                self.ensureConnected()
+            }
         }
     }
 
@@ -335,14 +383,17 @@ final class TransferEngine: @unchecked Sendable {
             stateLock.lock()
             _hasActiveDevice = false
             _currentSerial = ""
+            let currentLane = _activeTransportLane
             stateLock.unlock()
-            reconnectWorkItem?.cancel()
-            reconnectWorkItem = nil
-            agentReconnectWork?.cancel()
-            agentReconnectWork = nil
             cleanupControlForward()
-            if isConnected || isConnecting {
+            if currentLane == .usbAdb || (isConnecting && activeLaneCandidate == .usbAdb) {
+                reconnectWorkItem?.cancel()
+                reconnectWorkItem = nil
+                agentReconnectWork?.cancel()
+                agentReconnectWork = nil
                 connection?.cancel()
+            } else if !isConnected && !isConnecting && !wifiAgentHosts.isEmpty {
+                ensureConnected()
             }
             return
         }
@@ -380,14 +431,18 @@ final class TransferEngine: @unchecked Sendable {
         ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private var canUseWifiTlsLane: Bool {
+        !wifiAgentHosts.isEmpty && KeychainManager.load() != nil && KeychainManager.loadFingerprint() != nil
+    }
+
     private func scheduleAgentReconnect() {
-        guard isStarted, !isAsleep, hasActiveDevice, !isConnected, !isConnecting else { return }
+        guard isStarted, !isAsleep, (hasActiveDevice || canUseWifiTlsLane), !isConnected, !isConnecting else { return }
         let delays: [TimeInterval] = [1.0, 2.0, 5.0, 15.0]
         let delay = delays[min(agentBackoffIndex, delays.count - 1)]
         agentBackoffIndex = min(agentBackoffIndex + 1, delays.count - 1)
         agentReconnectWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isStarted, !self.isAsleep, self.hasActiveDevice, !self.isConnected, !self.isConnecting else { return }
+            guard let self, self.isStarted, !self.isAsleep, (self.hasActiveDevice || self.canUseWifiTlsLane), !self.isConnected, !self.isConnecting else { return }
             self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
         }
         agentReconnectWork = work
@@ -401,21 +456,36 @@ final class TransferEngine: @unchecked Sendable {
         reconnectWorkItem = nil
         agentReconnectWork?.cancel()
         agentReconnectWork = nil
-        guard let serial = explicitSerial ?? resolveOnlineSerial() else {
-            isConnecting = false
+        if let serial = explicitSerial ?? resolveOnlineSerial() {
+            activeSerial = serial
+            stateLock.lock()
+            _hasActiveDevice = true
+            _currentSerial = serial
+            stateLock.unlock()
+            if let port = establishAdbForward(serial: serial) {
+                activeLaneCandidate = .usbAdb
+                activeWifiHost = ""
+                openTCPConnection(port: port)
+                return
+            }
+        }
+        if tryOpenWifiTlsLane() {
             return
         }
-        activeSerial = serial
-        stateLock.lock()
-        _hasActiveDevice = true
-        _currentSerial = serial
-        stateLock.unlock()
-        guard let port = establishAdbForward(serial: serial) else {
-            isConnecting = false
+        isConnecting = false
+        if hasActiveDevice || canUseWifiTlsLane {
             scheduleAgentReconnect()
-            return
         }
-        openTCPConnection(port: port)
+    }
+
+    private func tryOpenWifiTlsLane() -> Bool {
+        guard canUseWifiTlsLane else { return false }
+        let host = wifiAgentHosts[wifiHostTryIndex % wifiAgentHosts.count]
+        wifiHostTryIndex += 1
+        activeLaneCandidate = .wifiTls
+        activeWifiHost = host
+        openWifiTLSConnection(host: host, port: wifiAgentPort)
+        return true
     }
 
     private func resolveOnlineSerial() -> String? {
@@ -597,6 +667,57 @@ final class TransferEngine: @unchecked Sendable {
         conn.start(queue: ioQueue)
     }
 
+    /// Part 5A: Pin-verified Wi-Fi TLS client to `BridgeAgentService` (:7789).
+    private func openWifiTLSConnection(host: String, port: UInt16) {
+        if let old = connection {
+            connection = nil
+            old.cancel()
+        }
+        readBuffer.removeAll(keepingCapacity: true)
+        isAuthenticated = false
+
+        guard let nwPort = NWEndpoint.Port(rawValue: port), let pinnedFp = KeychainManager.loadFingerprint(), !pinnedFp.isEmpty else {
+            isConnecting = false
+            return
+        }
+        let tlsOptions = NWProtocolTLS.Options()
+        sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
+        sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, secTrust, completion in
+            let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
+            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first else {
+                completion(false)
+                return
+            }
+            let observed = ConnectionTrust.fingerprint(of: leaf)
+            let ok = observed == pinnedFp
+            if !ok {
+                NSLog("AndroidBridge/TransferEngine: Wi-Fi TLS pin mismatch observed=\(observed)")
+            }
+            completion(ok)
+        }, ioQueue)
+
+        let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        connection = conn
+
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn, self.connection === conn else { return }
+            switch state {
+            case .ready:
+                NSLog("AndroidBridge/TransferEngine: Wi-Fi TLS connected to \(host):\(port), awaiting challenge")
+                self.receiveNext(on: conn)
+            case .failed(let err):
+                NSLog("AndroidBridge/TransferEngine: Wi-Fi TLS failed (\(host):\(port)): \(err.localizedDescription)")
+                self.handleDisconnect(for: conn)
+            case .cancelled:
+                self.handleDisconnect(for: conn)
+            default:
+                break
+            }
+        }
+        conn.start(queue: ioQueue)
+    }
+
     private func handleDisconnect(for conn: NWConnection? = nil) {
         if let conn, self.connection !== conn { return }
         let wasAuthenticated = isAuthenticated
@@ -605,17 +726,22 @@ final class TransferEngine: @unchecked Sendable {
         isConnected = false
         isConnecting = false
         isAuthenticated = false
+        activeLaneCandidate = .disconnected
+        activeWifiHost = ""
+        stateLock.lock()
+        _activeTransportLane = .disconnected
+        stateLock.unlock()
         readBuffer.removeAll(keepingCapacity: true)
         cleanupActiveForward()
 
-        let stillPresent = hasActiveDevice
-        if isStarted && !isAsleep && !wasAuthenticated && stillPresent && reconnectAttempt < 4 {
+        let canRetry = hasActiveDevice || canUseWifiTlsLane
+        if isStarted && !isAsleep && !wasAuthenticated && canRetry && reconnectAttempt < 4 {
             let graceDelays: [TimeInterval] = [0.25, 0.5, 1.0, 2.0]
             let delay = graceDelays[min(reconnectAttempt, graceDelays.count - 1)]
             reconnectAttempt += 1
             reconnectWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.isStarted, !self.isAsleep, self.hasActiveDevice else { return }
+                guard let self, self.isStarted, !self.isAsleep, (self.hasActiveDevice || self.canUseWifiTlsLane) else { return }
                 self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
             }
             reconnectWorkItem = work
@@ -627,7 +753,7 @@ final class TransferEngine: @unchecked Sendable {
         if wasConnected {
             onConnectionChanged?(false, "")
             DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": false, "serial": ""])
+                NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": false, "serial": "", "lane": ActiveTransportLane.disconnected.rawValue])
                 Task { @MainActor in
                     if case .connected = ConnectionManager.shared.state {
                         // Wi-Fi bridge still active
@@ -656,7 +782,7 @@ final class TransferEngine: @unchecked Sendable {
         for (_, cb) in pw { cb(.failure(err)) }
         for (_, st) in sw { st.onDone() }
 
-        if isStarted && !isAsleep && stillPresent {
+        if isStarted && !isAsleep && canRetry {
             scheduleAgentReconnect()
         }
     }
@@ -761,26 +887,26 @@ final class TransferEngine: @unchecked Sendable {
 
         switch type {
         case "hello":
-            // FIX-P1-D & FIX-RC2-2: Strictly require non-empty challenge nonce; prefer paired token first,
-            // keeping pendingBootstrapToken intact until auth_ok so stale Keychain can fall back immediately.
+            // FIX-P1-D & FIX-RC2-2 & Part 5A: Require non-empty challenge nonce; over Wi-Fi TLS only `paired` is allowed.
             let nonce = json["nonce"] as? String ?? ""
             guard !nonce.isEmpty else {
                 connection?.cancel()
                 return
             }
             let phoneHasPaired = (json["has_paired_token"] as? Bool) ?? false
+            let isWifiLane = activeLaneCandidate == .wifiTls
             let mode: String
             let secret: String
             if !forceBootstrapNextAttempt, phoneHasPaired, let paired = KeychainManager.load(), !paired.isEmpty {
                 mode = "paired"
                 secret = paired
-            } else if !pendingBootstrapToken.isEmpty {
+            } else if !isWifiLane, !pendingBootstrapToken.isEmpty {
                 mode = "usb_bootstrap"
                 secret = pendingBootstrapToken
                 pendingBootstrapToken = ""
                 forceBootstrapNextAttempt = false
             } else {
-                NSLog("AndroidBridge/TransferEngine: no usable credentials (phoneHasPaired=\(phoneHasPaired)); cancelling")
+                NSLog("AndroidBridge/TransferEngine: no usable credentials (lane=\(activeLaneCandidate.rawValue), phoneHasPaired=\(phoneHasPaired)); cancelling")
                 connection?.cancel()
                 return
             }
@@ -790,6 +916,7 @@ final class TransferEngine: @unchecked Sendable {
 
         case "auth_ok":
             let authedMode = lastAttemptedAuthMode.isEmpty ? "v2" : lastAttemptedAuthMode
+            let establishedLane: ActiveTransportLane = activeLaneCandidate == .disconnected ? .usbAdb : activeLaneCandidate
             isConnecting = false
             isConnected = true
             isAuthenticated = true
@@ -802,8 +929,14 @@ final class TransferEngine: @unchecked Sendable {
             reconnectWorkItem = nil
             agentReconnectWork?.cancel()
             agentReconnectWork = nil
-            stateLock.lock(); _hasActiveDevice = true; stateLock.unlock()
-            NSLog("AndroidBridge/TransferEngine: authenticated v2 session via \(authedMode) on ephemeral port \(activeForwardPort)")
+            stateLock.lock()
+            _activeTransportLane = establishedLane
+            if establishedLane == .usbAdb {
+                _hasActiveDevice = true
+            }
+            stateLock.unlock()
+            let endpointDesc = establishedLane == .wifiTls ? "\(activeWifiHost):\(wifiAgentPort)" : "ephemeral port \(activeForwardPort)"
+            NSLog("AndroidBridge/TransferEngine: authenticated v2 session via \(authedMode) over \(establishedLane.rawValue) (\(endpointDesc))")
             let queued = pendingJSONFrames
             pendingJSONFrames.removeAll(keepingCapacity: false)
             for frame in queued {
@@ -811,12 +944,18 @@ final class TransferEngine: @unchecked Sendable {
             }
             sendJSON(["type": "sync_notifications"])
             sendJSON(["type": "ensure_overlays"])
-            let serialSnap = activeSerial
+            let serialSnap = establishedLane == .usbAdb ? activeSerial : activeWifiHost
             onConnectionChanged?(true, serialSnap)
             DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": true, "serial": serialSnap])
-                Task { @MainActor in
-                    ScreenMirrorWindow.shared.adoptExistingScrcpyIfNeeded()
+                NotificationCenter.default.post(
+                    name: Self.connectionStateDidChangeNotification,
+                    object: nil,
+                    userInfo: ["connected": true, "serial": serialSnap, "lane": establishedLane.rawValue]
+                )
+                if establishedLane == .usbAdb {
+                    Task { @MainActor in
+                        ScreenMirrorWindow.shared.adoptExistingScrcpyIfNeeded()
+                    }
                 }
             }
 

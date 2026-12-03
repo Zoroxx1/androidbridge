@@ -243,6 +243,20 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         return (resolvedSerial, dexMode, hidMode)
     }
 
+    struct ScrcpyLaunchConfig: Sendable {
+        let bitrateMbps: Int
+        let maxFps: Int
+        let stayAwake: Bool
+        let mirrorMaxDimension: Int
+        let audioForwarding: Bool
+        let mirrorTurnScreenOff: Bool
+        let dexResolution: String
+        let dexDpi: Int
+        let dexTurnScreenOff: Bool
+        let pushTarget: String
+        let wirelessStreamProfile: String
+    }
+
     var isCastActive: Bool {
         if let existing = scrcpyProcess, existing.isRunning { return true }
         if adoptedScrcpyPID > 0, kill(adoptedScrcpyPID, 0) == 0 { return true }
@@ -254,12 +268,20 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         requestStartAndShow(dexMode: activeDexMode, hidInputMode: activeHidInputMode)
     }
 
-    func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool = false) {
+    private var launchGeneration: UInt64 = 0
+
+    func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool? = nil) {
+        launchGeneration &+= 1
+        let currentGen = launchGeneration
+
+        var previousPID: pid_t = 0
         if let existing = scrcpyProcess, existing.isRunning {
+            previousPID = existing.processIdentifier
             existing.terminate()
             scrcpyProcess = nil
         }
         if adoptedScrcpyPID > 0 {
+            if previousPID == 0 { previousPID = adoptedScrcpyPID }
             kill(adoptedScrcpyPID, SIGTERM)
             adoptedScrcpyPID = 0
         }
@@ -273,7 +295,25 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             return
         }
 
-        BridgeSettingsStore.shared.castSettingsDirty = false
+        let settings = BridgeSettingsStore.shared
+        let effectiveHid = hidInputMode ?? settings.castDefaultHidInput
+        let rawPush = settings.phoneDropFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pushTarget = rawPush.isEmpty ? "/sdcard/Download/AndroidBridge" : rawPush
+        let config = ScrcpyLaunchConfig(
+            bitrateMbps: max(2, min(settings.castBitrateMbps, 32)),
+            maxFps: max(15, min(settings.castMaxFps, 120)),
+            stayAwake: settings.castStayAwake,
+            mirrorMaxDimension: settings.mirrorMaxDimension,
+            audioForwarding: settings.mirrorAudioForwarding,
+            mirrorTurnScreenOff: settings.mirrorTurnScreenOff,
+            dexResolution: settings.dexResolution,
+            dexDpi: settings.dexDpi,
+            dexTurnScreenOff: settings.dexTurnScreenOff,
+            pushTarget: pushTarget,
+            wirelessStreamProfile: settings.wirelessStreamProfile
+        )
+        settings.castSettingsDirty = false
+
         let rawHost = ConnectionManager.shared.connectedHost ?? ""
         let phoneIP = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
         Self.launchScrcpyInBackground(
@@ -281,7 +321,10 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             adbPath: adbPath,
             phoneIP: phoneIP,
             dexMode: dexMode,
-            hidInputMode: hidInputMode
+            hidInputMode: effectiveHid,
+            config: config,
+            previousPID: previousPID,
+            generation: currentGen
         )
     }
 
@@ -290,10 +333,31 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         adbPath: String,
         phoneIP: String,
         dexMode: Bool,
-        hidInputMode: Bool
+        hidInputMode: Bool,
+        config: ScrcpyLaunchConfig,
+        previousPID: pid_t,
+        generation: UInt64
     ) {
         let adbDir = (adbPath as NSString).deletingLastPathComponent
         DispatchQueue.global(qos: .userInitiated).async {
+            if previousPID > 0 {
+                let deadline = Date().addingTimeInterval(0.9)
+                while Date() < deadline && kill(previousPID, 0) == 0 {
+                    usleep(40_000)
+                }
+                if kill(previousPID, 0) == 0 {
+                    kill(previousPID, SIGKILL)
+                    usleep(80_000)
+                }
+            }
+            let killLocal = Process()
+            killLocal.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            killLocal.arguments = ["-x", "scrcpy"]
+            killLocal.standardOutput = FileHandle.nullDevice
+            killLocal.standardError = FileHandle.nullDevice
+            try? killLocal.run()
+            killLocal.waitUntilExit()
+
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             env["ADB"] = adbPath
@@ -353,6 +417,10 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 return
             }
 
+            // Ensure no orphaned scrcpy-server remains on the phone before launching the new session.
+            _ = runAdb(["-s", chosenSerial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' 2>/dev/null || true"])
+            usleep(180_000)
+
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: scrcpyPath)
             proc.environment = env
@@ -363,22 +431,52 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 _ = runAdb(["-s", chosenSerial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "1"])
             }
 
-            _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", "/sdcard/Download/AndroidBridge"])
+            let cleanPushDir = config.pushTarget.hasSuffix("/") ? String(config.pushTarget.dropLast()) : config.pushTarget
+            let pushTargetArg = cleanPushDir + "/"
+            _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir])
             var args = [
                 "-s", chosenSerial,
                 "--window-title", dexMode ? "AndroidBridge — Desktop (DeX)" : "AndroidBridge — Screen Cast",
-                "--video-bit-rate=8M",
-                "--max-fps=60",
-                "--stay-awake",
+                "--video-bit-rate=\(config.bitrateMbps)M",
+                "--max-fps=\(config.maxFps)",
                 "--mouse-bind=----:++++",
-                "--push-target=/sdcard/Download/AndroidBridge/",
+                "--push-target=\(pushTargetArg)",
             ]
+            let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
+            if config.stayAwake {
+                args.append("--stay-awake")
+            }
+            if isWirelessSerial {
+                let (videoBufMs, audioBufMs): (Int, Int) = switch config.wirelessStreamProfile {
+                case "low": (25, 100)
+                case "smooth": (130, 240)
+                default: (65, 180)
+                }
+                // Client-side PTS pacing & audio jitter buffer (0 bytes added to Android app_process cmdline).
+                args.append("--video-buffer=\(videoBufMs)")
+                if !config.audioForwarding {
+                    args.append("--no-audio")
+                } else {
+                    args.append("--audio-buffer=\(audioBufMs)")
+                    args.append("--audio-bit-rate=96K")
+                }
+            } else if !config.audioForwarding {
+                args.append("--no-audio")
+            }
             if dexMode {
-                args.append(contentsOf: [
-                    "--new-display=1920x1080/240",
-                    "--turn-screen-off",
-                    "--power-off-on-close",
-                ])
+                args.append("--new-display=\(config.dexResolution)/\(config.dexDpi)")
+                if config.dexTurnScreenOff {
+                    args.append("--turn-screen-off")
+                }
+                args.append("--power-off-on-close")
+            } else {
+                let effectiveMaxDim = (config.mirrorMaxDimension > 0) ? config.mirrorMaxDimension : (isWirelessSerial ? 1600 : 0)
+                if effectiveMaxDim > 0 {
+                    args.append("--max-size=\(effectiveMaxDim)")
+                }
+                if config.mirrorTurnScreenOff {
+                    args.append("--turn-screen-off")
+                }
             }
             if hidInputMode {
                 args.append(contentsOf: ["--mouse=uhid", "--keyboard=uhid"])
@@ -399,6 +497,10 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 let scrcpyPID = proc.processIdentifier
                 Task { @MainActor in
                     let mgr = ScreenMirrorWindow.shared
+                    guard mgr.launchGeneration == generation else {
+                        if proc.isRunning { proc.terminate() }
+                        return
+                    }
                     mgr.adoptedScrcpyPID = 0
                     mgr.scrcpyProcess = proc
                     mgr.activeCastSerial = chosenSerial

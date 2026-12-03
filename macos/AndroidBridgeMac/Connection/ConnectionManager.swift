@@ -24,6 +24,8 @@ final class ConnectionManager: ObservableObject {
     @Published private(set) var downloadBytesPerSec: Int = 0
     @Published private(set) var lastActivityText: String = ""
     @Published private(set) var lastActivityDate: Date?
+    @Published private(set) var phoneLanHosts: [String] = []
+    @Published private(set) var phoneAgentPort: Int = 7789
 
     var onPacket: (@MainActor ([String: Any]) -> Void)?
     var onBinary: (@MainActor (Data) -> Void)?
@@ -73,6 +75,11 @@ final class ConnectionManager: ObservableObject {
                 guard let self else { return }
                 let sameEndpoint = self.endpoint?.host == host && self.endpoint?.port == port
                 self.endpoint = (host, port)
+                TransferEngine.shared.updateWirelessAgentHint(
+                    primaryHost: host,
+                    lanHosts: self.phoneLanHosts,
+                    port: self.phoneAgentPort
+                )
                 if self.socket != nil && sameEndpoint {
                     return
                 }
@@ -431,6 +438,7 @@ final class ConnectionManager: ObservableObject {
                 phoneName = name
                 UserDefaults.standard.set(name, forKey: Self.phoneNameKey)
             }
+            ingestAgentHints(from: json)
             return
 
         case PacketType.pairConfirmed.rawValue:
@@ -448,6 +456,7 @@ final class ConnectionManager: ObservableObject {
             isPaired = true
             onPaired?()
             promote(description: "LAN · paired")
+            ingestAgentHints(from: json)
             webRtc.restartIfIdle()
             NSLog("AndroidBridge: pair_confirmed received for \(phoneName)")
             return
@@ -464,6 +473,7 @@ final class ConnectionManager: ObservableObject {
 
         if Packet.type(json) == PacketType.status.rawValue {
             promote(description: Packet.string(json, "detail"))
+            ingestAgentHints(from: json)
             webRtc.restartIfIdle()
             return
         }
@@ -473,6 +483,20 @@ final class ConnectionManager: ObservableObject {
 
     func handle(_ json: [String: Any]) {
         webRtc.handle(json)
+    }
+
+    private func ingestAgentHints(from json: [String: Any]) {
+        if let port = (json["agentPort"] as? NSNumber)?.intValue, port > 0 {
+            phoneAgentPort = port
+        }
+        if let hosts = json["lanHosts"] as? [String], !hosts.isEmpty {
+            phoneLanHosts = hosts
+        }
+        TransferEngine.shared.updateWirelessAgentHint(
+            primaryHost: endpoint?.host,
+            lanHosts: phoneLanHosts,
+            port: phoneAgentPort
+        )
     }
 
     private static let phoneNameKey = "phone_name"

@@ -257,6 +257,15 @@ struct MenuBarView: View {
                     .disabled(ui.pairingCode.filter(\.isNumber).count != 6)
             }
 
+            Button {
+                menuBar.closePopover()
+                QRPairingWindowController.shared.show()
+            } label: {
+                Label("Pair via QR Code…", systemImage: "qrcode")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .controlSize(.small)
+
             if let err = connection.lastError, !err.isEmpty {
                 Text(err)
                     .font(.system(size: 11, weight: .medium))
@@ -435,6 +444,16 @@ struct MenuBarView: View {
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(.primary)
+
+            Spacer()
+
+            Button("Pair QR") {
+                menuBar.closePopover()
+                QRPairingWindowController.shared.show()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
 
             Spacer()
 

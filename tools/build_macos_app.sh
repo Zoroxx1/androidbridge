@@ -137,6 +137,19 @@ PYEOF
   if [ -f "$RELEASE_APP/Contents/Info.plist" ]; then
     /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $MIN_MACOS" "$RELEASE_APP/Contents/Info.plist" 2>/dev/null || \
       /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $MIN_MACOS" "$RELEASE_APP/Contents/Info.plist" 2>/dev/null || true
+    python3 - "$RELEASE_APP/Contents/Info.plist" <<'PYEOF'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    d = plistlib.load(f)
+services = list(d.get("NSBonjourServices", []))
+for svc in ("_androidbridge._tcp", "_adb-tls-pairing._tcp", "_adb-tls-connect._tcp"):
+    if svc not in services:
+        services.append(svc)
+d["NSBonjourServices"] = services
+with open(p, "wb") as f:
+    plistlib.dump(d, f)
+PYEOF
   fi
 else
   (

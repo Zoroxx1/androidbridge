@@ -8,12 +8,15 @@ import android.util.Log
 import com.androidbridge.shared.BridgePrefs
 import com.androidbridge.shared.Packet
 import com.androidbridge.security.DeviceIdentity
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import org.java_websocket.WebSocket
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.server.DefaultSSLWebSocketServerFactory
 import org.java_websocket.server.WebSocketServer
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
@@ -214,14 +217,16 @@ class ConnectionManager(
                     appContext,
                     Packet.string(json, "mac_name").ifEmpty { "Mac" },
                 )
-                conn.send(
-                    Packet.build(
-                        Packet.TYPE to Packet.PAIR_OK,
-                        "token" to token,
-                        "phone_name" to android.os.Build.MODEL,
-                        "cert_sha256" to DeviceIdentity.fingerprint(appContext),
-                    ),
-                )
+                val lanHostsArr = JsonArray().apply { collectLanIpv4Hosts().forEach { add(it) } }
+                val pairOkObj = JsonObject().apply {
+                    addProperty(Packet.TYPE, Packet.PAIR_OK)
+                    addProperty("token", token)
+                    addProperty("phone_name", android.os.Build.MODEL)
+                    addProperty("cert_sha256", DeviceIdentity.fingerprint(appContext))
+                    addProperty("agentPort", BridgeAgentService.TLS_PORT)
+                    add("lanHosts", lanHostsArr)
+                }
+                conn.send(pairOkObj.toString())
                 conn.send(
                     Packet.build(
                         Packet.TYPE to Packet.PAIR_CONFIRMED,
@@ -265,12 +270,14 @@ class ConnectionManager(
         // Confirmation of the handshake. The Mac only promotes its link to
         // "connected" when this lands — never on bare TCP connect — so a rejected
         // token can never be mistaken for a working link.
-        conn.send(
-            Packet.build(
-                Packet.TYPE to Packet.STATUS,
-                "detail" to description,
-            ),
-        )
+        val lanHostsArr = JsonArray().apply { collectLanIpv4Hosts().forEach { add(it) } }
+        val statusObj = JsonObject().apply {
+            addProperty(Packet.TYPE, Packet.STATUS)
+            addProperty("detail", description)
+            addProperty("agentPort", BridgeAgentService.TLS_PORT)
+            add("lanHosts", lanHostsArr)
+        }
+        conn.send(statusObj.toString())
 
         flushPending(conn)
         mainHandler.post {
@@ -295,6 +302,41 @@ class ConnectionManager(
         val bytes = ByteArray(32)
         random.nextBytes(bytes)
         return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Hotspot Safeguard 5.1: Enumerates active RFC-1918 IPv4 addresses across wlan0, swlan0, ap0,
+     * softap, and eth interfaces (excluding cellular rmnet/ccmni and VPN tun) so Mobile Hotspot
+     * works even when ConnectivityManager.activeNetwork points to cellular.
+     */
+    private fun collectLanIpv4Hosts(): List<String> {
+        val scored = mutableListOf<Pair<Int, String>>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val name = iface.name?.lowercase().orEmpty()
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("dummy")
+                ) continue
+                val priority = when {
+                    name.startsWith("swlan") || name.startsWith("ap") || name.startsWith("softap") -> 1
+                    name.startsWith("wlan") -> 2
+                    name.startsWith("eth") || name.startsWith("rndis") -> 3
+                    else -> 4
+                }
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        addr.hostAddress?.let { ip -> scored.add(priority to ip) }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return scored.sortedBy { it.first }.map { it.second }.distinct()
     }
 
     /** Compares two tokens without leaking where they differ through timing. */

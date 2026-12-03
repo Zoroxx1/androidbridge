@@ -263,6 +263,15 @@ struct BridgeSettingsView: View {
                         Text("1280 px").tag(1280)
                     }
 
+                    Picker("Wireless jitter buffer", selection: $settings.wirelessStreamProfile) {
+                        Text("Low Latency (25 ms / 100 ms)").tag("low")
+                        Text("Balanced (65 ms / 180 ms)").tag("balanced")
+                        Text("Smooth Hotspot (130 ms / 240 ms)").tag("smooth")
+                    }
+                    Text("Uses client-side PTS pacing on wireless ADB to absorb Wi-Fi/hotspot channel-hop stalls. Wired USB always uses zero-latency defaults.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     Toggle("Forward phone audio to Mac", isOn: $settings.mirrorAudioForwarding)
                     Toggle("Keep phone awake while casting", isOn: $settings.castStayAwake)
                     Toggle("Turn phone screen off during Mirror Cast", isOn: $settings.mirrorTurnScreenOff)
@@ -488,7 +497,18 @@ struct BridgeSettingsView: View {
                         }
                     }
 
-                    Text("Transport: TLS 1.3 pinned certificate over local Wi-Fi + HMAC-SHA256 authenticated Protocol v2 over localabstract ADB socket. Zero cloud servers.")
+                    HStack {
+                        Button {
+                            QRPairingWindowController.shared.show()
+                        } label: {
+                            Label("Pair via QR Code…", systemImage: "qrcode")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Spacer()
+                    }
+
+                    Text("Transport: TLS 1.3 pinned certificate over local Wi-Fi (:8765 & :7789) + HMAC-SHA256 authenticated Protocol v2 over localabstract ADB socket. Zero cloud servers.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

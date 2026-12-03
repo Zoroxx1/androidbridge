@@ -45,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar = bar
         ConnectionManager.shared.start()
         TransferEngine.shared.start()
+        WirelessAdbAutoConnector.shared.start()
         DragBridgeController.shared.activate()
         ScreenMirrorWindow.shared.adoptExistingScrcpyIfNeeded()
         WebcamReceiver.shared.installPluginIfNeeded(force: false)
