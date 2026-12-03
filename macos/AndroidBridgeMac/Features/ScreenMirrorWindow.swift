@@ -428,6 +428,9 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             }
             if !config.audioForwarding {
                 args.append("--no-audio")
+            } else if chosenSerial.contains(":") {
+                // Wireless ADB has higher jitter than USB; 120ms buffer prevents audio chopping on Wi-Fi.
+                args.append("--audio-buffer=120")
             }
             if dexMode {
                 args.append("--new-display=\(config.dexResolution)/\(config.dexDpi)")

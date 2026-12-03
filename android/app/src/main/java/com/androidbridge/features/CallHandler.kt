@@ -287,6 +287,10 @@ class CallHandler(
     private fun dialOut(number: String) {
         val cleaned = normalized(number)
         if (cleaned.isEmpty()) return
+        if (!hasPermission(Manifest.permission.CALL_PHONE)) {
+            Log.w(TAG, "CALL_PHONE permission missing — cannot dial $cleaned")
+            return
+        }
         try {
             lastNumber = cleaned
             callActiveOrRinging = true
@@ -299,10 +303,17 @@ class CallHandler(
                     "contact_photo" to contactPhoto(cleaned),
                 ),
             )
-            val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$cleaned"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            appContext.startActivity(intent)
-            Log.d("CallHandler", "Dialing out to $cleaned")
+            val uri = Uri.parse("tel:${Uri.encode(cleaned)}")
+            try {
+                // TelecomManager.placeCall is exempt from Android 10+ Background Activity Launch (BAL) blocks.
+                telecom.placeCall(uri, android.os.Bundle())
+                Log.i(TAG, "Placed call via TelecomManager to $cleaned")
+            } catch (placeErr: Throwable) {
+                Log.w(TAG, "telecom.placeCall failed (${placeErr.message}), falling back to ACTION_CALL")
+                val intent = Intent(Intent.ACTION_CALL, uri)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                appContext.startActivity(intent)
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "dialOut failed: ${t.message}")
         }
