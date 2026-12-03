@@ -264,11 +264,11 @@ struct BridgeSettingsView: View {
                     }
 
                     Picker("Wireless jitter buffer", selection: $settings.wirelessStreamProfile) {
-                        Text("Low Latency (35 ms / 100 ms)").tag("low")
-                        Text("Balanced (65 ms / 140 ms)").tag("balanced")
-                        Text("Smooth Hotspot (130 ms / 220 ms)").tag("smooth")
+                        Text("Direct / Native (0 ms video · 50 ms audio — Recommended)").tag("low")
+                        Text("Balanced Native (0 ms video · 50 ms audio)").tag("balanced")
+                        Text("Buffered Hotspot (100 ms / 100 ms lockstep)").tag("smooth")
                     }
-                    Text("Uses client-side lockstep PTS pacing on wireless ADB (0 bytes on Android cmdline) to absorb Wi-Fi/hotspot stalls. Wired USB always uses zero-latency defaults.")
+                    Text("Direct / Native uses scrcpy's built-in 0 ms video and 50 ms adaptive audio for zero audio lag and instant response. Use Buffered Hotspot only on congested networks.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

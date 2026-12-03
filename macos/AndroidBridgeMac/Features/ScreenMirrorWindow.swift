@@ -516,14 +516,9 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir])
 
             let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
-            // RC-LAG60: Clamp wireless bitrate ceiling to 6M (default 4M Mirror / 5M DeX at 8M setting)
-            // so high saved USB bitrates (12M/16M) never saturate Wi-Fi/hotspot links.
-            let effectiveBitrateMbps: Int
-            if isWirelessSerial {
-                effectiveBitrateMbps = (config.bitrateMbps == 8) ? (dexMode ? 5 : 4) : min(config.bitrateMbps, 6)
-            } else {
-                effectiveBitrateMbps = config.bitrateMbps
-            }
+            // Clamp wireless bitrate ceiling to 8M (scrcpy native default, matching Round 3 e0eaa9c
+            // and saving 23 B on Android app_process cmdline) while honoring 4M low-bandwidth overrides.
+            let effectiveBitrateMbps: Int = isWirelessSerial ? min(config.bitrateMbps, 8) : config.bitrateMbps
 
             var args = [
                 "-s", chosenSerial,
@@ -539,17 +534,19 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 args.append("--stay-awake")
             }
             if isWirelessSerial {
-                // Responsive client-side PTS pacing buffers (0 B on Android app_process argv).
-                let (videoBufMs, audioBufMs): (Int, Int) = switch config.wirelessStreamProfile {
-                case "low": (35, 100)
-                case "smooth": (130, 220)
-                default: (65, 140)
-                }
-                args.append("--video-buffer=\(videoBufMs)")
-                if !config.audioForwarding {
+                // Default ("balanced" / "low"): omit --video-buffer & --audio-buffer so scrcpy uses its
+                // native 0 ms video + 50 ms adaptive audio defaults (exact Round 3 e0eaa9c behavior —
+                // zero PTS-pacer micro-stutter and zero mismatched audio lag).
+                // Only "smooth" enables an explicit lockstep 100/100 ms buffer for congested hotspots.
+                if config.wirelessStreamProfile == "smooth" {
+                    args.append("--video-buffer=100")
+                    if !config.audioForwarding {
+                        args.append("--no-audio")
+                    } else {
+                        args.append("--audio-buffer=100")
+                    }
+                } else if !config.audioForwarding {
                     args.append("--no-audio")
-                } else {
-                    args.append("--audio-buffer=\(audioBufMs)")
                 }
             } else if !config.audioForwarding {
                 args.append("--no-audio")
