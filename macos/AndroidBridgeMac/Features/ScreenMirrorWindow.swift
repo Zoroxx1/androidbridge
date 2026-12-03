@@ -1257,6 +1257,10 @@ final class CastControlsHUD: NSObject {
     private var dragStartPanelOrigin: NSPoint = .zero
     private var lastAnchorOrigin: NSPoint = .zero
     private var lastVisibleFrame: NSRect = .zero
+    private var lastObservedScrcpyRect: CGRect?
+    private var isScrcpyMovingOrResizing: Bool = false
+    private var windowSettleTimer: Timer?
+    private var spaceSettleTimer: Timer?
 
     private var innerHostView: CastStripHoverView?
     private var controlsStackView: NSStackView?
@@ -1301,6 +1305,12 @@ final class CastControlsHUD: NSObject {
         self.isHovered = false
         self.customOffsetFromAnchor = nil
         self.isUserDraggingBar = false
+        self.lastObservedScrcpyRect = nil
+        self.isScrcpyMovingOrResizing = false
+        self.windowSettleTimer?.invalidate()
+        self.windowSettleTimer = nil
+        self.spaceSettleTimer?.invalidate()
+        self.spaceSettleTimer = nil
         if panel == nil {
             buildPanel()
             observeBattery()
@@ -1324,6 +1334,12 @@ final class CastControlsHUD: NSObject {
         isHovered = false
         customOffsetFromAnchor = nil
         isUserDraggingBar = false
+        lastObservedScrcpyRect = nil
+        isScrcpyMovingOrResizing = false
+        windowSettleTimer?.invalidate()
+        windowSettleTimer = nil
+        spaceSettleTimer?.invalidate()
+        spaceSettleTimer = nil
         panel?.orderOut(nil)
         DragBridgeController.shared.hide()
     }
@@ -1443,7 +1459,35 @@ final class CastControlsHUD: NSObject {
 
     private func handleActiveSpaceChanged() {
         panel?.orderOut(nil)
-        syncToScrcpyWindow()
+        windowSettleTimer?.invalidate()
+        windowSettleTimer = nil
+        isScrcpyMovingOrResizing = false
+        spaceSettleTimer?.invalidate()
+        spaceSettleTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.spaceSettleTimer = nil
+                self.lastObservedScrcpyRect = nil
+                self.syncToScrcpyWindow()
+            }
+        }
+    }
+
+    private func scheduleWindowSettleReappear() {
+        windowSettleTimer?.invalidate()
+        windowSettleTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                // Wait until the user actually releases the mouse button before reappearing.
+                if (NSEvent.pressedMouseButtons & 1) != 0 {
+                    self.scheduleWindowSettleReappear()
+                    return
+                }
+                self.windowSettleTimer = nil
+                self.isScrcpyMovingOrResizing = false
+                self.syncToScrcpyWindow()
+            }
+        }
     }
 
     /// Event-driven AXObserver (.commonModes) + workspace Space/App observers + low-frequency 1.5s
@@ -1677,6 +1721,33 @@ final class CastControlsHUD: NSObject {
         let isFullscreen = (cgRect.width >= screenFrame.width - 2 && cgRect.height >= screenFrame.height - 2)
         let titlebarH: CGFloat = isFullscreen ? 0 : 28
 
+        // While a Space transition is settling, keep the bar hidden.
+        if spaceSettleTimer != nil {
+            if panel.isVisible { panel.orderOut(nil) }
+            return
+        }
+
+        // Hide the control bar immediately while the user is moving or resizing scrcpy,
+        // and reappear cleanly once they release the window (zero frame-chasing & zero Space bleed).
+        if !isUserDraggingBar, let prev = lastObservedScrcpyRect {
+            let moved = abs(cgRect.origin.x - prev.origin.x) > 1.5
+                || abs(cgRect.origin.y - prev.origin.y) > 1.5
+                || abs(cgRect.width - prev.width) > 1.5
+                || abs(cgRect.height - prev.height) > 1.5
+            if moved {
+                lastObservedScrcpyRect = cgRect
+                isScrcpyMovingOrResizing = true
+                if panel.isVisible { panel.orderOut(nil) }
+                scheduleWindowSettleReappear()
+                return
+            }
+        }
+        lastObservedScrcpyRect = cgRect
+        if isScrcpyMovingOrResizing {
+            if panel.isVisible { panel.orderOut(nil) }
+            return
+        }
+
         let anchorOrigin = isFullscreen ? screenFrame.origin : appKitWinRect.origin
         lastAnchorOrigin = anchorOrigin
         lastVisibleFrame = visibleFrame
@@ -1702,16 +1773,15 @@ final class CastControlsHUD: NSObject {
                 x: visibleFrame.maxX - pillW - 14,
                 y: visibleFrame.maxY - pillH - 8
             )
-        } else if appKitWinRect.width >= pillW + 88 {
-            // Wide windowed Mirror / DeX: anchored in top-right of scrcpy's 28pt macOS titlebar,
-            // guaranteeing >= 78pt clearance from traffic-light buttons and 0px video occlusion.
+        } else if appKitWinRect.width >= 760 {
+            // Wide windowed DeX / landscape cast: top-right of titlebar (ample room right of centered title text)
             let titlebarX = max(appKitWinRect.maxX - pillW - 10, appKitWinRect.minX + 78)
             targetOrigin = NSPoint(
                 x: titlebarX,
                 y: appKitWinRect.maxY - 26
             )
         } else if appKitWinRect.maxX + 8 + pillW <= visibleFrame.maxX {
-            // Narrow portrait Mirror window: default right outside the top-right edge so traffic lights & video stay 100% clear
+            // Portrait Mirror window: dock cleanly outside the top-right edge (0px overlap with title text, traffic lights, or video)
             targetOrigin = NSPoint(
                 x: appKitWinRect.maxX + 8,
                 y: min(appKitWinRect.maxY - pillH - 2, visibleFrame.maxY - pillH - 4)

@@ -982,6 +982,17 @@ private final class DragEventTapState: @unchecked Sendable {
                 lock.unlock()
                 return Unmanaged.passUnretained(event)
             }
+            if dragActive && rect.width > 80 && rect.height > 80 {
+                // Keep pointer out of Samsung One UI's ~58px screen-edge Multi-Window trigger zone
+                // (ShellDragAndDrop flips visibility=0 at x >= 1022/1080 and steals ACTION_DROP above
+                // TYPE_APPLICATION_OVERLAY). Only suppress leftMouseDragged inside scrcpy's 28pt
+                // outer border; NEVER suppress events outside scrcpy or leftMouseUp.
+                let safeRect = rect.insetBy(dx: 28, dy: 28)
+                if rect.contains(loc) && !safeRect.contains(loc) {
+                    lock.unlock()
+                    return nil
+                }
+            }
             let holdSec = now - downTime
             let dist = hypot(Double(loc.x - downPoint.x), Double(loc.y - downPoint.y))
             if holdSec >= 0.50 && !longPressLogged {
