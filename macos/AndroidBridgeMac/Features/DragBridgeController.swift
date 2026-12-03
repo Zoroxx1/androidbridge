@@ -518,9 +518,18 @@ final class DragBridgeController: NSObject {
                 y: contentRect.midY.isFinite ? contentRect.midY : currentCGVideoRect.midY
             )
             let pid = scrcpyPID
-            if targetPt.x.isFinite, targetPt.y.isFinite,
-               let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
-                upEvt.postToPid(pid)
+            if targetPt.x.isFinite, targetPt.y.isFinite {
+                // Move pointer inside the newly expanded MATCH_PARENT DragOverlayHost first so
+                // Android's DragState dispatches ACTION_DRAG_ENTERED/LOCATION onto DragOverlayHost
+                // instead of Samsung ShellDragAndDrop intercepting ACTION_DROP.
+                if let dragEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: targetPt, mouseButton: .left) {
+                    dragEvt.postToPid(pid)
+                }
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.025) {
+                    if let upEvt = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: targetPt, mouseButton: .left) {
+                        upEvt.postToPid(pid)
+                    }
+                }
             }
             NSLog("[DragBridge] 5_injected_drop_ax dragId=\(dragIdSnap) cgPt=(\(Int(targetPt.x)),\(Int(targetPt.y))) pid=\(pid) display=\(targetDisplayId)")
             latencyTracker.mark("injected_drop", detail: "mode=ax pid=\(pid) display=\(targetDisplayId)")
@@ -548,12 +557,12 @@ final class DragBridgeController: NSObject {
         }
     }
 
-    /// Starts the native macOS NSDraggingSession while the physical mouse button is held down:
-    /// - 50 ms in Zero-AX mode so CoreDrag immediately captures fast flick-drops while ADB swipe completes.
-    /// - 320 ms when AXIsProcessTrusted() is enabled so ultra-fast postToPid payloads can pre-stage first.
+    /// Starts the native macOS NSDraggingSession immediately (<80ms) while the physical mouse button is held down:
+    /// - 50 ms in Zero-AX mode so CoreDrag captures fast flick-drops while ADB swipe completes.
+    /// - 80 ms when AXIsProcessTrusted() is enabled so NSFilePromiseProvider begins without blocking 300-400ms.
     private func schedulePlaceholderFallback() {
         placeholderTimer?.invalidate()
-        let delay: TimeInterval = AXIsProcessTrusted() ? 0.32 : 0.05
+        let delay: TimeInterval = AXIsProcessTrusted() ? 0.08 : 0.05
         placeholderTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.exitTriggered, !self.macSessionActive else { return }

@@ -1148,7 +1148,36 @@ final class MirrorView: NSView {
 }
 
 
-// MARK: - Minimal Embedded Cast Controls Strip (Docked in scrcpy's top-left titlebar)
+// MARK: - Minimal Embedded Cast Controls Strip (iPhone Mirroring-Style Titlebar Continuity Strip)
+
+@MainActor
+private final class CastStripHoverView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+}
 
 @MainActor
 final class CastControlsHUD: NSObject {
@@ -1157,17 +1186,19 @@ final class CastControlsHUD: NSObject {
     private var panel: NSPanel?
     private var axObserver: AXObserver?
     private var observedAppElement: AXUIElement?
-    private var activateObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var fallbackSyncTimer: Timer?
+    private var fallbackTimerInterval: TimeInterval = 0
     private var bootstrapRetryCount = 0
     private var serial: String = ""
     private var isDexMode: Bool = false
     private var isHidMode: Bool = false
     private var isCollapsed: Bool = false
+    private var isHovered: Bool = false
     private var scrcpyPID: pid_t = 0
     private var cachedDexDisplayId: String?
 
-    private var innerHostView: NSView?
+    private var innerHostView: CastStripHoverView?
     private var controlsStackView: NSStackView?
     private var actionButtons: [NSButton] = []
     private var modeButton: NSButton?
@@ -1179,9 +1210,11 @@ final class CastControlsHUD: NSObject {
     var currentScrcpyPID: pid_t { scrcpyPID }
     var currentSerial: String { serial }
 
-    private static let expandedWidth: CGFloat = 312
-    private static let collapsedWidth: CGFloat = 38
-    private static let stripHeight: CGFloat = 32
+    private static let expandedWidth: CGFloat = 268
+    private static let collapsedWidth: CGFloat = 32
+    private static let stripHeight: CGFloat = 24
+    private static let idleAlpha: CGFloat = 0.62
+    private static let hoverAlpha: CGFloat = 1.0
 
     private override init() { super.init() }
 
@@ -1204,10 +1237,12 @@ final class CastControlsHUD: NSObject {
         self.scrcpyPID = scrcpyPID
         self.cachedDexDisplayId = nil
         self.bootstrapRetryCount = 0
+        self.isHovered = false
         if panel == nil {
             buildPanel()
             observeBattery()
         }
+        panel?.alphaValue = Self.idleAlpha
         updateBatteryBadge()
         if !serial.isEmpty {
             TransferEngine.shared.updatePreferredSerial(serial)
@@ -1223,8 +1258,19 @@ final class CastControlsHUD: NSObject {
         stopObservingScrcpy()
         scrcpyPID = 0
         cachedDexDisplayId = nil
+        isHovered = false
         panel?.orderOut(nil)
         DragBridgeController.shared.hide()
+    }
+
+    private func setHovered(_ hovering: Bool) {
+        guard isHovered != hovering, let panel else { return }
+        isHovered = hovering
+        let targetAlpha = hovering ? Self.hoverAlpha : Self.idleAlpha
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            panel.animator().alphaValue = targetAlpha
+        }
     }
 
     /// Safe CoreFoundation type-checked bridge (never uses Swift unsafeDowncast on __NSCFType).
@@ -1249,6 +1295,10 @@ final class CastControlsHUD: NSObject {
             kAXResizedNotification as CFString,
             kAXMainWindowChangedNotification as CFString,
             kAXFocusedWindowChangedNotification as CFString,
+            kAXWindowMiniaturizedNotification as CFString,
+            kAXWindowDeminiaturizedNotification as CFString,
+            kAXApplicationHiddenNotification as CFString,
+            kAXApplicationShownNotification as CFString,
             kAXUIElementDestroyedNotification as CFString,
             kAXWindowCreatedNotification as CFString,
         ]
@@ -1258,39 +1308,71 @@ final class CastControlsHUD: NSObject {
         return (observer, appEl)
     }
 
-    private nonisolated static func installActivateObserver() -> NSObjectProtocol {
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
+    private nonisolated static func installWorkspaceObservers() -> [NSObjectProtocol] {
+        let nc = NSWorkspace.shared.notificationCenter
+        let spaceObs = nc.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
             queue: .main
         ) { _ in
             Task { @MainActor in
-                CastControlsHUD.shared.syncToScrcpyWindow()
+                CastControlsHUD.shared.handleActiveSpaceChanged()
             }
         }
+        let syncNames: [NSNotification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didDeactivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+        ]
+        var list: [NSObjectProtocol] = [spaceObs]
+        for name in syncNames {
+            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in
+                    CastControlsHUD.shared.syncToScrcpyWindow()
+                }
+            }
+            list.append(obs)
+        }
+        return list
     }
 
-    /// Event-driven AXObserver (.commonModes) + active-session .common RunLoop sync so live SDL2
-    /// window drags/resizes track smoothly with zero lag.
+    private func handleActiveSpaceChanged() {
+        panel?.orderOut(nil)
+        syncToScrcpyWindow()
+    }
+
+    /// Event-driven AXObserver (.commonModes) + workspace Space/App observers + low-frequency 1.5s
+    /// safety-net timer when AXObserver is active (0% idle CPU impact; 0.10s fallback in Zero-AX mode).
     private func startObservingScrcpy() {
         stopObservingScrcpy()
         guard scrcpyPID > 0 else { return }
 
         attachAXObserverIfPossible()
+        scheduleFallbackTimer(interval: axObserver != nil ? 1.5 : 0.10)
+        workspaceObservers = Self.installWorkspaceObservers()
+    }
 
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+    private func scheduleFallbackTimer(interval: TimeInterval) {
+        if fallbackSyncTimer != nil, abs(fallbackTimerInterval - interval) < 0.01 {
+            return
+        }
+        fallbackSyncTimer?.invalidate()
+        fallbackTimerInterval = interval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.scrcpyPID > 0 else { return }
                 if self.axObserver == nil {
                     self.attachAXObserverIfPossible()
+                    if self.axObserver != nil {
+                        self.scheduleFallbackTimer(interval: 1.5)
+                    }
                 }
                 self.syncToScrcpyWindow()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         fallbackSyncTimer = timer
-
-        activateObserver = Self.installActivateObserver()
     }
 
     private func attachAXObserverIfPossible() {
@@ -1304,19 +1386,25 @@ final class CastControlsHUD: NSObject {
     private func stopObservingScrcpy() {
         fallbackSyncTimer?.invalidate()
         fallbackSyncTimer = nil
+        fallbackTimerInterval = 0
         if let obs = axObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
             axObserver = nil
         }
         observedAppElement = nil
-        if let act = activateObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(act)
-            activateObserver = nil
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
+        workspaceObservers.removeAll()
     }
 
-    private func queryScrcpyWindowRect() -> CGRect? {
+    private func queryScrcpyWindowInfo() -> (rect: CGRect, windowNumber: Int)? {
         guard scrcpyPID > 0 else { return nil }
+        // Always gate on WindowServer onscreen list so a scrcpy window on another macOS Space,
+        // minimized to Dock, or hidden NEVER causes the strip to bleed onto the active Space.
+        guard let onscreen = Self.findOnScreenScrcpyWindow(pid: scrcpyPID) else {
+            return nil
+        }
         if let appEl = observedAppElement {
             var winRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
@@ -1338,25 +1426,27 @@ final class CastControlsHUD: NSObject {
                     let okPos = AXValueGetValue(posVal, .cgPoint, &pt)
                     let okSize = AXValueGetValue(sizeVal, .cgSize, &sz)
                     if okPos, okSize, pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite, sz.width > 120, sz.height > 120 {
-                        return CGRect(origin: pt, size: sz)
+                        return (CGRect(origin: pt, size: sz), onscreen.windowNumber)
                     }
                 }
             }
         }
-        return Self.eventDrivenWindowRectFallback(pid: scrcpyPID)
+        return onscreen
     }
 
-    /// Picks the largest layer-0 window owned by scrcpyPID (works reliably for both Mirror and DeX).
-    private nonisolated static func eventDrivenWindowRectFallback(pid: pid_t) -> CGRect? {
+    /// Picks the largest onscreen layer-0 window owned by scrcpyPID on the current active Space.
+    private nonisolated static func findOnScreenScrcpyWindow(pid: pid_t) -> (rect: CGRect, windowNumber: Int)? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
         var bestRect: CGRect?
+        var bestWinNum = 0
         var bestArea: CGFloat = 0
         for info in list {
             guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner == pid else { continue }
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
             guard layer == 0 else { continue }
+            if let isOnscreen = info[kCGWindowIsOnscreen as String] as? Bool, !isOnscreen { continue }
             if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite,
@@ -1365,32 +1455,25 @@ final class CastControlsHUD: NSObject {
                 if area > bestArea {
                     bestArea = area
                     bestRect = rect
+                    bestWinNum = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
                 }
             }
         }
-        return bestRect
+        guard let bestRect else { return nil }
+        return (bestRect, bestWinNum)
     }
 
-    /// Anchors the minimal strip into the top-left titlebar of the scrcpy window
-    /// (right beside the traffic-light buttons so it covers 0px of the cast/DeX display)
-    /// and syncs `DragBridgeController` for Part 1 real Android drag-out.
+    /// Detects whether another app's window currently sits above scrcpy or covers the titlebar strip zone.
     private func isScrcpyOccluded(
         scrcpyPID: pid_t,
         cgRect: CGRect,
-        pillWidth: CGFloat,
-        pillHeight: CGFloat
+        hudZoneCG: CGRect
     ) -> Bool {
         guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
         let selfPID = ProcessInfo.processInfo.processIdentifier
         let scrcpyArea = max(1.0, cgRect.width * cgRect.height)
-        let hudZoneCG = CGRect(
-            x: cgRect.midX - pillWidth * 0.5,
-            y: max(0, cgRect.minY - pillHeight - 8),
-            width: pillWidth,
-            height: pillHeight + 36
-        )
         let hudZoneArea = max(1.0, hudZoneCG.width * hudZoneCG.height)
 
         for info in windowList {
@@ -1458,7 +1541,7 @@ final class CastControlsHUD: NSObject {
             return
         }
 
-        guard let cgRect = queryScrcpyWindowRect() else {
+        guard let winInfo = queryScrcpyWindowInfo() else {
             panel.orderOut(nil)
             DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
             // Bounded bootstrap retry (up to 15s for DeX --new-display initialization).
@@ -1472,6 +1555,8 @@ final class CastControlsHUD: NSObject {
         }
         bootstrapRetryCount = 60
 
+        let cgRect = winInfo.rect
+        let scrcpyWinNum = winInfo.windowNumber
         let primaryHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900
         let appKitWinRect = NSRect(
             x: cgRect.origin.x,
@@ -1497,22 +1582,29 @@ final class CastControlsHUD: NSObject {
 
         let targetOrigin: NSPoint
         if isFullscreen {
-            // Fullscreen DeX / Cast: top-center floating Liquid Glass capsule
+            // Fullscreen DeX / Cast: top-center floating translucent capsule
             targetOrigin = NSPoint(
                 x: screenFrame.midX - pillW * 0.5,
                 y: visibleFrame.maxY - pillH - 6
             )
-        } else if appKitWinRect.maxY + 6 + pillH <= visibleFrame.maxY {
-            // Preferred windowed position: docked 6pt ABOVE scrcpy window so 0px of titlebar/video is covered
-            targetOrigin = NSPoint(x: centeredX, y: appKitWinRect.maxY + 6)
-        } else if appKitWinRect.minY - pillH - 6 >= visibleFrame.minY {
-            // Window pushed up against menu bar: dock 6pt BELOW scrcpy window
-            targetOrigin = NSPoint(x: centeredX, y: appKitWinRect.minY - pillH - 6)
-        } else if appKitWinRect.maxX + 8 + pillW <= visibleFrame.maxX {
-            // Tall portrait window spanning menu bar to Dock: dock 8pt outside top-right edge
-            targetOrigin = NSPoint(x: appKitWinRect.maxX + 8, y: min(appKitWinRect.maxY - pillH, visibleFrame.maxY - pillH - 4))
-        } else if appKitWinRect.minX - 8 - pillW >= visibleFrame.minX {
-            targetOrigin = NSPoint(x: appKitWinRect.minX - 8 - pillW, y: min(appKitWinRect.maxY - pillH, visibleFrame.maxY - pillH - 4))
+        } else if appKitWinRect.width >= pillW + 88 {
+            // Primary windowed position: anchored in top-right of scrcpy's 28pt macOS titlebar,
+            // guaranteeing >= 78pt clearance from traffic-light buttons and 0px video occlusion.
+            let titlebarX = max(appKitWinRect.maxX - pillW - 10, appKitWinRect.minX + 78)
+            targetOrigin = NSPoint(
+                x: titlebarX,
+                y: appKitWinRect.maxY - 26
+            )
+        } else if appKitWinRect.maxY + 4 + pillH <= visibleFrame.maxY {
+            // Narrow portrait Mirror window: sit flush 4pt above titlebar so traffic lights & video stay 100% clear
+            targetOrigin = NSPoint(x: centeredX, y: appKitWinRect.maxY + 4)
+        } else if appKitWinRect.minY - pillH - 4 >= visibleFrame.minY {
+            // Portrait window pushed up against menu bar: dock 4pt below window
+            targetOrigin = NSPoint(x: centeredX, y: appKitWinRect.minY - pillH - 4)
+        } else if appKitWinRect.maxX + 6 + pillW <= visibleFrame.maxX {
+            targetOrigin = NSPoint(x: appKitWinRect.maxX + 6, y: min(appKitWinRect.maxY - pillH, visibleFrame.maxY - pillH - 4))
+        } else if appKitWinRect.minX - 6 - pillW >= visibleFrame.minX {
+            targetOrigin = NSPoint(x: appKitWinRect.minX - 6 - pillW, y: min(appKitWinRect.maxY - pillH, visibleFrame.maxY - pillH - 4))
         } else {
             targetOrigin = NSPoint(x: centeredX, y: visibleFrame.maxY - pillH - 4)
         }
@@ -1523,12 +1615,17 @@ final class CastControlsHUD: NSObject {
             width: pillW,
             height: pillH
         )
+        let hudZoneCG = CGRect(
+            x: targetFrame.origin.x,
+            y: primaryHeight - (targetFrame.origin.y + targetFrame.height),
+            width: targetFrame.width,
+            height: targetFrame.height
+        )
 
         let occluded = isScrcpyOccluded(
             scrcpyPID: scrcpyPID,
             cgRect: cgRect,
-            pillWidth: pillW,
-            pillHeight: pillH
+            hudZoneCG: hudZoneCG
         )
         if occluded && !DragBridgeController.shared.isDragInFlight {
             if panel.isVisible {
@@ -1539,7 +1636,9 @@ final class CastControlsHUD: NSObject {
                 panel.setFrame(targetFrame, display: true)
             }
             applyPanelContentSize(targetFrame.size)
-            if !panel.isVisible {
+            if scrcpyWinNum > 0 {
+                panel.order(.above, relativeTo: scrcpyWinNum)
+            } else if !panel.isVisible {
                 panel.orderFrontRegardless()
             }
         }
@@ -1574,16 +1673,20 @@ final class CastControlsHUD: NSObject {
             backing: .buffered,
             defer: false
         )
-        p.isFloatingPanel = true
-        p.level = .statusBar
+        p.isFloatingPanel = false
+        p.level = .normal
         p.hidesOnDeactivate = false
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.alphaValue = Self.idleAlpha
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
 
-        let inner = NSView(frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight))
+        let inner = CastStripHoverView(frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight))
         inner.autoresizingMask = [.width, .height]
+        inner.onHoverChanged = { [weak self] hovering in
+            self?.setHovered(hovering)
+        }
 
         let backBtn = makeIconBtn("chevron.left", tooltip: "Back", action: #selector(tapBack))
         let homeBtn = makeIconBtn("circle", tooltip: "Home", action: #selector(tapHome))
@@ -1592,11 +1695,15 @@ final class CastControlsHUD: NSObject {
         let filesBtn = makeIconBtn("folder", tooltip: "Open Phone Files (⌘⇧P)", action: #selector(openPhoneFiles))
         let powerBtn = makeIconBtn("power", tooltip: "Phone Screen On/Off", action: #selector(tapPower))
         let modeBtn = makeIconBtn("desktopcomputer", tooltip: "Switch DeX / Normal Cast", action: #selector(toggleCastMode))
-        let hidBtn = makeIconBtn("keyboard", tooltip: "Hardware UHID Touchpad & Keyboard (restarts cast)", action: #selector(toggleHidMode))
+        let hidBtn = makeIconBtn(
+            "keyboard",
+            tooltip: "Hardware UHID Input (captures cursor for gaming/DeX right-click; standard mode supports drag-out)",
+            action: #selector(toggleHidMode)
+        )
         let toggleBtn = makeIconBtn("chevron.left.2", tooltip: "Collapse Controls", action: #selector(toggleCollapse))
 
         let batLabel = NSTextField(labelWithString: "")
-        batLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        batLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
         batLabel.textColor = NSColor(white: 0.92, alpha: 1.0)
         batLabel.alignment = .center
         batLabel.lineBreakMode = .byClipping
@@ -1611,7 +1718,7 @@ final class CastControlsHUD: NSObject {
         let stack = NSStackView(views: actionButtons + [batLabel, toggleBtn])
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 2
+        stack.spacing = 1
         stack.detachesHiddenViews = true
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -1630,23 +1737,27 @@ final class CastControlsHUD: NSObject {
             cornerRadius: Self.stripHeight * 0.5,
             contentView: inner
         )
+        container.wantsLayer = true
+        container.layer?.cornerRadius = Self.stripHeight * 0.5
+        container.layer?.borderWidth = 0.5
+        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         p.contentView = container
         panel = p
     }
 
     private func makeIconBtn(_ symbol: String, tooltip: String, action: Selector) -> NSButton {
-        let b = NSButton(frame: NSRect(x: 0, y: 0, width: 24, height: 20))
+        let b = NSButton(frame: NSRect(x: 0, y: 0, width: 22, height: 18))
         b.isBordered = false
         b.bezelStyle = .inline
         b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
         b.imageScaling = .scaleProportionallyDown
-        b.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        b.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
         b.contentTintColor = NSColor(white: 0.92, alpha: 1.0)
         b.toolTip = tooltip
         b.target = self
         b.action = action
-        b.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        b.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        b.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 18).isActive = true
         return b
     }
 

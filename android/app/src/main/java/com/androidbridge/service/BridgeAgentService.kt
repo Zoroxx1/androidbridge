@@ -586,6 +586,11 @@ class BridgeAgentService : Service() {
                 x = 0
                 y = 0
                 alpha = 0.85f
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
 
         fun armFullScreenCapture(dragId: String, onArmed: () -> Unit) {
@@ -829,9 +834,17 @@ class BridgeAgentService : Service() {
         }
         val decodedPath = try { URLDecoder.decode(uri.path ?: "", "UTF-8") } catch (_: Throwable) { uri.path ?: "" }
         val candidates = mutableListOf<String>()
+        val userIdPrefix = Regex("^\\d+/")
         for (prefix in listOf("/device_storage/", "/external_files/", "/external/", "/my_files/", "/storage_root/")) {
             val idx = decodedPath.indexOf(prefix)
-            if (idx >= 0) candidates.add("$primaryRoot/" + decodedPath.substring(idx + prefix.length))
+            if (idx >= 0) {
+                val tail = decodedPath.substring(idx + prefix.length)
+                candidates.add("$primaryRoot/$tail")
+                if (userIdPrefix.containsMatchIn(tail)) {
+                    candidates.add("$primaryRoot/" + tail.replaceFirst(userIdPrefix, ""))
+                    candidates.add("/storage/emulated/$tail")
+                }
+            }
         }
         val emuIdx = decodedPath.indexOf("/storage/emulated/")
         if (emuIdx >= 0) candidates.add(decodedPath.substring(emuIdx))
