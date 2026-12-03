@@ -583,10 +583,10 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
             if isWirelessSerial {
                 // Single-round-trip preflight: create drop folder + silence background Wi-Fi/BLE/Nearby scans
-                // that hijack the phone's Wi-Fi chip for 4-5 s during hotspot streaming.
+                // via both WifiService CLI (`cmd wifi set-scan-always-available disabled`) and Settings.
                 _ = runAdb([
                     "-s", chosenSerial, "shell",
-                    "mkdir -p '\(cleanPushDir)' && settings put global wifi_scan_always_enabled 0; settings put global ble_scan_always_enabled 0; settings put system nearby_scanning_enabled 0"
+                    "mkdir -p '\(cleanPushDir)' && cmd wifi set-scan-always-available disabled 2>/dev/null || true; settings put global wifi_scan_always_enabled 0; settings put global ble_scan_always_enabled 0; settings put system nearby_scanning_enabled 0"
                 ], timeoutSec: 3.0)
             } else {
                 _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir], timeoutSec: 3.0)
@@ -699,6 +699,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     mgr.activeDexMode = dexMode
                     mgr.activeHidInputMode = hidInputMode
                     ConnectionManager.shared.setCastActive(true)
+                    ClipboardSync.shared.setCastActive(true)
                     CastControlsHUD.shared.show(serial: chosenSerial, dexMode: dexMode, hidInputMode: hidInputMode, scrcpyPID: scrcpyPID)
                     TransferEngine.shared.requestEnsureOverlays()
                 }
@@ -709,6 +710,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 NSLog("AndroidBridge: scrcpy launch failed: \(error.localizedDescription)")
                 Task { @MainActor in
                     ConnectionManager.shared.setCastActive(false)
+                    ClipboardSync.shared.setCastActive(false)
                     ScreenMirrorWindow.shared.show()
                     ConnectionManager.shared.send(type: .mirrorStart)
                 }
@@ -778,6 +780,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 }
                 if !mgr.isCastActive {
                     ConnectionManager.shared.setCastActive(false)
+                    ClipboardSync.shared.setCastActive(false)
                 }
                 if status != 0, status != 15, !errTail.isEmpty {
                     NSLog("[MirrorClickGuard] scrcpy exited (\(status)): \(errTail)")

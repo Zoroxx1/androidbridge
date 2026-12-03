@@ -55,8 +55,9 @@ if [ -z "$TARGET" ]; then
 fi
 
 "$ADB_BIN" -s "$TARGET" shell "pkill -f '[c]om.genymobile.scrcpy.Server' 2>/dev/null || true"
+"$ADB_BIN" -s "$TARGET" shell "cmd wifi set-scan-always-available disabled 2>/dev/null || true"
 "$ADB_BIN" -s "$TARGET" shell "settings put global force_desktop_mode_on_external_displays 0" 2>/dev/null || true
-"$ADB_BIN" -s "$TARGET" shell "settings put global wifi_scan_always_enabled 0" 2>/dev/null || true
+"$ADB_BIN" -s "$TARGET" shell "settings put global wifi_scan_always_enabled 0; settings put global ble_scan_always_enabled 0; settings put system nearby_scanning_enabled 0" 2>/dev/null || true
 
 ONLINE_COUNT="$("$ADB_BIN" devices | awk 'NR>1 && $2=="device"{c++} END{print c+0}')"
-echo "[reset_stream_health] Complete: online_transports=$ONLINE_COUNT burst_mode=1 desktop_flag=0 wifi_scan_always=0"
+echo "[reset_stream_health] Complete: online_transports=$ONLINE_COUNT burst_mode=1 desktop_flag=0 wifi_scan_always=disabled nearby_scan=0"

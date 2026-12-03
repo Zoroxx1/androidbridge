@@ -30,6 +30,7 @@ final class ClipboardSync {
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var started = false
     private var isAsleep = false
+    private var isCastActive = false
     private var stateCancellable: AnyCancellable?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var defaultsObserver: NSObjectProtocol?
@@ -119,8 +120,18 @@ final class ClipboardSync {
         return false
     }
 
+    /// Pauses 500 ms NSPasteboard polling while scrcpy is active (scrcpy 5.0.1 handles native
+    /// bidirectional clipboard sync directly without extra ADB/TLS traffic).
+    func setCastActive(_ active: Bool) {
+        isCastActive = active
+        if !active {
+            lastChangeCount = pasteboard.changeCount
+        }
+        reconcileTimer()
+    }
+
     private func reconcileTimer() {
-        if started && !isAsleep && isConnected && isClipboardEnabled {
+        if started && !isAsleep && !isCastActive && isConnected && isClipboardEnabled {
             startTimerIfNeeded()
         } else {
             stopTimer()
@@ -144,7 +155,7 @@ final class ClipboardSync {
     }
 
     private func poll() {
-        guard isConnected, isClipboardEnabled, !isAsleep else {
+        guard isConnected, isClipboardEnabled, !isAsleep, !isCastActive else {
             stopTimer()
             return
         }

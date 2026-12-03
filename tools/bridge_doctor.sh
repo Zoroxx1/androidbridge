@@ -254,12 +254,16 @@ run_live() {
       fi
       DESKTOP_FLAG="$("$ADB_BIN" shell settings get global force_desktop_mode_on_external_displays 2>/dev/null | tr -d '\r')"
       WIFI_SCAN="$("$ADB_BIN" shell settings get global wifi_scan_always_enabled 2>/dev/null | tr -d '\r')"
+      NEARBY_SCAN="$("$ADB_BIN" shell settings get system nearby_scanning_enabled 2>/dev/null | tr -d '\r')"
+      WIFI_CLI_STATUS="$("$ADB_BIN" shell "cmd wifi status 2>/dev/null | grep -iE 'Wifi is|scanning always' | head -n 3" 2>/dev/null | tr '\r\n' ' ' | sed 's/  */ /g')"
       echo "ONLINE_ADB_TRANSPORTS=$ONLINE_TRANSPORTS"
       echo "HOST_ADB_BURST_MODE=$BURST_OK"
       echo "DUAL_RADIO_STA_SAP=${DUAL_RADIO:-unknown}"
       echo "RADIO_BAND=$BAND_STATUS"
       echo "FORCE_DESKTOP_MODE_GLOBAL=${DESKTOP_FLAG:-unknown}"
       echo "WIFI_SCAN_ALWAYS_ENABLED=${WIFI_SCAN:-unknown}"
+      echo "NEARBY_SCANNING_ENABLED=${NEARBY_SCAN:-unknown}"
+      echo "CMD_WIFI_STATUS=${WIFI_CLI_STATUS:-unavailable}"
       echo '```'
       echo ""
       echo "## Device Properties"
