@@ -358,7 +358,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 "--video-bit-rate=8M",
                 "--max-fps=60",
                 "--stay-awake",
-                "--mouse-bind=++++:bhsn",
+                "--mouse-bind=----:++++",
                 "--push-target=/sdcard/Download/AndroidBridge/",
             ]
             if dexMode {

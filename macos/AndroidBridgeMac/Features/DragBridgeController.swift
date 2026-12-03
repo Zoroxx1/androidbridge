@@ -33,6 +33,8 @@ final class DragBridgeController: NSObject {
     private var rightClickMonitor: Any?
     private var keyMonitor: Any?
     private var lastContextMenuAt: CFAbsoluteTime = 0
+    private var lastContextNormPoint: (x: Double, y: Double) = (0.5, 0.5)
+    private var lastContextScreenPoint: NSPoint = .zero
 
     private var serial: String = ""
     private var isDexMode: Bool = false
@@ -453,22 +455,35 @@ final class DragBridgeController: NSObject {
         let now = CFAbsoluteTimeGetCurrent()
         guard now - lastContextMenuAt > 0.25 else { return }
         lastContextMenuAt = now
+        lastContextScreenPoint = screenPoint
+        if currentVideoRect.width > 1, currentVideoRect.height > 1 {
+            let nx = min(max(Double((screenPoint.x - currentVideoRect.minX) / currentVideoRect.width), 0.0), 1.0)
+            let ny = min(max(1.0 - Double((screenPoint.y - currentVideoRect.minY) / currentVideoRect.height), 0.0), 1.0)
+            lastContextNormPoint = (nx, ny)
+        } else {
+            lastContextNormPoint = (0.5, 0.5)
+        }
 
         if hostWindow == nil { buildHostWindow() }
         let menu = NSMenu(title: "AndroidBridge")
         menu.autoenablesItems = false
 
-        let sendItem = NSMenuItem(title: "Send File from Phone…", action: #selector(menuPickFileFromPhone), keyEquivalent: "")
-        sendItem.target = self
-        sendItem.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Send File from Phone")
-        menu.addItem(sendItem)
+        let sendDirectItem = NSMenuItem(title: "Send File Under Cursor to Mac", action: #selector(menuSendFileUnderCursor), keyEquivalent: "")
+        sendDirectItem.target = self
+        sendDirectItem.image = NSImage(systemSymbolName: "paperplane.fill", accessibilityDescription: "Send File Under Cursor to Mac")
+        menu.addItem(sendDirectItem)
 
-        let filesItem = NSMenuItem(title: "Open Phone Files", action: #selector(menuOpenPhoneFiles), keyEquivalent: "")
-        filesItem.target = self
-        filesItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "Open Phone Files")
-        menu.addItem(filesItem)
+        let locateItem = NSMenuItem(title: "Locate in Phone Files", action: #selector(menuLocateFileInPhoneFiles), keyEquivalent: "")
+        locateItem.target = self
+        locateItem.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Locate in Phone Files")
+        menu.addItem(locateItem)
 
         menu.addItem(.separator())
+
+        let pickItem = NSMenuItem(title: "Pick & Send File from Phone…", action: #selector(menuPickFileFromPhone), keyEquivalent: "")
+        pickItem.target = self
+        pickItem.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Pick & Send File from Phone")
+        menu.addItem(pickItem)
 
         let backItem = NSMenuItem(title: "Back", action: #selector(menuSendBack), keyEquivalent: "")
         backItem.target = self
@@ -489,16 +504,81 @@ final class DragBridgeController: NSObject {
         }
     }
 
+    @objc private func menuSendFileUnderCursor() {
+        TransferEngine.shared.resolveFileAtPoint(
+            normX: lastContextNormPoint.x,
+            normY: lastContextNormPoint.y,
+            dexMode: isDexMode,
+            action: "send"
+        )
+    }
+
+    @objc private func menuLocateFileInPhoneFiles() {
+        TransferEngine.shared.resolveFileAtPoint(
+            normX: lastContextNormPoint.x,
+            normY: lastContextNormPoint.y,
+            dexMode: isDexMode,
+            action: "locate"
+        )
+    }
+
     @objc private func menuPickFileFromPhone() {
         CastControlsHUD.shared.triggerPickFileFromPhone()
     }
 
-    @objc private func menuOpenPhoneFiles() {
-        PhoneFilesWindow.shared.show()
-    }
-
     @objc private func menuSendBack() {
         CastControlsHUD.shared.triggerBackKey()
+    }
+
+    func handleResolvedFileSend(found: Bool, path: String, name: String, size: Int64, isDir: Bool, reason: String) {
+        guard found, !path.isEmpty else {
+            ConnectionManager.shared.recordActivity(reason.isEmpty ? "No file detected under cursor" : reason)
+            return
+        }
+        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        let targetDir = downloadsDir.appendingPathComponent("AndroidBridge", isDirectory: true)
+        try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let safeName = Self.sanitizedLeafName(name)
+        var dest = targetDir.appendingPathComponent(safeName)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            let ns = safeName as NSString
+            let stem = ns.deletingPathExtension
+            let ext = ns.pathExtension
+            for n in 2...999 {
+                let candidate = targetDir.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
+                if !FileManager.default.fileExists(atPath: candidate.path) {
+                    dest = candidate
+                    break
+                }
+            }
+        }
+        let finalDest = dest
+        let popPoint = lastContextScreenPoint == .zero ? NSEvent.mouseLocation : lastContextScreenPoint
+        TransferEngine.shared.fetch(
+            source: .path(path),
+            isDir: isDir,
+            expectedSize: size,
+            to: finalDest
+        ) { err in
+            Task { @MainActor in
+                if let err {
+                    ConnectionManager.shared.recordActivity("Direct send failed: \(err.localizedDescription)")
+                } else {
+                    ConnectionManager.shared.recordActivity("Received \(finalDest.lastPathComponent)")
+                    DragReadyChip.shared.showLocalFiles([finalDest], near: popPoint)
+                }
+            }
+        }
+    }
+
+    func handleLocateFileResult(found: Bool, path: String, parentDir: String, reason: String) {
+        guard found, !path.isEmpty, !parentDir.isEmpty else {
+            ConnectionManager.shared.recordActivity(reason.isEmpty ? "No file detected under cursor" : reason)
+            PhoneFilesWindow.shared.show()
+            return
+        }
+        PhoneFilesWindow.shared.reveal(filePath: path, inDirectory: parentDir)
     }
 
     private func ensureEventTap() {

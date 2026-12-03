@@ -49,6 +49,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
     private var activeSearchId: Int32 = 0
     private var searchDebounceTimer: Timer?
     private var isSearching = false
+    private var pendingRevealPath: String? = nil
 
     private let promiseDelegate = AgentPromiseDelegate()
     private var activePushProgress: Progress?
@@ -121,6 +122,12 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             AppVisibilityCoordinator.shared.presentWindow(win)
         }
         loadDirectory(currentPath)
+    }
+
+    /// Opens Phone Files directly to the parent folder of `filePath` and highlights/selects that file.
+    func reveal(filePath: String, inDirectory parentDir: String) {
+        pendingRevealPath = filePath
+        show(initialPath: parentDir)
     }
 
     func toggle() {
@@ -412,6 +419,20 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
                     self.mergeExternalRoots(roots)
                     self.items = self.sorted(fetched)
                     self.reloadContentViews()
+                    if let targetPath = self.pendingRevealPath {
+                        self.pendingRevealPath = nil
+                        let targetName = URL(fileURLWithPath: targetPath).lastPathComponent
+                        if let idx = self.items.firstIndex(where: { $0.path == targetPath || $0.name == targetName }) {
+                            let ip = IndexPath(item: idx, section: 0)
+                            self.collectionView.selectionIndexPaths = [ip]
+                            self.collectionView.scrollToItems(at: [ip], scrollPosition: .centeredVertically)
+                            self.listTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+                            self.listTable.scrollRowToVisible(idx)
+                            self.preStageSelectedItems([self.items[idx]])
+                            self.statusLabel.stringValue = "Located \(self.items[idx].name) · Drag out to Mac or press Space to preview"
+                            return
+                        }
+                    }
                     self.statusLabel.stringValue = "\(self.items.count) items · Drag out to Mac or drop files here"
                 case .failure(let err):
                     self.statusLabel.stringValue = "Agent offline (\(err.localizedDescription)) — check ADB connection"

@@ -1299,7 +1299,129 @@ class BridgeAgentService : Service() {
                         }
                     }
                 }
+                "resolve_file_at_point" -> serviceScope.launch {
+                    val normX = json.get("normX")?.asFloat ?: 0.5f
+                    val normY = json.get("normY")?.asFloat ?: 0.5f
+                    val dexMode = json.get("dexMode")?.asBoolean ?: false
+                    val action = json.get("action")?.asString ?: "send"
+                    val labels = BridgeAccessibilityService.findFileLabelsAtPoint(normX, normY, dexMode)
+                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action labels=$labels")
+                    val resolved = resolveLabelsToLocalFile(labels)
+                    if (resolved != null && resolved.exists()) {
+                        val parentDir = if (resolved.isDirectory) resolved.canonicalPath else (resolved.parentFile?.canonicalPath ?: "/sdcard")
+                        sendJson(
+                            JsonObject().apply {
+                                addProperty("type", if (action == "send") "resolved_file_send" else "locate_file_result")
+                                addProperty("found", true)
+                                addProperty("action", action)
+                                addProperty("path", resolved.canonicalPath)
+                                addProperty("parentDir", parentDir)
+                                addProperty("name", resolved.name)
+                                addProperty("size", if (resolved.isFile) resolved.length() else 0L)
+                                addProperty("isDir", resolved.isDirectory)
+                                addProperty("mime", guessMime(resolved))
+                            },
+                        )
+                    } else {
+                        sendJson(
+                            JsonObject().apply {
+                                addProperty("type", if (action == "send") "resolved_file_send" else "locate_file_result")
+                                addProperty("found", false)
+                                addProperty("action", action)
+                                addProperty("reason", if (labels.isEmpty()) "No file label detected under cursor" else "Could not match '${labels.first()}' on storage")
+                            },
+                        )
+                    }
+                }
             }
+        }
+
+        private fun resolveLabelsToLocalFile(labels: List<String>): File? {
+            if (labels.isEmpty()) return null
+            val ignored = setOf("back", "search", "more options", "all", "today", "yesterday", "this week", "recent files", "cancel", "navigate up")
+            val extRegex = Regex(".*\\.[A-Za-z0-9]{2,5}$")
+            val candidates = labels
+                .map { it.trim() }
+                .filter { it.length >= 3 && !ignored.contains(it.lowercase()) }
+                .sortedByDescending { label ->
+                    when {
+                        extRegex.matches(label) && !label.contains("...") && !label.contains("…") -> 3
+                        extRegex.matches(label) -> 2
+                        label.contains("...") || label.contains("…") -> 1
+                        else -> 0
+                    }
+                }
+
+            val filesUri = MediaStore.Files.getContentUri("external")
+            val proj = arrayOf(MediaStore.Files.FileColumns.DATA, MediaStore.Files.FileColumns.DISPLAY_NAME)
+
+            for (raw in candidates) {
+                val normalized = raw.replace("…", "...")
+                val (selection, arg) = if (normalized.contains("...")) {
+                    val parts = normalized.split("...")
+                    val prefix = parts.firstOrNull()?.trim().orEmpty()
+                    val suffix = parts.lastOrNull()?.trim().orEmpty()
+                    if (prefix.length + suffix.length < 3) continue
+                    "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ?" to "$prefix%$suffix"
+                } else {
+                    "${MediaStore.Files.FileColumns.DISPLAY_NAME} = ?" to normalized
+                }
+                try {
+                    contentResolver.query(
+                        filesUri,
+                        proj,
+                        selection,
+                        arrayOf(arg),
+                        "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC",
+                    )?.use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val dataPath = cursor.getString(0) ?: continue
+                            val safe = resolveSafePath(dataPath)
+                            if (safe != null && safe.exists()) return safe
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            // Fallback: check common user directories directly (catches non-indexed files/folders).
+            val primary = Environment.getExternalStorageDirectory() ?: return null
+            val searchDirs = listOf(
+                File(primary, "Download"),
+                File(primary, "DCIM/Camera"),
+                File(primary, "DCIM/Screenshots"),
+                File(primary, "Pictures/Screenshots"),
+                File(primary, "Pictures"),
+                File(primary, "Documents"),
+                File(primary, "Movies"),
+                primary,
+            ).filter { it.exists() && it.isDirectory }
+
+            for (raw in candidates) {
+                val normalized = raw.replace("…", "...")
+                val isTruncated = normalized.contains("...")
+                val prefix = if (isTruncated) normalized.substringBefore("...").trim().lowercase() else ""
+                val suffix = if (isTruncated) normalized.substringAfterLast("...").trim().lowercase() else ""
+                val exactLower = normalized.lowercase()
+                for (dir in searchDirs) {
+                    val match = dir.listFiles()
+                        ?.filter { f ->
+                            val n = f.name
+                            !n.startsWith(".") && if (isTruncated) {
+                                val nl = n.lowercase()
+                                nl.startsWith(prefix) && nl.endsWith(suffix)
+                            } else {
+                                n.lowercase() == exactLower
+                            }
+                        }
+                        ?.maxByOrNull { it.lastModified() }
+                    if (match != null) {
+                        val safe = resolveSafePath(match.canonicalPath)
+                        if (safe != null && safe.exists()) return safe
+                    }
+                }
+            }
+            return null
         }
 
         private fun handleList(id: Int, json: JsonObject) {

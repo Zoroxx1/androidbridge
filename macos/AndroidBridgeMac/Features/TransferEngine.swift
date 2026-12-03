@@ -899,6 +899,38 @@ final class TransferEngine: @unchecked Sendable {
             let success = (json["success"] as? Bool) ?? false
             onDragEnded?(dragId, success)
 
+        case "resolved_file_send":
+            let found = (json["found"] as? Bool) ?? false
+            let path = json["path"] as? String ?? ""
+            let name = json["name"] as? String ?? "file"
+            let size = (json["size"] as? NSNumber)?.int64Value ?? 0
+            let isDir = (json["isDir"] as? Bool) ?? false
+            let reason = json["reason"] as? String ?? ""
+            Task { @MainActor in
+                DragBridgeController.shared.handleResolvedFileSend(
+                    found: found,
+                    path: path,
+                    name: name,
+                    size: size,
+                    isDir: isDir,
+                    reason: reason
+                )
+            }
+
+        case "locate_file_result":
+            let found = (json["found"] as? Bool) ?? false
+            let path = json["path"] as? String ?? ""
+            let parentDir = json["parentDir"] as? String ?? ""
+            let reason = json["reason"] as? String ?? ""
+            Task { @MainActor in
+                DragBridgeController.shared.handleLocateFileResult(
+                    found: found,
+                    path: path,
+                    parentDir: parentDir,
+                    reason: reason
+                )
+            }
+
         case "list_result":
             let rawItems = json["items"] as? [[String: Any]] ?? []
             let items = Self.parseFileItems(rawItems)
@@ -1492,5 +1524,15 @@ final class TransferEngine: @unchecked Sendable {
 
     func requestPickFileOnPhone(displayId: Int = 0) {
         sendJSON(["type": "pick_file_to_mac", "displayId": displayId])
+    }
+
+    func resolveFileAtPoint(normX: Double, normY: Double, dexMode: Bool, action: String) {
+        sendJSON([
+            "type": "resolve_file_at_point",
+            "normX": normX,
+            "normY": normY,
+            "dexMode": dexMode,
+            "action": action,
+        ])
     }
 }

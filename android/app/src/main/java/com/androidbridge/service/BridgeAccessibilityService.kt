@@ -58,6 +58,11 @@ class BridgeAccessibilityService : AccessibilityService() {
             val service = instance ?: return emptyList()
             return service.inspectNodesInBox(x1, y1, x2, y2, dexMode)
         }
+
+        fun findFileLabelsAtPoint(normX: Float, normY: Float, dexMode: Boolean): List<String> {
+            val service = instance ?: return emptyList()
+            return service.inspectFileLabelsAtPoint(normX, normY, dexMode)
+        }
     }
 
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
@@ -351,6 +356,111 @@ class BridgeAccessibilityService : AccessibilityService() {
             }
         }
         return results.toList()
+    }
+
+    private fun inspectFileLabelsAtPoint(normX: Float, normY: Float, dexMode: Boolean): List<String> {
+        if (BridgeAgentService.instance == null && !isMirrorInputAuthorized()) return emptyList()
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        var displayW = resources.displayMetrics.widthPixels
+        var displayH = resources.displayMetrics.heightPixels
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val allDisplays = windowsOnAllDisplays
+                val dm = getSystemService(android.hardware.display.DisplayManager::class.java)
+                var chosenDisplayId = android.view.Display.DEFAULT_DISPLAY
+                if (dexMode) {
+                    for (i in 0 until allDisplays.size()) {
+                        val did = allDisplays.keyAt(i)
+                        if (did != android.view.Display.DEFAULT_DISPLAY) {
+                            chosenDisplayId = did
+                        }
+                    }
+                }
+                dm?.getDisplay(chosenDisplayId)?.let { disp ->
+                    val outMetrics = android.util.DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    disp.getRealMetrics(outMetrics)
+                    if (outMetrics.widthPixels > 0 && outMetrics.heightPixels > 0) {
+                        displayW = outMetrics.widthPixels
+                        displayH = outMetrics.heightPixels
+                    }
+                }
+                allDisplays.get(chosenDisplayId)?.forEach { win ->
+                    win.root?.let { roots.add(it) }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (roots.isEmpty()) {
+            rootInActiveWindow?.let { roots.add(it) }
+        }
+        if (roots.isEmpty()) return emptyList()
+
+        val px = (normX.coerceIn(0f, 1f) * displayW).toInt()
+        val py = (normY.coerceIn(0f, 1f) * displayH).toInt()
+        val hits = mutableListOf<Pair<Int, String>>()
+
+        fun collectSubtreeLabels(node: AccessibilityNodeInfo, area: Int, depth: Int) {
+            if (depth > 4 || node.isPassword) return
+            node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let {
+                hits.add(area to it)
+            }
+            node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let {
+                hits.add(area to it)
+            }
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                collectSubtreeLabels(c, area, depth + 1)
+                @Suppress("DEPRECATION")
+                c.recycle()
+            }
+        }
+
+        fun walk(node: AccessibilityNodeInfo) {
+            if (node.isPassword) return
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.contains(px, py)) {
+                val area = rect.width() * rect.height()
+                if (area > 0) {
+                    node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let {
+                        hits.add(area to it)
+                    }
+                    node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let {
+                        hits.add(area to it)
+                    }
+                    // If this is a compact grid tile or list row containing the cursor, collect all child labels
+                    // (e.g. filename text positioned directly below a thumbnail in Samsung My Files).
+                    val isCompactItem = rect.width() <= (displayW * 0.96).toInt() && rect.height() <= (displayH * 0.38).toInt()
+                    if (isCompactItem && node.childCount in 1..10) {
+                        for (i in 0 until node.childCount) {
+                            val c = node.getChild(i) ?: continue
+                            collectSubtreeLabels(c, area + 1, 0)
+                            @Suppress("DEPRECATION")
+                            c.recycle()
+                        }
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child)
+                @Suppress("DEPRECATION")
+                child.recycle()
+            }
+        }
+
+        for (root in roots) {
+            try {
+                walk(root)
+            } finally {
+                @Suppress("DEPRECATION")
+                root.recycle()
+            }
+        }
+
+        return hits.sortedBy { it.first }.map { it.second }.distinct()
     }
 
     fun openSettings(context: Context) {
