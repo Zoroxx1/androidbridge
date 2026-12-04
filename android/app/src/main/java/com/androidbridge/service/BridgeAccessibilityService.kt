@@ -522,32 +522,21 @@ class BridgeAccessibilityService : AccessibilityService() {
             }
         }
 
-        fun isNodeMarkedSelected(node: AccessibilityNodeInfo): Boolean {
-            if (node.isChecked || node.isSelected) return true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val sd = node.stateDescription?.toString()?.trim()?.lowercase().orEmpty()
-                if (sd == "checked" || sd == "selected" || sd == "on") return true
-            }
-            val cd = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-            if (cd == "selected" || cd == "checked" || cd.endsWith(", selected") || cd.endsWith(", checked")) {
-                return true
-            }
-            return false
-        }
-
         fun walk(node: AccessibilityNodeInfo) {
             if (node.isPassword) return
-            val isMarked = isNodeMarkedSelected(node)
+            val isCheckedBox = node.isCheckable && node.isChecked
+            val isMarked = isCheckedBox || node.isSelected
             if (isMarked) {
-                // Walk up 1-5 levels to find the enclosing file tile/row container.
+                // Walk up at most 3 levels (exact previous working depth) to find the enclosing
+                // file tile/row container without ever merging sibling tiles into a parent RecyclerView.
                 var container: AccessibilityNodeInfo? = node
                 var bestTile: AccessibilityNodeInfo = node
                 var hops = 0
-                while (hops < 5) {
+                while (hops < 3) {
                     val parent = container?.parent ?: break
                     val pr = Rect()
                     parent.getBoundsInScreen(pr)
-                    val fitsTile = pr.width() in 80..(displayW * 0.96).toInt() && pr.height() in 60..(displayH * 0.38).toInt()
+                    val fitsTile = pr.width() in 80..(displayW * 0.96).toInt() && pr.height() in 60..(displayH * 0.28).toInt()
                     if (fitsTile) {
                         if (bestTile !== node) {
                             @Suppress("DEPRECATION")
@@ -564,8 +553,9 @@ class BridgeAccessibilityService : AccessibilityService() {
                 }
                 val tileRect = Rect()
                 bestTile.getBoundsInScreen(tileRect)
-                // Ignore top action-bar 'Select all' checkboxes or category filter tabs near the top.
-                if (tileRect.top > (displayH * 0.10).toInt() && tileRect.width() >= 80 && tileRect.height() >= 60) {
+                // Ignore top action-bar 'Select all' checkboxes and category filter pills ('All', 'Images', etc.).
+                val minTop = if (isCheckedBox) (displayH * 0.12).toInt() else (displayH * 0.22).toInt()
+                if (tileRect.top > minTop && tileRect.width() >= 80 && tileRect.height() >= 60) {
                     val key = "${tileRect.left},${tileRect.top},${tileRect.right},${tileRect.bottom}"
                     val bucket = groupsByRect.getOrPut(key) { LinkedHashSet() }
                     collectLabels(bestTile, bucket, 0)
