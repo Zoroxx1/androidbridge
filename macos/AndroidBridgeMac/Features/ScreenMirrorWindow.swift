@@ -640,9 +640,16 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 args.append("--stay-awake")
             }
             if isWirelessSerial {
-                // RC-POSTSET-2: Default "low" passes ZERO --video-buffer/--audio-buffer flags (0 ms presentation,
-                // identical to Round 3). "balanced" (25/50 ms) and "smooth" (50/80 ms) are strictly opt-in.
+                // Branch B: Wireless jitter-buffer profiles (100% client-side; 0 B added to Samsung server cmdline).
+                // USB casts always stay 0 ms zero-buffer and are automatically preferred whenever plugged in.
                 switch config.wirelessStreamProfile {
+                case "hotspot":
+                    args.append("--video-buffer=150")
+                    if !config.audioForwarding {
+                        args.append("--no-audio")
+                    } else {
+                        args.append("--audio-buffer=250")
+                    }
                 case "balanced":
                     args.append("--video-buffer=25")
                     if !config.audioForwarding {

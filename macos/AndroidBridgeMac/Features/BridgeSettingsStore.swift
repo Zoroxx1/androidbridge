@@ -209,7 +209,7 @@ final class BridgeSettingsStore: ObservableObject {
         self.webcamEnabled = bool("webcam", default: true)
 
         // RC-POSTSET-2: One-time migration clearing stale Round 5/6 wireless throttles & buffer profiles
-        // back to exact Round 3 (e0eaa9c) zero-buffer 8M/60fps native defaults.
+        // back to exact Round 3 (e0eaa9c) 8M/60fps defaults.
         if !d.bool(forKey: "settings_round3_cast_restored_v1") {
             d.set(8, forKey: "settings_cast_bitrate_mbps")
             d.set(60, forKey: "settings_cast_max_fps")
@@ -219,6 +219,12 @@ final class BridgeSettingsStore: ObservableObject {
             d.set(true, forKey: "settings_cast_stay_awake")
             d.set(false, forKey: "settings_mirror_turn_screen_off")
             d.set(true, forKey: "settings_round3_cast_restored_v1")
+        }
+        // Branch B (Turn #28): Enable Hotspot Safe jitter buffer (150ms video / 250ms audio) for wireless casts
+        // to absorb Wi-Fi/hotspot audio & frame jitter while keeping USB casts at 0 ms zero-buffer.
+        if !d.bool(forKey: "settings_branch_b_hotspot_buffer_v1") {
+            d.set("hotspot", forKey: "settings_wireless_stream_profile")
+            d.set(true, forKey: "settings_branch_b_hotspot_buffer_v1")
         }
 
         self.defaultCastMode = d.string(forKey: "settings_default_cast_mode") ?? "mirror"
@@ -236,8 +242,8 @@ final class BridgeSettingsStore: ObservableObject {
         self.dexDpi = [160, 200, 240].contains(savedDexDpi) ? savedDexDpi : 240
         self.dexTurnScreenOff = bool("settings_dex_turn_screen_off", default: true)
         self.castDefaultHidInput = bool("settings_cast_hid_default", default: false)
-        let savedProfile = d.string(forKey: "settings_wireless_stream_profile") ?? "low"
-        self.wirelessStreamProfile = ["low", "balanced", "smooth"].contains(savedProfile) ? savedProfile : "low"
+        let savedProfile = d.string(forKey: "settings_wireless_stream_profile") ?? "hotspot"
+        self.wirelessStreamProfile = ["low", "balanced", "smooth", "hotspot"].contains(savedProfile) ? savedProfile : "hotspot"
         self.suppressAwdlDuringWirelessCast = bool("settings_suppress_awdl_wireless", default: true)
 
         self.dragOutEnabled = bool("settings_drag_out_enabled", default: false)
@@ -337,7 +343,7 @@ final class BridgeSettingsStore: ObservableObject {
         dexDpi = 240
         dexTurnScreenOff = true
         castDefaultHidInput = false
-        wirelessStreamProfile = "low"
+        wirelessStreamProfile = "hotspot"
         statusBanner = "Reset Mirror & DeX settings to smooth defaults"
     }
 

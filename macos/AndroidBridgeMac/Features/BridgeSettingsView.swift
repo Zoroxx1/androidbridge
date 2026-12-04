@@ -264,11 +264,12 @@ struct BridgeSettingsView: View {
                     }
 
                     Picker("Wireless jitter buffer", selection: $settings.wirelessStreamProfile) {
-                        Text("Zero-Buffer Native (0 ms — Recommended)").tag("low")
-                        Text("Light Buffer (25 ms / 50 ms — Opt-In)").tag("balanced")
-                        Text("Noisy 2.4 GHz Buffer (50 ms / 80 ms — Opt-In)").tag("smooth")
+                        Text("Hotspot Safe (150 ms video / 250 ms audio — Recommended)").tag("hotspot")
+                        Text("Noisy Wi-Fi (50 ms / 80 ms)").tag("smooth")
+                        Text("Light Buffer (25 ms / 50 ms)").tag("balanced")
+                        Text("Zero-Buffer Native (0 ms — 5 GHz Router)").tag("low")
                     }
-                    Text("Zero-Buffer Native omits --video-buffer and --audio-buffer for instant 0 ms presentation (exact Round 3 smoothness). Opt into buffering only on noisy 2.4 GHz routers.")
+                    Text("USB is used automatically when plugged in (0 ms latency). For smooth mirroring without periodic phone-hotspot blackouts, use USB or a 5 GHz Wi-Fi router instead of a phone hotspot.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
