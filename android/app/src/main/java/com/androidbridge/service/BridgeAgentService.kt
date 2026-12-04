@@ -890,6 +890,112 @@ class BridgeAgentService : Service() {
         broadcastJson(parsed)
     }
 
+    /**
+     * Instant zero-download handoff for Share -> AndroidBridge (ACTION_SEND / ACTION_SEND_MULTIPLE):
+     * resolves ALL shared URIs (1, 10, 100+ — even across scrolled pages) and pops Mac's lazy
+     * DragReadyChip immediately without upfront file copying.
+     */
+    fun offerSharedUrisToMac(uris: List<Uri>): Boolean {
+        if (uris.isEmpty() || clients.isEmpty()) return false
+        val t0 = SystemClock.elapsedRealtime()
+        // Capture any non-path content:// URIs synchronously on the calling thread before the
+        // Activity finishes and transient URI read grants could be revoked.
+        val resolvedFiles = LinkedHashMap<String, File>()
+        val pendingFallback = mutableListOf<PendingDropUri>()
+        uris.forEachIndexed { idx, uri ->
+            var local = resolveUriToLocalFile(uri)
+            if (local == null) {
+                try {
+                    contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val p = c.getString(0)
+                            if (!p.isNullOrBlank()) {
+                                local = resolveSafePath(p)?.takeIf { it.exists() }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            if (local != null && local!!.exists()) {
+                resolvedFiles[local!!.canonicalPath] = local!!
+            } else {
+                pendingFallback.add(capturePendingDropUri(idx, uri))
+            }
+        }
+        if (resolvedFiles.isEmpty() && pendingFallback.isEmpty()) return false
+
+        serviceScope.launch {
+            val allFiles = LinkedHashMap<String, File>(resolvedFiles)
+            val virtualItems = mutableListOf<DragItemEntry>()
+            val dragId = "share_${UUID.randomUUID()}"
+            for (p in pendingFallback) {
+                val entry = finalizePendingDropUri(dragId, p)
+                val lp = entry.localPath?.let { File(it) }?.takeIf { it.exists() }
+                if (lp != null) {
+                    allFiles[lp.canonicalPath] = lp
+                } else {
+                    virtualItems.add(entry)
+                }
+            }
+            val elapsed = SystemClock.elapsedRealtime() - t0
+            if (virtualItems.isEmpty() && allFiles.isNotEmpty()) {
+                val list = allFiles.values.toList()
+                val first = list.first()
+                val parentDir = if (first.isDirectory) first.canonicalPath else (first.parentFile?.canonicalPath ?: "/sdcard")
+                val itemsArr = JsonArray()
+                for (f in list) {
+                    itemsArr.add(
+                        JsonObject().apply {
+                            addProperty("path", f.canonicalPath)
+                            addProperty("name", f.name)
+                            addProperty("size", if (f.isFile) f.length() else 0L)
+                            addProperty("isDir", f.isDirectory)
+                            addProperty("mime", guessMime(f))
+                        },
+                    )
+                }
+                Log.i(TAG, "offerSharedUrisToMac resolved=${list.size}/${uris.size} in ${elapsed}ms")
+                broadcastJson(
+                    JsonObject().apply {
+                        addProperty("type", "resolved_file_send")
+                        addProperty("found", true)
+                        addProperty("action", "send")
+                        addProperty("path", first.canonicalPath)
+                        addProperty("parentDir", parentDir)
+                        addProperty("name", first.name)
+                        addProperty("size", if (first.isFile) first.length() else 0L)
+                        addProperty("isDir", first.isDirectory)
+                        addProperty("mime", guessMime(first))
+                        add("items", itemsArr)
+                    },
+                )
+            } else {
+                val combined = mutableListOf<DragItemEntry>()
+                var idx = 0
+                for (f in allFiles.values) {
+                    combined.add(
+                        DragItemEntry(
+                            index = idx++,
+                            uri = Uri.fromFile(f),
+                            name = f.name,
+                            mime = guessMime(f),
+                            size = if (f.isFile) f.length() else 0L,
+                            isDir = f.isDirectory,
+                            localPath = f.canonicalPath,
+                        ),
+                    )
+                }
+                for (v in virtualItems) {
+                    combined.add(v.copy(index = idx++))
+                }
+                Log.i(TAG, "offerSharedUrisToMac staged=${combined.size}/${uris.size} in ${elapsed}ms")
+                registerDragPayload(dragId, null, combined)
+            }
+        }
+        return true
+    }
+
     private fun computeHmacSha256Hex(secret: String, message: String): String {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
@@ -1403,12 +1509,11 @@ class BridgeAgentService : Service() {
                                 val commonDir = resolveSafePath(parents.first())
                                 if (commonDir != null && commonDir.isDirectory) {
                                     commonDir.listFiles()
-                                        ?.filter { !it.name.startsWith(".") }
+                                        ?.filter { !it.name.startsWith(".") && !Files.isSymbolicLink(it.toPath()) }
                                         ?.sortedByDescending { it.lastModified() }
                                         ?.forEach { f ->
-                                            val safe = resolveSafePath(f.canonicalPath)
-                                            if (safe != null && safe.exists()) {
-                                                resolvedFiles[safe.canonicalPath] = safe
+                                            if (f.exists()) {
+                                                resolvedFiles[f.absolutePath] = f
                                             }
                                         }
                                     selectAllExpanded = true

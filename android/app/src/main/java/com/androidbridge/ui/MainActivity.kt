@@ -595,6 +595,15 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         }
         if (uris.isEmpty()) return
 
+        // Fast path: if Mac agent is connected, pop the instant lazy DragReadyChip with all
+        // selected files (1, 10, 100+ — even scrolled off-screen) and return right back to the app.
+        if (BridgeAgentService.instance?.offerSharedUrisToMac(uris) == true) {
+            val msg = if (uris.size == 1) "Ready on Mac: 1 item" else "Ready on Mac: ${uris.size} items"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
         val service = BridgeService.instance
         if (service == null) {
             BridgeService.start(this)

@@ -587,9 +587,13 @@ class BridgeAccessibilityService : AccessibilityService() {
                 if (isCheckedBox) {
                     val nodeRect = Rect()
                     node.getBoundsInScreen(nodeRect)
-                    if (nodeRect.top <= (displayH * 0.15).toInt() && nodeRect.left <= (displayW * 0.35).toInt()) {
+                    val nodeLabel = ((node.contentDescription?.toString() ?: "") + " " + (node.text?.toString() ?: "")).lowercase()
+                    val isSelectAllBox = nodeRect.top <= (displayH * 0.16).toInt() &&
+                        nodeRect.left <= (displayW * 0.35).toInt() &&
+                        (nodeLabel.contains("all") || nodeLabel.contains("select all"))
+                    if (isSelectAllBox) {
                         selectAllChecked = true
-                    } else if (tileRect.top > (displayH * 0.12).toInt() && tileRect.width() >= 80 && tileRect.height() >= 60) {
+                    } else if (tileRect.top > (displayH * 0.06).toInt() && tileRect.width() >= 80 && tileRect.height() >= 60) {
                         val key = "${tileRect.left},${tileRect.top},${tileRect.right},${tileRect.bottom}"
                         val bucket = checkedBoxGroups.getOrPut(key) { LinkedHashSet() }
                         collectLabels(bestTile, bucket, 0)
