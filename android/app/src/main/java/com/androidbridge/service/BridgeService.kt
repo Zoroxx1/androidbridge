@@ -600,6 +600,39 @@ class BridgeService : Service() {
                 val dex = json.get("dex")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                 updateExternalCastActive(active, "ws_cast_state:dex=$dex")
             }
+
+            Packet.PICK_FILE_TO_MAC -> {
+                val dexMode = json.get("dexMode")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                launchFilePickerToMac(dexMode)
+            }
+        }
+    }
+
+    private fun launchFilePickerToMac(dexMode: Boolean) {
+        mainHandler.post {
+            try {
+                val pickIntent = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra("action", "send_file")
+                }
+                val targetDisplayId = if (dexMode) {
+                    val dm = getSystemService(DisplayManager::class.java)
+                    dm?.displays?.firstOrNull { d ->
+                        d.displayId != android.view.Display.DEFAULT_DISPLAY &&
+                            (d.name?.contains("scrcpy", ignoreCase = true) == true)
+                    }?.displayId ?: android.view.Display.DEFAULT_DISPLAY
+                } else {
+                    android.view.Display.DEFAULT_DISPLAY
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && targetDisplayId != android.view.Display.DEFAULT_DISPLAY) {
+                    val opts = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(targetDisplayId)
+                    startActivity(pickIntent, opts.toBundle())
+                } else {
+                    startActivity(pickIntent)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "launchFilePickerToMac failed: ${t.message}")
+            }
         }
     }
 

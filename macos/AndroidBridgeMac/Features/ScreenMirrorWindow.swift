@@ -634,6 +634,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     @Published private(set) var activeTransportLabel: String = ""
     @Published private(set) var dualRadioWarning: Bool = false
     @Published private(set) var lastDiagnosticsSummary: String = ""
+    @Published private(set) var isControlBarVisible: Bool = false
 
     private(set) var isStreaming: Bool = false
     var isCastActive: Bool { isCasting }
@@ -792,6 +793,60 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         }
     }
 
+    func switchCastMode() {
+        guard isCasting else { return }
+        let nextMode = !activeDexMode
+        stopCast(synchronousTeardown: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.requestStartAndShow(dexMode: nextMode)
+        }
+    }
+
+    func toggleControlBar() {
+        if CastControlBar.shared.isVisible {
+            CastControlBar.shared.hide()
+            isControlBarVisible = false
+        } else if isCasting {
+            CastControlBar.shared.show(dexMode: activeDexMode, transportLabel: activeTransportLabel)
+            isControlBarVisible = true
+        }
+    }
+
+    /// Sends an Android keyevent (Back=4, Home=3, Recents=187, VolUp=24, VolDown=25, Power=26) off the main thread.
+    func sendAndroidKeyEvent(_ keyCode: Int) {
+        let serialSnap = activeSerial.isEmpty ? TransferEngine.shared.currentActiveSerial : activeSerial
+        let adbSnap = activeAdbPath.isEmpty ? (ScrcpyEnvironment.resolveAdbPath() ?? "") : activeAdbPath
+        guard !serialSnap.isEmpty, !adbSnap.isEmpty else { return }
+        Task.detached(priority: .userInitiated) {
+            _ = ScrcpyEnvironment.runAdb(adbPath: adbSnap, args: ["-s", serialSnap, "shell", "input", "keyevent", "\(keyCode)"], timeoutSeconds: 2.5)
+        }
+    }
+
+    /// Opens the phone's file picker so chosen files transfer straight to Mac and pop DragReadyChip.
+    /// Prefers the existing :8765 WebSocket (zero adbd traffic during wireless cast), with agent/ADB fallback.
+    func triggerSendFromPhone() {
+        let dex = activeDexMode
+        let sentOverWs = ConnectionManager.shared.send(type: .pickFileToMac, fields: ["dexMode": dex])
+        if sentOverWs {
+            ConnectionManager.shared.recordActivity("Select file(s) on phone to send to Mac…")
+            return
+        }
+        if TransferEngine.shared.hasActiveDevice {
+            TransferEngine.shared.requestPickFileOnPhone(displayId: dex ? 2 : 0)
+            return
+        }
+        let serialSnap = activeSerial
+        let adbSnap = activeAdbPath.isEmpty ? (ScrcpyEnvironment.resolveAdbPath() ?? "") : activeAdbPath
+        guard !serialSnap.isEmpty, !adbSnap.isEmpty else { return }
+        Task.detached(priority: .userInitiated) {
+            _ = ScrcpyEnvironment.runAdb(
+                adbPath: adbSnap,
+                args: ["-s", serialSnap, "shell", "am", "start", "-n", "com.androidbridge/.ui.MainActivity", "--es", "action", "send_file"],
+                timeoutSeconds: 3.0
+            )
+        }
+    }
+
     /// Lightweight adoption via `pgrep -x scrcpy` (no window-list polling).
     func adoptExistingScrcpyIfNeeded() {
         guard !isCasting, activeProcess == nil else { return }
@@ -923,6 +978,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
         do {
             try proc.run()
+            CastControlBar.shared.show(dexMode: plan.dexMode, transportLabel: plan.transport.displayLabel)
+            isControlBarVisible = true
         } catch {
             errPipe.fileHandleForReading.readabilityHandler = nil
             activeProcess = nil
@@ -950,6 +1007,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         activeDexMode = false
         activeTransportLabel = ""
         dualRadioWarning = false
+        isControlBarVisible = false
+        CastControlBar.shared.hide()
         BridgeSettingsStore.shared.castSettingsDirty = false
 
         // 1. Restore awdl0 immediately if suppressed
@@ -1018,4 +1077,177 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
+}
+
+// MARK: - Zero-Polling Draggable Cast Control Bar (0% Idle CPU)
+
+/// Lightweight, non-activating Liquid Glass control bar for Mirror & DeX.
+/// Uses zero timers and zero window-list polling: appears at the user's saved screen position
+/// (default top-center) and can be dragged freely anywhere on screen.
+@MainActor
+final class CastControlBar: NSObject, NSWindowDelegate {
+    static let shared = CastControlBar()
+
+    private static let originXKey = "cast_control_bar_origin_x"
+    private static let originYKey = "cast_control_bar_origin_y"
+
+    private var panel: NSPanel?
+    private var modeLabel: NSTextField?
+    private var switchButton: NSButton?
+
+    var isVisible: Bool { panel?.isVisible == true }
+
+    private override init() { super.init() }
+
+    func show(dexMode: Bool, transportLabel: String) {
+        ensurePanel()
+        guard let panel else { return }
+        modeLabel?.stringValue = dexMode ? "DeX · \(transportLabel)" : "Mirror · \(transportLabel)"
+        if let btn = switchButton {
+            btn.image = NSImage(systemSymbolName: dexMode ? "iphone" : "desktopcomputer", accessibilityDescription: dexMode ? "Switch to Mirror" : "Switch to DeX")
+            btn.toolTip = dexMode ? "Switch to Screen Mirror" : "Switch to Samsung DeX"
+        }
+        positionPanel(panel)
+        panel.orderFrontRegardless()
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard let frame = panel?.frame else { return }
+        UserDefaults.standard.set(Double(frame.origin.x), forKey: Self.originXKey)
+        UserDefaults.standard.set(Double(frame.origin.y), forKey: Self.originYKey)
+    }
+
+    private func positionPanel(_ panel: NSPanel) {
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Self.originXKey) != nil,
+           defaults.object(forKey: Self.originYKey) != nil {
+            let savedX = CGFloat(defaults.double(forKey: Self.originXKey))
+            let savedY = CGFloat(defaults.double(forKey: Self.originYKey))
+            let clampedX = max(screenFrame.minX + 8, min(savedX, screenFrame.maxX - panel.frame.width - 8))
+            let clampedY = max(screenFrame.minY + 8, min(savedY, screenFrame.maxY - panel.frame.height - 8))
+            panel.setFrameOrigin(NSPoint(x: clampedX, y: clampedY))
+        } else {
+            let x = screenFrame.midX - panel.frame.width / 2
+            let y = screenFrame.maxY - panel.frame.height - 14
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+    }
+
+    private func ensurePanel() {
+        guard panel == nil else { return }
+        let barWidth: CGFloat = 456
+        let barHeight: CGFloat = 40
+
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: barWidth, height: barHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.isMovableByWindowBackground = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.delegate = self
+
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: barWidth, height: barHeight))
+        root.wantsLayer = true
+
+        let glass = LiquidGlassAppKit.makeGlassContainer(frame: root.bounds, cornerRadius: 12, contentView: nil)
+        glass.autoresizingMask = [.width, .height]
+        root.addSubview(glass)
+
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: root.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+
+        let dot = NSView(frame: NSRect(x: 0, y: 0, width: 7, height: 7))
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.5
+        dot.layer?.backgroundColor = NSColor.systemTeal.cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7),
+        ])
+        stack.addArrangedSubview(dot)
+
+        let label = NSTextField(labelWithString: "Mirror")
+        label.font = .systemFont(ofSize: 11, weight: .semibold)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        modeLabel = label
+        stack.addArrangedSubview(label)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        stack.addArrangedSubview(spacer)
+
+        func makeBtn(symbol: String, tooltip: String, tint: NSColor? = nil, action: Selector) -> NSButton {
+            let b = NSButton()
+            b.bezelStyle = .regularSquare
+            b.isBordered = false
+            b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+            b.imageScaling = .scaleProportionallyDown
+            b.contentTintColor = tint ?? .labelColor
+            b.toolTip = tooltip
+            b.target = self
+            b.action = action
+            b.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                b.widthAnchor.constraint(equalToConstant: 26),
+                b.heightAnchor.constraint(equalToConstant: 26),
+            ])
+            return b
+        }
+
+        stack.addArrangedSubview(makeBtn(symbol: "chevron.left", tooltip: "Back (⌥B)", action: #selector(onBack)))
+        stack.addArrangedSubview(makeBtn(symbol: "house", tooltip: "Home (⌥H)", action: #selector(onHome)))
+        stack.addArrangedSubview(makeBtn(symbol: "square.on.square", tooltip: "Recents (⌥S)", action: #selector(onRecents)))
+        stack.addArrangedSubview(makeBtn(symbol: "square.and.arrow.up", tooltip: "Send File from Phone (pops Drag Chip)", tint: .systemTeal, action: #selector(onSendFromPhone)))
+        stack.addArrangedSubview(makeBtn(symbol: "folder", tooltip: "Phone Files (⌘⇧P)", action: #selector(onPhoneFiles)))
+        stack.addArrangedSubview(makeBtn(symbol: "speaker.wave.1", tooltip: "Volume Down (⌥↓)", action: #selector(onVolDown)))
+        stack.addArrangedSubview(makeBtn(symbol: "speaker.wave.3", tooltip: "Volume Up (⌥↑)", action: #selector(onVolUp)))
+        stack.addArrangedSubview(makeBtn(symbol: "power", tooltip: "Screen On/Off (⌥O)", action: #selector(onPower)))
+
+        let sw = makeBtn(symbol: "desktopcomputer", tooltip: "Switch Mirror / DeX", action: #selector(onSwitchMode))
+        switchButton = sw
+        stack.addArrangedSubview(sw)
+
+        stack.addArrangedSubview(makeBtn(symbol: "xmark.circle.fill", tooltip: "Stop Cast", tint: .systemRed, action: #selector(onStop)))
+
+        p.contentView = root
+        panel = p
+    }
+
+    @objc private func onBack() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(4) }
+    @objc private func onHome() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(3) }
+    @objc private func onRecents() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(187) }
+    @objc private func onSendFromPhone() { ScreenMirrorWindow.shared.triggerSendFromPhone() }
+    @objc private func onPhoneFiles() { PhoneFilesWindow.shared.show() }
+    @objc private func onVolDown() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(25) }
+    @objc private func onVolUp() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(24) }
+    @objc private func onPower() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(26) }
+    @objc private func onSwitchMode() { ScreenMirrorWindow.shared.switchCastMode() }
+    @objc private func onStop() { ScreenMirrorWindow.shared.stopCast() }
 }

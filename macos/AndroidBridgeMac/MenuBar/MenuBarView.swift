@@ -273,6 +273,28 @@ struct MenuBarView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.orange)
             }
+            HStack(spacing: 6) {
+                Button {
+                    menuBar.closePopover()
+                    mirror.triggerSendFromPhone()
+                } label: {
+                    Label("Send from Phone", systemImage: "square.and.arrow.up")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+
+                Spacer()
+
+                Button {
+                    mirror.toggleControlBar()
+                } label: {
+                    Label(mirror.isControlBarVisible ? "Hide Bar" : "Show Bar", systemImage: "menubar.dock.rectangle")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+            }
         }
         .padding(8)
         .abLiquidGlass(cornerRadius: 8)
