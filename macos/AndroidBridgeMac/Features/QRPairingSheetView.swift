@@ -233,7 +233,6 @@ final class WirelessAdbAutoConnector {
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["ADB"] = adbPath
-        env["ADB_BURST_MODE"] = "1"
         p.environment = env
         let out = Pipe()
         let err = Pipe()

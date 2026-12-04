@@ -22,12 +22,11 @@ if [ -z "$ADB_BIN" ]; then
 fi
 
 export ADB="$ADB_BIN"
-export ADB_BURST_MODE=1
 
-echo "[reset_stream_health] Using canonical adb: $ADB_BIN (ADB_BURST_MODE=1)"
+echo "[reset_stream_health] Using canonical adb: $ADB_BIN"
 pkill -x scrcpy 2>/dev/null || true
 "$ADB_BIN" kill-server 2>/dev/null || true
-ADB_BURST_MODE=1 "$ADB_BIN" start-server
+"$ADB_BIN" start-server
 
 # Prefer USB if attached; otherwise reconnect via mDNS or current en0 gateway :5555
 USB_SER="$("$ADB_BIN" devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ && $1 !~ /_adb-tls/{print $1; exit}')"

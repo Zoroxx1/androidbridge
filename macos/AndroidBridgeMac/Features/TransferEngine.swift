@@ -84,7 +84,6 @@ final class TransferEngine: @unchecked Sendable {
     private var wifiHostTryIndex = 0
     private var activeLaneCandidate: ActiveTransportLane = .disconnected
     private var activeWifiHost: String = ""
-    private var didEnsureBurstServer = false
 
     var hasActiveDevice: Bool {
         stateLock.lock()
@@ -201,33 +200,8 @@ final class TransferEngine: @unchecked Sendable {
             guard !self.isStarted else { return }
             self.isStarted = true
             self.installSleepWakeObservers()
-            self.ensureAdbBurstModeServer()
             self.startAdbDeviceTracker()
         }
-    }
-
-    /// RC-JITTER-2 & RC-ADB-DUAL: Ensures the host `adb` server runs with `ADB_BURST_MODE=1`
-    /// once on startup before trackers/auto-connectors start, eliminating 42% wireless burst drops.
-    private func ensureAdbBurstModeServer() {
-        guard !didEnsureBurstServer else { return }
-        didEnsureBurstServer = true
-        let check = Process()
-        check.executableURL = URL(fileURLWithPath: "/bin/sh")
-        check.arguments = ["-c", "PIDS=$(pgrep -x adb 2>/dev/null); [ -n \"$PIDS\" ] && ps eww -p $PIDS 2>/dev/null | grep -q 'ADB_BURST_MODE=1'"]
-        check.standardOutput = FileHandle.nullDevice
-        check.standardError = FileHandle.nullDevice
-        do {
-            try check.run()
-            check.waitUntilExit()
-            if check.terminationStatus == 0 {
-                return
-            }
-        } catch {
-            // Fall through and ensure server is started with burst mode
-        }
-        NSLog("AndroidBridge/TransferEngine: starting host ADB server with ADB_BURST_MODE=1")
-        _ = runAdb(["kill-server"])
-        _ = runAdb(["start-server"])
     }
 
     /// Part 5A + Hotspot Safeguard 5.1: Accepts the phone's active control host and full `lanHosts`
@@ -263,18 +237,27 @@ final class TransferEngine: @unchecked Sendable {
     func updatePreferredSerial(_ serial: String) {
         ioQueue.async {
             guard !serial.isEmpty else { return }
-            if self.activeSerial != serial {
+            let serialChanged = (self.activeSerial != serial)
+            if serialChanged {
                 self.activeSerial = serial
                 self.stateLock.lock(); self._currentSerial = serial; self.stateLock.unlock()
-                if self.isConnected || self.isConnecting {
-                    let old = self.connection
-                    self.connection = nil
-                    old?.cancel()
-                    self.isConnected = false
-                    self.isConnecting = false
-                    self.isAuthenticated = false
-                    self.cleanupActiveForward()
-                }
+            }
+            // RC-POSTSET-5: Never tear down a working direct :7789 Wi-Fi TLS connection to replace it
+            // with an adbd-multiplexed forward, and never spawn am start-foreground-service mid-cast.
+            if self.isConnected && self.activeLaneCandidate == .wifiTls {
+                return
+            }
+            if self.isScrcpyActive {
+                return
+            }
+            if serialChanged && (self.isConnected || self.isConnecting) {
+                let old = self.connection
+                self.connection = nil
+                old?.cancel()
+                self.isConnected = false
+                self.isConnecting = false
+                self.isAuthenticated = false
+                self.cleanupActiveForward()
             }
             if !self.isConnected && !self.isConnecting && !self.isAsleep {
                 self.ensureConnected(explicitSerial: serial)
@@ -514,6 +497,12 @@ final class TransferEngine: @unchecked Sendable {
             _hasActiveDevice = true
             _currentSerial = serial
             stateLock.unlock()
+            let isWirelessSerial = serial.contains(":") || serial.contains("_adb-tls")
+            // RC-POSTSET-5: On wireless ADB, prefer direct :7789 Wi-Fi TLS first so TransferEngine
+            // traffic stays completely off scrcpy's shared wireless adbd socket.
+            if isWirelessSerial && canUseWifiTlsLane && tryOpenWifiTlsLane() {
+                return
+            }
             if let port = establishAdbForward(serial: serial) {
                 activeLaneCandidate = .usbAdb
                 activeWifiHost = ""
@@ -689,7 +678,6 @@ final class TransferEngine: @unchecked Sendable {
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["ADB"] = adbPath
-        env["ADB_BURST_MODE"] = "1"
         p.environment = env
         let out = Pipe()
         let err = Pipe()

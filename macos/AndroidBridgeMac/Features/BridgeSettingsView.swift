@@ -264,11 +264,11 @@ struct BridgeSettingsView: View {
                     }
 
                     Picker("Wireless jitter buffer", selection: $settings.wirelessStreamProfile) {
-                        Text("Direct / Native (0 ms video · 50 ms audio — Recommended)").tag("low")
-                        Text("Balanced Native (0 ms video · 50 ms audio)").tag("balanced")
-                        Text("Buffered Hotspot (100 ms / 100 ms lockstep)").tag("smooth")
+                        Text("Zero-Buffer Native (0 ms — Recommended)").tag("low")
+                        Text("Light Buffer (25 ms / 50 ms — Opt-In)").tag("balanced")
+                        Text("Noisy 2.4 GHz Buffer (50 ms / 80 ms — Opt-In)").tag("smooth")
                     }
-                    Text("Direct / Native uses scrcpy's built-in 0 ms video and 50 ms adaptive audio for zero audio lag and instant response. Use Buffered Hotspot only on congested networks.")
+                    Text("Zero-Buffer Native omits --video-buffer and --audio-buffer for instant 0 ms presentation (exact Round 3 smoothness). Opt into buffering only on noisy 2.4 GHz routers.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

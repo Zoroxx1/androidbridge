@@ -198,8 +198,12 @@ final class DragBridgeController: NSObject {
             TransferEngine.shared.updatePreferredSerial(serial)
         }
         ensureMonitors()
-        ensureEventTap()
-        setEventTapEnabled(active)
+        if isEnabled {
+            ensureEventTap()
+            setEventTapEnabled(active)
+        } else {
+            setEventTapEnabled(false)
+        }
         if hostWindow == nil {
             buildHostWindow()
         }

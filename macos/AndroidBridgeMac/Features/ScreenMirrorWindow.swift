@@ -9,12 +9,30 @@ import VideoToolbox
 
 /// Scoped wireless anti-stall guard: suppresses macOS `awdl0` channel-hop sweeps ONLY while
 /// a wireless Mirror/DeX cast is active (requires one-time `./tools/setup_awdl_guard.sh`).
+/// RC-POSTSET-6: Checks `IFF_UP` in-process via `Darwin.getifaddrs()` (~3 µs, zero forks)
+/// and only spawns `/usr/bin/sudo -n /sbin/ifconfig awdl0 down` if `awdl0` is actually UP.
 final class AwdlGuard: @unchecked Sendable {
     static let shared = AwdlGuard()
     private static let sudoersPath = "/etc/sudoers.d/androidbridge-awdl"
 
     static var isConfigured: Bool {
         FileManager.default.fileExists(atPath: sudoersPath)
+    }
+
+    nonisolated static func isAwdlUp() -> Bool {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return false }
+        defer { freeifaddrs(first) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cur {
+            if let cName = entry.pointee.ifa_name,
+               String(cString: cName) == "awdl0",
+               (entry.pointee.ifa_flags & UInt32(IFF_UP)) != 0 {
+                return true
+            }
+            cur = entry.pointee.ifa_next
+        }
+        return false
     }
 
     private let queue = DispatchQueue(label: "com.androidbridge.awdl.guard", qos: .utility)
@@ -34,7 +52,7 @@ final class AwdlGuard: @unchecked Sendable {
             }
             self.timer = t
             t.resume()
-            NSLog("AndroidBridge/AwdlGuard: started wireless awdl0 anti-stall guard")
+            NSLog("AndroidBridge/AwdlGuard: started zero-spawn wireless awdl0 guard")
         }
     }
 
@@ -48,11 +66,12 @@ final class AwdlGuard: @unchecked Sendable {
         if let existing = timer {
             existing.cancel()
             timer = nil
-            NSLog("AndroidBridge/AwdlGuard: stopped wireless awdl0 anti-stall guard")
+            NSLog("AndroidBridge/AwdlGuard: stopped wireless awdl0 guard")
         }
     }
 
     private func suppressOnce() {
+        guard Self.isAwdlUp() else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         p.arguments = ["-n", "/sbin/ifconfig", "awdl0", "down"]
@@ -69,6 +88,20 @@ final class AwdlGuard: @unchecked Sendable {
         } catch {
             stopOnQueue()
         }
+    }
+}
+
+/// Thread-safe in-memory cache of wireless serials that already had background Wi-Fi/BLE/Nearby
+/// scans disabled in this session (RC-POSTSET-6: avoids redundant adb shell preflight on restarts).
+private final class WirelessScanPreflightCache: @unchecked Sendable {
+    static let shared = WirelessScanPreflightCache()
+    private let lock = NSLock()
+    private var serials = Set<String>()
+
+    func markIfNeeded(_ serial: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return serials.insert(serial).inserted
     }
 }
 
@@ -463,12 +496,14 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     kill(previousPID, SIGKILL)
                     usleep(80_000)
                 }
+                // RC-POSTSET-4: Give Android VirtualDisplay + AudioRecord (REMOTE_SUBMIX) + encoder
+                // 350 ms to release cleanly over wireless ADB before starting the next cast.
+                Thread.sleep(forTimeInterval: 0.35)
             }
 
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             env["ADB"] = adbPath
-            env["ADB_BURST_MODE"] = "1"
 
             func runAdb(_ args: [String], timeoutSec: TimeInterval = 5.0) -> String {
                 let p = Process()
@@ -581,9 +616,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             let cleanPushDir = config.pushTarget.hasSuffix("/") ? String(config.pushTarget.dropLast()) : config.pushTarget
             let pushTargetArg = cleanPushDir + "/"
             let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
-            if isWirelessSerial {
-                // Single-round-trip preflight: create drop folder + silence background Wi-Fi/BLE/Nearby scans
-                // via both WifiService CLI (`cmd wifi set-scan-always-available disabled`) and Settings.
+            if isWirelessSerial && WirelessScanPreflightCache.shared.markIfNeeded(chosenSerial) {
+                // RC-POSTSET-6: One-time per wireless serial preflight disabling background Wi-Fi/BLE/Nearby scans.
                 _ = runAdb([
                     "-s", chosenSerial, "shell",
                     "mkdir -p '\(cleanPushDir)' && cmd wifi set-scan-always-available disabled 2>/dev/null || true; settings put global wifi_scan_always_enabled 0; settings put global ble_scan_always_enabled 0; settings put system nearby_scanning_enabled 0"
@@ -592,42 +626,41 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir], timeoutSec: 3.0)
             }
 
-            // Match proven smooth wireless scrcpy headroom (4M Mirror / 5M DeX at default 8M setting;
-            // cap wireless ceiling at 6M so high USB bitrates never congest hotspot Wi-Fi).
-            let effectiveBitrateMbps: Int
-            if isWirelessSerial {
-                effectiveBitrateMbps = (config.bitrateMbps == 8) ? (dexMode ? 5 : 4) : min(config.bitrateMbps, 6)
-            } else {
-                effectiveBitrateMbps = config.bitrateMbps
-            }
-
+            // RC-POSTSET-1: Honor exact user Settings with zero hidden wireless bitrate/resolution overrides
+            // (restores exact Round 3 e0eaa9c 8M / 60fps native command line by default).
             var args = [
                 "-s", chosenSerial,
                 "--window-title", dexMode ? "AndroidBridge — Desktop (DeX)" : "AndroidBridge — Screen Cast",
+                "--video-bit-rate=\(config.bitrateMbps)M",
                 "--max-fps=\(config.maxFps)",
                 "--mouse-bind=----:++++",
                 "--push-target=\(pushTargetArg)",
             ]
-            if effectiveBitrateMbps != 8 {
-                args.append("--video-bit-rate=\(effectiveBitrateMbps)M")
-            }
             if config.stayAwake {
                 args.append("--stay-awake")
             }
             if isWirelessSerial {
-                // Default ("balanced" / "low"): omit --video-buffer & --audio-buffer so scrcpy uses its
-                // native 0 ms video + 50 ms adaptive audio defaults (exact Round 3 e0eaa9c behavior —
-                // zero PTS-pacer micro-stutter and zero mismatched audio lag).
-                // Only "smooth" enables an explicit lockstep 100/100 ms buffer for congested hotspots.
-                if config.wirelessStreamProfile == "smooth" {
-                    args.append("--video-buffer=100")
+                // RC-POSTSET-2: Default "low" passes ZERO --video-buffer/--audio-buffer flags (0 ms presentation,
+                // identical to Round 3). "balanced" (25/50 ms) and "smooth" (50/80 ms) are strictly opt-in.
+                switch config.wirelessStreamProfile {
+                case "balanced":
+                    args.append("--video-buffer=25")
                     if !config.audioForwarding {
                         args.append("--no-audio")
                     } else {
-                        args.append("--audio-buffer=100")
+                        args.append("--audio-buffer=50")
                     }
-                } else if !config.audioForwarding {
-                    args.append("--no-audio")
+                case "smooth":
+                    args.append("--video-buffer=50")
+                    if !config.audioForwarding {
+                        args.append("--no-audio")
+                    } else {
+                        args.append("--audio-buffer=80")
+                    }
+                default:
+                    if !config.audioForwarding {
+                        args.append("--no-audio")
+                    }
                 }
             } else if !config.audioForwarding {
                 args.append("--no-audio")
@@ -639,10 +672,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     args.append("--power-off-on-close")
                 }
             } else {
-                // Cap wireless Mirror at 1600px by default (total cmdline ~162 B, safely < 215 B Samsung limit).
-                let effectiveMaxDim = (config.mirrorMaxDimension > 0) ? config.mirrorMaxDimension : (isWirelessSerial ? 1600 : 0)
-                if effectiveMaxDim > 0 {
-                    args.append("--max-size=\(effectiveMaxDim)")
+                if config.mirrorMaxDimension > 0 {
+                    args.append("--max-size=\(config.mirrorMaxDimension)")
                 }
                 if config.mirrorTurnScreenOff {
                     args.append("--turn-screen-off")
@@ -674,7 +705,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 stderrLogURL: stderrLogURL,
                 serial: chosenSerial,
                 wasDexMode: dexMode,
-                adbPath: adbPath
+                adbPath: adbPath,
+                generation: generation
             )
 
             do {
@@ -742,37 +774,28 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
         stderrLogURL: URL?,
         serial: String,
         wasDexMode: Bool,
-        adbPath: String
+        adbPath: String,
+        generation: UInt64
     ) {
         proc.terminationHandler = { terminated in
             let status = terminated.terminationStatus
             let pid = terminated.processIdentifier
-            TransferEngine.shared.setScrcpyActive(false)
-            AwdlGuard.shared.stop()
-            if wasDexMode, !serial.isEmpty {
-                // RC-JITTER-3: Clean up global desktop mode flag when DeX closes.
-                DispatchQueue.global(qos: .utility).async {
-                    let p = Process()
-                    p.executableURL = URL(fileURLWithPath: adbPath)
-                    p.arguments = ["-s", serial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "0"]
-                    var env = ProcessInfo.processInfo.environment
-                    env["ADB"] = adbPath
-                    env["ADB_BURST_MODE"] = "1"
-                    p.environment = env
-                    p.standardOutput = FileHandle.nullDevice
-                    p.standardError = FileHandle.nullDevice
-                    try? p.run()
-                    p.waitUntilExit()
-                }
-            }
             var errTail = ""
             if status != 0, status != 15, let stderrLogURL,
                let data = try? Data(contentsOf: stderrLogURL), !data.isEmpty {
                 let slice = data.suffix(2048)
                 errTail = String(data: slice, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
+            let errSnap = errTail
             Task { @MainActor in
                 let mgr = ScreenMirrorWindow.shared
+                // RC-POSTSET-4: Guard ALL teardown actions behind launchGeneration so terminating
+                // proc1 during Mirror <-> DeX / HID / Settings restart never kills AwdlGuard,
+                // never flips force_desktop_mode_on_external_displays=0 under proc2, and never
+                // unpauses TransferEngine/ConnectionManager/ClipboardSync for the new cast.
+                guard mgr.launchGeneration == generation else { return }
+                TransferEngine.shared.setScrcpyActive(false)
+                AwdlGuard.shared.stop()
                 if mgr.scrcpyProcess?.processIdentifier == pid {
                     mgr.scrcpyProcess = nil
                     mgr.activeCastSerial = nil
@@ -782,8 +805,22 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     ConnectionManager.shared.setCastActive(false)
                     ClipboardSync.shared.setCastActive(false)
                 }
-                if status != 0, status != 15, !errTail.isEmpty {
-                    NSLog("[MirrorClickGuard] scrcpy exited (\(status)): \(errTail)")
+                if wasDexMode, !serial.isEmpty {
+                    DispatchQueue.global(qos: .utility).async {
+                        let p = Process()
+                        p.executableURL = URL(fileURLWithPath: adbPath)
+                        p.arguments = ["-s", serial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "0"]
+                        var env = ProcessInfo.processInfo.environment
+                        env["ADB"] = adbPath
+                        p.environment = env
+                        p.standardOutput = FileHandle.nullDevice
+                        p.standardError = FileHandle.nullDevice
+                        try? p.run()
+                        p.waitUntilExit()
+                    }
+                }
+                if status != 0, status != 15, !errSnap.isEmpty {
+                    NSLog("[MirrorClickGuard] scrcpy exited (\(status)): \(errSnap)")
                 }
             }
         }

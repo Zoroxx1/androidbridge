@@ -208,6 +208,19 @@ final class BridgeSettingsStore: ObservableObject {
         self.screenMirrorEnabled = bool(FeatureToggle.screenMirrorKey, default: false)
         self.webcamEnabled = bool("webcam", default: true)
 
+        // RC-POSTSET-2: One-time migration clearing stale Round 5/6 wireless throttles & buffer profiles
+        // back to exact Round 3 (e0eaa9c) zero-buffer 8M/60fps native defaults.
+        if !d.bool(forKey: "settings_round3_cast_restored_v1") {
+            d.set(8, forKey: "settings_cast_bitrate_mbps")
+            d.set(60, forKey: "settings_cast_max_fps")
+            d.set(0, forKey: "settings_mirror_max_dimension")
+            d.set("low", forKey: "settings_wireless_stream_profile")
+            d.set(true, forKey: "settings_mirror_audio_forwarding")
+            d.set(true, forKey: "settings_cast_stay_awake")
+            d.set(false, forKey: "settings_mirror_turn_screen_off")
+            d.set(true, forKey: "settings_round3_cast_restored_v1")
+        }
+
         self.defaultCastMode = d.string(forKey: "settings_default_cast_mode") ?? "mirror"
         let br = d.integer(forKey: "settings_cast_bitrate_mbps")
         self.castBitrateMbps = br > 0 ? br : 8
@@ -223,8 +236,8 @@ final class BridgeSettingsStore: ObservableObject {
         self.dexDpi = [160, 200, 240].contains(savedDexDpi) ? savedDexDpi : 240
         self.dexTurnScreenOff = bool("settings_dex_turn_screen_off", default: true)
         self.castDefaultHidInput = bool("settings_cast_hid_default", default: false)
-        let savedProfile = d.string(forKey: "settings_wireless_stream_profile") ?? "balanced"
-        self.wirelessStreamProfile = ["low", "balanced", "smooth"].contains(savedProfile) ? savedProfile : "balanced"
+        let savedProfile = d.string(forKey: "settings_wireless_stream_profile") ?? "low"
+        self.wirelessStreamProfile = ["low", "balanced", "smooth"].contains(savedProfile) ? savedProfile : "low"
         self.suppressAwdlDuringWirelessCast = bool("settings_suppress_awdl_wireless", default: true)
 
         self.dragOutEnabled = bool("settings_drag_out_enabled", default: false)
@@ -324,7 +337,7 @@ final class BridgeSettingsStore: ObservableObject {
         dexDpi = 240
         dexTurnScreenOff = true
         castDefaultHidInput = false
-        wirelessStreamProfile = "balanced"
+        wirelessStreamProfile = "low"
         statusBanner = "Reset Mirror & DeX settings to smooth defaults"
     }
 
