@@ -1596,8 +1596,9 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
                 isDir: fileItem.isDir,
                 expectedSize: fileItem.size,
                 to: url
-            ) { err in
+            ) { [weak self] err in
                 done(err)
+                self?.markPromiseFinished()
             }
             return
         }
@@ -1697,7 +1698,7 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
     private var dragId: String?
     private var dragItems: [AgentDragItem] = []
     private var preStagedLookup: (@Sendable (String) -> URL?)?
-    private var activeDelegate: AgentPromiseDelegate?
+    private var inFlightDelegates: [String: AgentPromiseDelegate] = [:]
 
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -1823,8 +1824,17 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
                 out.append(d)
             }
         } else if !fileItems.isEmpty {
-            let del = AgentPromiseDelegate()
-            activeDelegate = del
+            let batchKey = "file_items_\(UUID().uuidString)"
+            let del = AgentPromiseDelegate(
+                dragId: batchKey,
+                expectedPromiseCount: fileItems.count,
+                onAllPromisesFinished: { [weak self] finishedKey in
+                    Task { @MainActor in
+                        self?.inFlightDelegates.removeValue(forKey: finishedKey)
+                    }
+                }
+            )
+            inFlightDelegates[batchKey] = del
             for item in fileItems {
                 let uti: String = item.isDir
                     ? UTType.folder.identifier
@@ -1840,8 +1850,17 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
                 out.append(d)
             }
         } else if let dragId, !dragItems.isEmpty {
-            let del = AgentPromiseDelegate(dragId: dragId, preStagedLookup: preStagedLookup)
-            activeDelegate = del
+            let del = AgentPromiseDelegate(
+                dragId: dragId,
+                expectedPromiseCount: dragItems.count,
+                preStagedLookup: preStagedLookup,
+                onAllPromisesFinished: { [weak self] finishedKey in
+                    Task { @MainActor in
+                        self?.inFlightDelegates.removeValue(forKey: finishedKey)
+                    }
+                }
+            )
+            inFlightDelegates[dragId] = del
             for item in dragItems {
                 let uti: String = item.isDir
                     ? UTType.folder.identifier

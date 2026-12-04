@@ -1249,7 +1249,12 @@ class BridgeAgentService : Service() {
 
         private fun handleControl(json: JsonObject) {
             val type = json.get("type")?.asString ?: return
-            val id = json.get("id")?.asInt ?: 0
+            val id = try {
+                val el = json.get("id")
+                if (el != null && el.isJsonPrimitive && el.asJsonPrimitive.isNumber) el.asInt else 0
+            } catch (_: Throwable) {
+                0
+            }
             when (type) {
                 "hello" -> {
                     Log.i(TAG, "hello from Mac: ${json.get("device_name")?.asString}")
@@ -1381,12 +1386,33 @@ class BridgeAgentService : Service() {
 
                     val resolvedFiles = LinkedHashMap<String, File>()
                     var checkedCount = 0
+                    var selectAllExpanded = false
                     if (action == "send") {
-                        val checkedGroups = BridgeAccessibilityService.findCheckedItemLabelGroups(dexMode)
-                        checkedCount = checkedGroups.size
-                        if (checkedGroups.isNotEmpty()) {
-                            for (f in resolveLabelGroupsBatch(checkedGroups)) {
+                        val snap = BridgeAccessibilityService.findCheckedSelection(dexMode)
+                        checkedCount = snap.groups.size
+                        if (snap.groups.isNotEmpty()) {
+                            for (f in resolveLabelGroupsBatch(snap.groups)) {
                                 resolvedFiles[f.canonicalPath] = f
+                            }
+                        }
+                        // If 'Select all' is checked and all visible resolved items come from the same
+                        // folder, expand to include all non-hidden items in that folder (supports 100+ items).
+                        if (snap.selectAllChecked && resolvedFiles.isNotEmpty()) {
+                            val parents = resolvedFiles.values.mapNotNull { it.parentFile?.canonicalPath }.distinct()
+                            if (parents.size == 1) {
+                                val commonDir = resolveSafePath(parents.first())
+                                if (commonDir != null && commonDir.isDirectory) {
+                                    commonDir.listFiles()
+                                        ?.filter { !it.name.startsWith(".") }
+                                        ?.sortedByDescending { it.lastModified() }
+                                        ?.forEach { f ->
+                                            val safe = resolveSafePath(f.canonicalPath)
+                                            if (safe != null && safe.exists()) {
+                                                resolvedFiles[safe.canonicalPath] = safe
+                                            }
+                                        }
+                                    selectAllExpanded = true
+                                }
                             }
                         }
                     }
@@ -1403,7 +1429,7 @@ class BridgeAgentService : Service() {
                         }
                     }
                     val elapsedMs = SystemClock.elapsedRealtime() - t0
-                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action checkedGroups=$checkedCount resolved=${resolvedFiles.size} in ${elapsedMs}ms labels=$labels")
+                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action checkedGroups=$checkedCount selectAll=$selectAllExpanded resolved=${resolvedFiles.size} in ${elapsedMs}ms labels=$labels")
 
                     val fileList = resolvedFiles.values.toList()
                     if (fileList.isNotEmpty()) {

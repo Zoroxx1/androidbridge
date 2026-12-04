@@ -59,6 +59,11 @@ class BridgeAccessibilityService : AccessibilityService() {
             return service.inspectNodesInBox(x1, y1, x2, y2, dexMode)
         }
 
+        data class CheckedSelectionSnapshot(
+            val groups: List<List<String>>,
+            val selectAllChecked: Boolean,
+        )
+
         fun findFileLabelsAtPoint(normX: Float, normY: Float, dexMode: Boolean): List<String> {
             val service = instance ?: return emptyList()
             return service.inspectFileLabelsAtPoint(normX, normY, dexMode)
@@ -66,7 +71,12 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         fun findCheckedItemLabelGroups(dexMode: Boolean): List<List<String>> {
             val service = instance ?: return emptyList()
-            return service.inspectCheckedItemLabelGroups(dexMode)
+            return service.inspectCheckedSelection(dexMode).groups
+        }
+
+        fun findCheckedSelection(dexMode: Boolean): CheckedSelectionSnapshot {
+            val service = instance ?: return CheckedSelectionSnapshot(emptyList(), false)
+            return service.inspectCheckedSelection(dexMode)
         }
     }
 
@@ -363,8 +373,21 @@ class BridgeAccessibilityService : AccessibilityService() {
         return results.toList()
     }
 
+    private fun flushAccessibilityCache() {
+        // Because SEC-04 subscribes to zero continuous accessibility events, Android's in-process
+        // AccessibilityCache is not invalidated by TYPE_VIEW_CLICKED / TYPE_WINDOW_CONTENT_CHANGED.
+        // Flushing the cache before an on-demand read ensures checkboxes and selection counts are 100% live.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                clearCache()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun inspectFileLabelsAtPoint(normX: Float, normY: Float, dexMode: Boolean): List<String> {
         if (BridgeAgentService.instance == null && !isMirrorInputAuthorized()) return emptyList()
+        flushAccessibilityCache()
         val roots = mutableListOf<AccessibilityNodeInfo>()
         var displayW = resources.displayMetrics.widthPixels
         var displayH = resources.displayMetrics.heightPixels
@@ -458,6 +481,7 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         for (root in roots) {
             try {
+                try { root.refresh() } catch (_: Throwable) {}
                 walk(root)
             } finally {
                 @Suppress("DEPRECATION")
@@ -469,8 +493,11 @@ class BridgeAccessibilityService : AccessibilityService() {
     }
 
     /** Finds all multi-selected (checked/selected) file tiles on screen and returns one label list per item. */
-    private fun inspectCheckedItemLabelGroups(dexMode: Boolean): List<List<String>> {
-        if (BridgeAgentService.instance == null && !isMirrorInputAuthorized()) return emptyList()
+    private fun inspectCheckedSelection(dexMode: Boolean): CheckedSelectionSnapshot {
+        if (BridgeAgentService.instance == null && !isMirrorInputAuthorized()) {
+            return CheckedSelectionSnapshot(emptyList(), false)
+        }
+        flushAccessibilityCache()
         val roots = mutableListOf<AccessibilityNodeInfo>()
         var displayW = resources.displayMetrics.widthPixels
         var displayH = resources.displayMetrics.heightPixels
@@ -506,9 +533,12 @@ class BridgeAccessibilityService : AccessibilityService() {
         if (roots.isEmpty()) {
             rootInActiveWindow?.let { roots.add(it) }
         }
-        if (roots.isEmpty()) return emptyList()
+        if (roots.isEmpty()) return CheckedSelectionSnapshot(emptyList(), false)
 
-        val groupsByRect = LinkedHashMap<String, LinkedHashSet<String>>()
+        val checkedBoxGroups = LinkedHashMap<String, LinkedHashSet<String>>()
+        val selectedOnlyGroups = LinkedHashMap<String, LinkedHashSet<String>>()
+        var sawCheckableNode = false
+        var selectAllChecked = false
 
         fun collectLabels(node: AccessibilityNodeInfo, out: LinkedHashSet<String>, depth: Int) {
             if (depth > 4 || node.isPassword) return
@@ -524,11 +554,12 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         fun walk(node: AccessibilityNodeInfo) {
             if (node.isPassword) return
+            if (node.isCheckable) sawCheckableNode = true
             val isCheckedBox = node.isCheckable && node.isChecked
-            val isMarked = isCheckedBox || node.isSelected
-            if (isMarked) {
-                // Walk up at most 3 levels (exact previous working depth) to find the enclosing
-                // file tile/row container without ever merging sibling tiles into a parent RecyclerView.
+            val isSelectedOnly = !node.isCheckable && node.isSelected
+            if (isCheckedBox || isSelectedOnly) {
+                // Walk up at most 3 levels to find the enclosing file tile/row container
+                // (allowing full-width list rows up to displayW) without merging into RecyclerView.
                 var container: AccessibilityNodeInfo? = node
                 var bestTile: AccessibilityNodeInfo = node
                 var hops = 0
@@ -536,7 +567,7 @@ class BridgeAccessibilityService : AccessibilityService() {
                     val parent = container?.parent ?: break
                     val pr = Rect()
                     parent.getBoundsInScreen(pr)
-                    val fitsTile = pr.width() in 80..(displayW * 0.96).toInt() && pr.height() in 60..(displayH * 0.28).toInt()
+                    val fitsTile = pr.width() in 80..(displayW + 4) && pr.height() in 60..(displayH * 0.28).toInt()
                     if (fitsTile) {
                         if (bestTile !== node) {
                             @Suppress("DEPRECATION")
@@ -553,11 +584,19 @@ class BridgeAccessibilityService : AccessibilityService() {
                 }
                 val tileRect = Rect()
                 bestTile.getBoundsInScreen(tileRect)
-                // Ignore top action-bar 'Select all' checkboxes and category filter pills ('All', 'Images', etc.).
-                val minTop = if (isCheckedBox) (displayH * 0.12).toInt() else (displayH * 0.22).toInt()
-                if (tileRect.top > minTop && tileRect.width() >= 80 && tileRect.height() >= 60) {
+                if (isCheckedBox) {
+                    val nodeRect = Rect()
+                    node.getBoundsInScreen(nodeRect)
+                    if (nodeRect.top <= (displayH * 0.15).toInt() && nodeRect.left <= (displayW * 0.35).toInt()) {
+                        selectAllChecked = true
+                    } else if (tileRect.top > (displayH * 0.12).toInt() && tileRect.width() >= 80 && tileRect.height() >= 60) {
+                        val key = "${tileRect.left},${tileRect.top},${tileRect.right},${tileRect.bottom}"
+                        val bucket = checkedBoxGroups.getOrPut(key) { LinkedHashSet() }
+                        collectLabels(bestTile, bucket, 0)
+                    }
+                } else if (tileRect.top > (displayH * 0.22).toInt() && tileRect.bottom < (displayH * 0.92).toInt() && tileRect.width() >= 80 && tileRect.height() >= 60) {
                     val key = "${tileRect.left},${tileRect.top},${tileRect.right},${tileRect.bottom}"
-                    val bucket = groupsByRect.getOrPut(key) { LinkedHashSet() }
+                    val bucket = selectedOnlyGroups.getOrPut(key) { LinkedHashSet() }
                     collectLabels(bestTile, bucket, 0)
                 }
                 if (bestTile !== node) {
@@ -575,13 +614,20 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         for (root in roots) {
             try {
+                try { root.refresh() } catch (_: Throwable) {}
                 walk(root)
             } finally {
                 @Suppress("DEPRECATION")
                 root.recycle()
             }
         }
-        return groupsByRect.values.map { it.toList() }.filter { it.isNotEmpty() }
+        // When checkboxes exist on screen (e.g. Samsung My Files / Google Files multi-select),
+        // trust ONLY checked boxes and ignore stale/focused isSelected flags.
+        val chosen = if (sawCheckableNode) checkedBoxGroups else selectedOnlyGroups
+        return CheckedSelectionSnapshot(
+            groups = chosen.values.map { it.toList() }.filter { it.isNotEmpty() },
+            selectAllChecked = selectAllChecked,
+        )
     }
 
     fun openSettings(context: Context) {
