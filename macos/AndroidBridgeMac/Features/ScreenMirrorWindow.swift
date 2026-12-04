@@ -97,11 +97,20 @@ private final class WirelessScanPreflightCache: @unchecked Sendable {
     static let shared = WirelessScanPreflightCache()
     private let lock = NSLock()
     private var serials = Set<String>()
+    private var checkedAdbBurstDaemon = false
 
     func markIfNeeded(_ serial: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return serials.insert(serial).inserted
+    }
+
+    func markBurstCheckNeeded() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if checkedAdbBurstDaemon { return false }
+        checkedAdbBurstDaemon = true
+        return true
     }
 }
 
@@ -597,6 +606,21 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 return
             }
 
+            let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
+            // Genymobile/scrcpy #7080: On Android 17 / ADB 37 wireless ADB, ensure the running ADB daemon
+            // actually has burst_mode enabled (once per app launch; never kills an already-burst daemon).
+            if isWirelessSerial && WirelessScanPreflightCache.shared.markBurstCheckNeeded() {
+                let features = runAdb(["host-features"], timeoutSec: 2.0)
+                if !features.contains("burst_mode") {
+                    NSLog("AndroidBridge/ScreenMirror: restarting ADB daemon once with ADB_BURST_MODE=1")
+                    _ = runAdb(["kill-server"], timeoutSec: 3.0)
+                    _ = runAdb(["start-server"], timeoutSec: 4.0)
+                    if chosenSerial.contains(":") {
+                        _ = runAdb(["connect", chosenSerial], timeoutSec: 3.0)
+                    }
+                }
+            }
+
             // Ensure no orphaned scrcpy-server remains on the phone before launching the new session.
             _ = runAdb(["-s", chosenSerial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' 2>/dev/null || true"])
             usleep(180_000)
@@ -616,7 +640,6 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
 
             let cleanPushDir = config.pushTarget.hasSuffix("/") ? String(config.pushTarget.dropLast()) : config.pushTarget
             let pushTargetArg = cleanPushDir + "/"
-            let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
             if isWirelessSerial && WirelessScanPreflightCache.shared.markIfNeeded(chosenSerial) {
                 // RC-POSTSET-6: One-time per wireless serial preflight disabling background Wi-Fi/BLE/Nearby scans.
                 _ = runAdb([
@@ -627,12 +650,13 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 _ = runAdb(["-s", chosenSerial, "shell", "mkdir", "-p", cleanPushDir], timeoutSec: 3.0)
             }
 
-            // RC-POSTSET-1: Honor exact user Settings with zero hidden wireless bitrate/resolution overrides
-            // (restores exact Round 3 e0eaa9c 8M / 60fps native command line by default).
+            let effectiveBitrateMbps = (isWirelessSerial && config.wirelessStreamProfile == "hotspot")
+                ? min(config.bitrateMbps, 4)
+                : config.bitrateMbps
             var args = [
                 "-s", chosenSerial,
                 "--window-title", dexMode ? "AndroidBridge — Desktop (DeX)" : "AndroidBridge — Screen Cast",
-                "--video-bit-rate=\(config.bitrateMbps)M",
+                "--video-bit-rate=\(effectiveBitrateMbps)M",
                 "--max-fps=\(config.maxFps)",
                 "--mouse-bind=----:++++",
                 "--push-target=\(pushTargetArg)",
@@ -641,8 +665,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 args.append("--stay-awake")
             }
             if isWirelessSerial {
-                // Branch B: Wireless jitter-buffer profiles (100% client-side; 0 B added to Samsung server cmdline).
-                // USB casts always stay 0 ms zero-buffer and are automatically preferred whenever plugged in.
+                // Branch B + scrcpy #4055/#7080: Hotspot Safe matches the verified 4M + 150ms/150ms/15ms profile.
+                // USB casts always use full Settings bitrate at 0 ms zero-buffer.
                 switch config.wirelessStreamProfile {
                 case "hotspot":
                     args.append("--video-buffer=150")

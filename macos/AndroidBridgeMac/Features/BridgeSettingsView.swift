@@ -264,7 +264,7 @@ struct BridgeSettingsView: View {
                     }
 
                     Picker("Wireless jitter buffer", selection: $settings.wirelessStreamProfile) {
-                        Text("Hotspot Safe (150 ms + 15 ms audio out — Recommended)").tag("hotspot")
+                        Text("Hotspot Safe (4 Mbps, 150 ms buffer, 15 ms audio — Recommended)").tag("hotspot")
                         Text("Noisy Wi-Fi (50 ms / 80 ms)").tag("smooth")
                         Text("Light Buffer (25 ms / 50 ms)").tag("balanced")
                         Text("Zero-Buffer Native (0 ms — 5 GHz Router)").tag("low")

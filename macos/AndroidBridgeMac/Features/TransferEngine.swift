@@ -638,17 +638,17 @@ final class TransferEngine: @unchecked Sendable {
         return port
     }
 
-    /// RC-ADB-DUAL: Prefer newest Android SDK platform-tools/adb first so host tools share one daemon.
+    /// Prefer Homebrew adb (matching Homebrew scrcpy 5.0.1) so app, scrcpy, and Terminal share one daemon.
     nonisolated static func resolveAdbPath() -> String {
         var candidates: [String] = []
         if let envAdb = ProcessInfo.processInfo.environment["ADB"], !envAdb.isEmpty {
             candidates.append(envAdb)
         }
         candidates.append(contentsOf: [
-            NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
-            "/Users/\(NSUserName())/Library/Android/sdk/platform-tools/adb",
             "/opt/homebrew/bin/adb",
             "/usr/local/bin/adb",
+            NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
+            "/Users/\(NSUserName())/Library/Android/sdk/platform-tools/adb",
         ])
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return path
@@ -678,6 +678,7 @@ final class TransferEngine: @unchecked Sendable {
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["ADB"] = adbPath
+        env["ADB_BURST_MODE"] = "1"
         p.environment = env
         let out = Pipe()
         let err = Pipe()
