@@ -504,6 +504,7 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "\(adbDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             env["ADB"] = adbPath
+            env["ADB_BURST_MODE"] = "1"
 
             func runAdb(_ args: [String], timeoutSec: TimeInterval = 5.0) -> String {
                 let p = Process()
@@ -648,7 +649,8 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     if !config.audioForwarding {
                         args.append("--no-audio")
                     } else {
-                        args.append("--audio-buffer=250")
+                        args.append("--audio-buffer=150")
+                        args.append("--audio-output-buffer=15")
                     }
                 case "balanced":
                     args.append("--video-buffer=25")
