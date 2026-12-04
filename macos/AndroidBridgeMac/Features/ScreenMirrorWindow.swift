@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Combine
 import Darwin
 import Foundation
@@ -546,8 +547,9 @@ enum ScrcpyEnvironment {
                 args.append("--mouse=uhid")
                 args.append("--keyboard=uhid")
             } else {
-                // 0 ms local Mac cursor + native right-click context menus on wireless & default USB DeX
-                args.append("--mouse-bind=++++:bhsn")
+                // Disable scrcpy two-finger/right-click (Option+right-click still passes through)
+                // so right-click pops AndroidBridge's Send File / DragReadyChip context menu.
+                args.append("--mouse-bind=----:++++")
             }
         } else {
             if maxSize > 0 {
@@ -555,6 +557,12 @@ enum ScrcpyEnvironment {
             }
             if mirrorTurnScreenOff {
                 args.append("-S")
+            }
+            if !transport.isWireless && useHidOnUsb {
+                args.append("--mouse=uhid")
+                args.append("--keyboard=uhid")
+            } else {
+                args.append("--mouse-bind=----:++++")
             }
         }
 
@@ -807,18 +815,44 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             CastControlBar.shared.hide()
             isControlBarVisible = false
         } else if isCasting {
-            CastControlBar.shared.show(dexMode: activeDexMode, transportLabel: activeTransportLabel)
+            let pid = activeProcess?.processIdentifier ?? adoptedPID
+            CastControlBar.shared.show(
+                serial: activeSerial,
+                dexMode: activeDexMode,
+                hidInputMode: BridgeSettingsStore.shared.castDefaultHidInput,
+                scrcpyPID: pid
+            )
             isControlBarVisible = true
         }
     }
 
-    /// Sends an Android keyevent (Back=4, Home=3, Recents=187, VolUp=24, VolDown=25, Power=26) off the main thread.
-    func sendAndroidKeyEvent(_ keyCode: Int) {
+    /// Sends an Android keyevent (Back=4, Home=3, Recents=187, Apps=284, VolUp=24, VolDown=25, Power=26)
+    /// targeting the DeX virtual display when appropriate.
+    func sendAndroidKeyEvent(_ keyCode: Int, targetVirtualDisplay: Bool = true) {
         let serialSnap = activeSerial.isEmpty ? TransferEngine.shared.currentActiveSerial : activeSerial
         let adbSnap = activeAdbPath.isEmpty ? (ScrcpyEnvironment.resolveAdbPath() ?? "") : activeAdbPath
         guard !serialSnap.isEmpty, !adbSnap.isEmpty else { return }
+        let dex = activeDexMode && targetVirtualDisplay
+        let cachedDid = CastControlBar.shared.cachedDexDisplayId
         Task.detached(priority: .userInitiated) {
-            _ = ScrcpyEnvironment.runAdb(adbPath: adbSnap, args: ["-s", serialSnap, "shell", "input", "keyevent", "\(keyCode)"], timeoutSeconds: 2.5)
+            var resolvedDid = cachedDid
+            if dex && resolvedDid == nil {
+                let q = ScrcpyEnvironment.runAdb(
+                    adbPath: adbSnap,
+                    args: ["-s", serialSnap, "shell", "dumpsys window displays | sed -n 's/.*mDisplayId=\\([1-9][0-9]*\\).*/\\1/p' | tail -n 1"],
+                    timeoutSeconds: 2.5
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !q.isEmpty {
+                    resolvedDid = q
+                    await MainActor.run { CastControlBar.shared.cachedDexDisplayId = q }
+                }
+            }
+            var args = ["-s", serialSnap, "shell", "input"]
+            if dex, let did = resolvedDid {
+                args.append(contentsOf: ["-d", did])
+            }
+            args.append(contentsOf: ["keyevent", "\(keyCode)"])
+            _ = ScrcpyEnvironment.runAdb(adbPath: adbSnap, args: args, timeoutSeconds: 2.5)
         }
     }
 
@@ -978,7 +1012,14 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
         do {
             try proc.run()
-            CastControlBar.shared.show(dexMode: plan.dexMode, transportLabel: plan.transport.displayLabel)
+            let pid = proc.processIdentifier
+            let useHid = !plan.transport.isWireless && BridgeSettingsStore.shared.castDefaultHidInput
+            CastControlBar.shared.show(
+                serial: plan.serial,
+                dexMode: plan.dexMode,
+                hidInputMode: useHid,
+                scrcpyPID: pid
+            )
             isControlBarVisible = true
         } catch {
             errPipe.fileHandleForReading.readabilityHandler = nil
@@ -1043,7 +1084,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         TransferEngine.shared.setCastStreamActive(active)
         ConnectionManager.shared.notifyAndSetCastActive(active, dexMode: dexMode, isWireless: isWireless)
         WirelessAdbAutoConnector.shared.setCastActive(active)
-        DragBridgeController.shared.setDexCastActive(active && dexMode)
+        // Keep DragBridgeController right-click (two-finger tap -> Send File / DragReadyChip) active in BOTH Mirror & DeX.
+        DragBridgeController.shared.setDexCastActive(false)
 
         if active && isWireless && BridgeSettingsStore.shared.suppressAwdlDuringWirelessCast {
             AwdlGuard.shared.suppressIfConfigured()
@@ -1079,175 +1121,854 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     }
 }
 
-// MARK: - Zero-Polling Draggable Cast Control Bar (0% Idle CPU)
+// MARK: - Docked Liquid Glass Cast Control Bar (Event-Driven AXObserver + Volume + DragBridge Sync)
 
-/// Lightweight, non-activating Liquid Glass control bar for Mirror & DeX.
-/// Uses zero timers and zero window-list polling: appears at the user's saved screen position
-/// (default top-center) and can be dragged freely anywhere on screen.
 @MainActor
-final class CastControlBar: NSObject, NSWindowDelegate {
+private final class CastStripHoverView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+}
+
+@MainActor
+private final class CastStripGrabHandle: NSView {
+    var onDragBegan: ((NSPoint) -> Void)?
+    var onDragMoved: ((NSPoint) -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    private let iconView = NSImageView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 18).isActive = true
+        heightAnchor.constraint(equalToConstant: 18).isActive = true
+
+        iconView.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "Move Control Bar")
+        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+        iconView.contentTintColor = NSColor(white: 0.78, alpha: 1.0)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 12),
+            iconView.heightAnchor.constraint(equalToConstant: 12),
+        ])
+        toolTip = "Drag to move control bar"
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        NSCursor.closedHand.push()
+        onDragBegan?(NSEvent.mouseLocation)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        onDragMoved?(NSEvent.mouseLocation)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        NSCursor.pop()
+        onDragEnded?()
+    }
+}
+
+@MainActor
+final class CastControlBar: NSObject {
     static let shared = CastControlBar()
 
-    private static let originXKey = "cast_control_bar_origin_x"
-    private static let originYKey = "cast_control_bar_origin_y"
-
     private var panel: NSPanel?
-    private var modeLabel: NSTextField?
-    private var switchButton: NSButton?
+    private var axObserver: AXObserver?
+    private var observedAppElement: AXUIElement?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var fallbackSyncTimer: Timer?
+    private var fallbackTimerInterval: TimeInterval = 0
+    private var bootstrapRetryCount = 0
+    private var serial: String = ""
+    private var isDexMode: Bool = false
+    private var isHidMode: Bool = false
+    private var isCollapsed: Bool = false
+    private var isHovered: Bool = false
+    private var scrcpyPID: pid_t = 0
+    var cachedDexDisplayId: String?
+
+    private var customOffsetFromAnchor: NSPoint?
+    private var isUserDraggingBar: Bool = false
+    private var dragStartMouseScreen: NSPoint = .zero
+    private var dragStartPanelOrigin: NSPoint = .zero
+    private var lastAnchorOrigin: NSPoint = .zero
+    private var lastVisibleFrame: NSRect = .zero
+    private var lastObservedScrcpyRect: CGRect?
+    private var isScrcpyMovingOrResizing: Bool = false
+    private var windowSettleTimer: Timer?
+    private var spaceSettleTimer: Timer?
+
+    private var innerHostView: CastStripHoverView?
+    private var controlsStackView: NSStackView?
+    private var grabHandle: CastStripGrabHandle?
+    private var actionButtons: [NSButton] = []
+    private var modeButton: NSButton?
+    private var hidButton: NSButton?
+    private var collapseButton: NSButton?
+    private var batteryLabel: NSTextField?
+    private var batteryCancellables = Set<AnyCancellable>()
 
     var isVisible: Bool { panel?.isVisible == true }
+    var currentScrcpyPID: pid_t { scrcpyPID }
+    var currentSerial: String { serial }
+
+    private static let expandedWidth: CGFloat = 358
+    private static let collapsedWidth: CGFloat = 50
+    private static let stripHeight: CGFloat = 24
+    private static let idleAlpha: CGFloat = 0.62
+    private static let hoverAlpha: CGFloat = 1.0
 
     private override init() { super.init() }
 
-    func show(dexMode: Bool, transportLabel: String) {
-        ensurePanel()
-        guard let panel else { return }
-        modeLabel?.stringValue = dexMode ? "DeX · \(transportLabel)" : "Mirror · \(transportLabel)"
-        if let btn = switchButton {
-            btn.image = NSImage(systemSymbolName: dexMode ? "iphone" : "desktopcomputer", accessibilityDescription: dexMode ? "Switch to Mirror" : "Switch to DeX")
-            btn.toolTip = dexMode ? "Switch to Screen Mirror" : "Switch to Samsung DeX"
+    func show(serial: String, dexMode: Bool, hidInputMode: Bool, scrcpyPID: pid_t) {
+        self.serial = serial
+        self.isDexMode = dexMode
+        self.isHidMode = hidInputMode
+        self.scrcpyPID = scrcpyPID
+        self.cachedDexDisplayId = nil
+        self.bootstrapRetryCount = 0
+        self.isHovered = false
+        self.customOffsetFromAnchor = nil
+        self.isUserDraggingBar = false
+        self.lastObservedScrcpyRect = nil
+        self.isScrcpyMovingOrResizing = false
+        self.windowSettleTimer?.invalidate()
+        self.windowSettleTimer = nil
+        self.spaceSettleTimer?.invalidate()
+        self.spaceSettleTimer = nil
+        if panel == nil {
+            buildPanel()
+            observeBattery()
         }
-        positionPanel(panel)
-        panel.orderFrontRegardless()
+        panel?.alphaValue = Self.idleAlpha
+        updateBatteryBadge()
+        updateButtonStates()
+        startObservingScrcpy()
+        syncToScrcpyWindow()
     }
 
     func hide() {
+        stopObservingScrcpy()
+        scrcpyPID = 0
+        cachedDexDisplayId = nil
+        isHovered = false
+        customOffsetFromAnchor = nil
+        isUserDraggingBar = false
+        lastObservedScrcpyRect = nil
+        isScrcpyMovingOrResizing = false
+        windowSettleTimer?.invalidate()
+        windowSettleTimer = nil
+        spaceSettleTimer?.invalidate()
+        spaceSettleTimer = nil
         panel?.orderOut(nil)
+        DragBridgeController.shared.hide()
     }
 
-    func windowDidMove(_ notification: Notification) {
-        guard let frame = panel?.frame else { return }
-        UserDefaults.standard.set(Double(frame.origin.x), forKey: Self.originXKey)
-        UserDefaults.standard.set(Double(frame.origin.y), forKey: Self.originYKey)
-    }
-
-    private func positionPanel(_ panel: NSPanel) {
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: Self.originXKey) != nil,
-           defaults.object(forKey: Self.originYKey) != nil {
-            let savedX = CGFloat(defaults.double(forKey: Self.originXKey))
-            let savedY = CGFloat(defaults.double(forKey: Self.originYKey))
-            let clampedX = max(screenFrame.minX + 8, min(savedX, screenFrame.maxX - panel.frame.width - 8))
-            let clampedY = max(screenFrame.minY + 8, min(savedY, screenFrame.maxY - panel.frame.height - 8))
-            panel.setFrameOrigin(NSPoint(x: clampedX, y: clampedY))
-        } else {
-            let x = screenFrame.midX - panel.frame.width / 2
-            let y = screenFrame.maxY - panel.frame.height - 14
-            panel.setFrameOrigin(NSPoint(x: x, y: y))
+    private func setHovered(_ hovering: Bool) {
+        guard isHovered != hovering, let panel else { return }
+        isHovered = hovering
+        let targetAlpha = (hovering || isUserDraggingBar) ? Self.hoverAlpha : Self.idleAlpha
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            panel.animator().alphaValue = targetAlpha
         }
     }
 
-    private func ensurePanel() {
-        guard panel == nil else { return }
-        let barWidth: CGFloat = 456
-        let barHeight: CGFloat = 40
+    private func handleGrabDragBegan(at screenPt: NSPoint) {
+        guard let panel else { return }
+        isUserDraggingBar = true
+        dragStartMouseScreen = screenPt
+        dragStartPanelOrigin = panel.frame.origin
+        panel.alphaValue = Self.hoverAlpha
+    }
 
+    private func handleGrabDragMoved(to screenPt: NSPoint) {
+        guard isUserDraggingBar, let panel else { return }
+        let dx = screenPt.x - dragStartMouseScreen.x
+        let dy = screenPt.y - dragStartMouseScreen.y
+        var nextOrigin = NSPoint(
+            x: dragStartPanelOrigin.x + dx,
+            y: dragStartPanelOrigin.y + dy
+        )
+        let clampFrame = lastVisibleFrame.width > 0
+            ? lastVisibleFrame
+            : (NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900))
+        nextOrigin.x = min(max(nextOrigin.x, clampFrame.minX + 4), clampFrame.maxX - panel.frame.width - 4)
+        nextOrigin.y = min(max(nextOrigin.y, clampFrame.minY + 4), clampFrame.maxY - panel.frame.height - 4)
+        let rounded = NSPoint(x: round(nextOrigin.x), y: round(nextOrigin.y))
+        panel.setFrameOrigin(rounded)
+        customOffsetFromAnchor = NSPoint(
+            x: rounded.x - lastAnchorOrigin.x,
+            y: rounded.y - lastAnchorOrigin.y
+        )
+    }
+
+    private func handleGrabDragEnded() {
+        isUserDraggingBar = false
+        if !isHovered, let panel {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                panel.animator().alphaValue = Self.idleAlpha
+            }
+        }
+    }
+
+    private nonisolated static func cfBridge<T: AnyObject>(_ cf: CFTypeRef?, expectedTypeID: CFTypeID, as _: T.Type) -> T? {
+        guard let cf, CFGetTypeID(cf) == expectedTypeID else { return nil }
+        return Unmanaged<T>.fromOpaque(Unmanaged.passUnretained(cf).toOpaque()).takeUnretainedValue()
+    }
+
+    private nonisolated static func makeAXObserver(pid: pid_t) -> (AXObserver, AXUIElement)? {
+        var obs: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, _ in
+            Task { @MainActor in
+                CastControlBar.shared.syncToScrcpyWindow()
+            }
+        }
+        guard AXObserverCreate(pid, callback, &obs) == .success, let observer = obs else {
+            return nil
+        }
+        let appEl = AXUIElementCreateApplication(pid)
+        let notes: [CFString] = [
+            kAXMovedNotification as CFString,
+            kAXResizedNotification as CFString,
+            kAXMainWindowChangedNotification as CFString,
+            kAXFocusedWindowChangedNotification as CFString,
+            kAXWindowMiniaturizedNotification as CFString,
+            kAXWindowDeminiaturizedNotification as CFString,
+            kAXApplicationHiddenNotification as CFString,
+            kAXApplicationShownNotification as CFString,
+            kAXUIElementDestroyedNotification as CFString,
+            kAXWindowCreatedNotification as CFString,
+        ]
+        for n in notes {
+            AXObserverAddNotification(observer, appEl, n, nil)
+        }
+        return (observer, appEl)
+    }
+
+    private nonisolated static func installWorkspaceObservers() -> [NSObjectProtocol] {
+        let nc = NSWorkspace.shared.notificationCenter
+        let spaceObs = nc.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                CastControlBar.shared.handleActiveSpaceChanged()
+            }
+        }
+        let syncNames: [NSNotification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didDeactivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+        ]
+        var list: [NSObjectProtocol] = [spaceObs]
+        for name in syncNames {
+            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in
+                    CastControlBar.shared.syncToScrcpyWindow()
+                }
+            }
+            list.append(obs)
+        }
+        return list
+    }
+
+    private func handleActiveSpaceChanged() {
+        panel?.orderOut(nil)
+        windowSettleTimer?.invalidate()
+        windowSettleTimer = nil
+        isScrcpyMovingOrResizing = false
+        spaceSettleTimer?.invalidate()
+        spaceSettleTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.spaceSettleTimer = nil
+                self.lastObservedScrcpyRect = nil
+                self.syncToScrcpyWindow()
+            }
+        }
+    }
+
+    private func scheduleWindowSettleReappear() {
+        windowSettleTimer?.invalidate()
+        windowSettleTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if (NSEvent.pressedMouseButtons & 1) != 0 {
+                    self.scheduleWindowSettleReappear()
+                    return
+                }
+                self.windowSettleTimer = nil
+                self.isScrcpyMovingOrResizing = false
+                self.syncToScrcpyWindow()
+            }
+        }
+    }
+
+    private func startObservingScrcpy() {
+        stopObservingScrcpy()
+        guard scrcpyPID > 0 else { return }
+        attachAXObserverIfPossible()
+        scheduleFallbackTimer(interval: axObserver != nil ? 2.0 : 0.50)
+        workspaceObservers = Self.installWorkspaceObservers()
+    }
+
+    private func scheduleFallbackTimer(interval: TimeInterval) {
+        if fallbackSyncTimer != nil, abs(fallbackTimerInterval - interval) < 0.01 {
+            return
+        }
+        fallbackSyncTimer?.invalidate()
+        fallbackTimerInterval = interval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.scrcpyPID > 0 else { return }
+                if self.axObserver == nil {
+                    self.attachAXObserverIfPossible()
+                    if self.axObserver != nil {
+                        self.scheduleFallbackTimer(interval: 2.0)
+                    }
+                }
+                self.syncToScrcpyWindow()
+            }
+        }
+        timer.tolerance = interval * 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        fallbackSyncTimer = timer
+    }
+
+    private func attachAXObserverIfPossible() {
+        guard axObserver == nil, scrcpyPID > 0, AXIsProcessTrusted(),
+              let (observer, appEl) = Self.makeAXObserver(pid: scrcpyPID) else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        axObserver = observer
+        observedAppElement = appEl
+    }
+
+    private func stopObservingScrcpy() {
+        fallbackSyncTimer?.invalidate()
+        fallbackSyncTimer = nil
+        fallbackTimerInterval = 0
+        if let obs = axObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+            axObserver = nil
+        }
+        observedAppElement = nil
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    private func queryScrcpyWindowInfo() -> (rect: CGRect, windowNumber: Int)? {
+        guard scrcpyPID > 0 else { return nil }
+        guard let onscreen = Self.findOnScreenScrcpyWindow(pid: scrcpyPID) else {
+            return nil
+        }
+        if let appEl = observedAppElement {
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
+                var windowsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+                   let list = windowsRef as? [AXUIElement], let first = list.first {
+                    winRef = first
+                }
+            }
+            if let winEl = Self.cfBridge(winRef, expectedTypeID: AXUIElementGetTypeID(), as: AXUIElement.self) {
+                var posRef: CFTypeRef?
+                var sizeRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(winEl, kAXPositionAttribute as CFString, &posRef) == .success,
+                   AXUIElementCopyAttributeValue(winEl, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                   let posVal = Self.cfBridge(posRef, expectedTypeID: AXValueGetTypeID(), as: AXValue.self),
+                   let sizeVal = Self.cfBridge(sizeRef, expectedTypeID: AXValueGetTypeID(), as: AXValue.self) {
+                    var pt = CGPoint.zero
+                    var sz = CGSize.zero
+                    let okPos = AXValueGetValue(posVal, .cgPoint, &pt)
+                    let okSize = AXValueGetValue(sizeVal, .cgSize, &sz)
+                    if okPos, okSize, pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite, sz.width > 120, sz.height > 120 {
+                        return (CGRect(origin: pt, size: sz), onscreen.windowNumber)
+                    }
+                }
+            }
+        }
+        return onscreen
+    }
+
+    private nonisolated static func findOnScreenScrcpyWindow(pid: pid_t) -> (rect: CGRect, windowNumber: Int)? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var bestRect: CGRect?
+        var bestWinNum = 0
+        var bestArea: CGFloat = 0
+        for info in list {
+            guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner == pid else { continue }
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer == 0 else { continue }
+            if let isOnscreen = info[kCGWindowIsOnscreen as String] as? Bool, !isOnscreen { continue }
+            if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+               let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+               rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite,
+               rect.width > 120, rect.height > 120 {
+                let area = rect.width * rect.height
+                if area > bestArea {
+                    bestArea = area
+                    bestRect = rect
+                    bestWinNum = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+                }
+            }
+        }
+        guard let bestRect else { return nil }
+        return (bestRect, bestWinNum)
+    }
+
+    private func isScrcpyOccluded(scrcpyPID: pid_t, cgRect: CGRect, hudZoneCG: CGRect) -> Bool {
+        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let scrcpyArea = max(1.0, cgRect.width * cgRect.height)
+        let hudZoneArea = max(1.0, hudZoneCG.width * hudZoneCG.height)
+
+        for info in windowList {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+            guard alpha > 0.05 else { continue }
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let ownerPID = pid_t(pidNum.int32Value)
+            if ownerPID == selfPID { continue }
+            guard let bounds = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let winRect = CGRect(
+                x: bounds["X"] ?? 0,
+                y: bounds["Y"] ?? 0,
+                width: bounds["Width"] ?? 0,
+                height: bounds["Height"] ?? 0
+            )
+            guard winRect.width > 80, winRect.height > 80 else { continue }
+
+            if ownerPID == scrcpyPID {
+                let match = winRect.intersection(cgRect)
+                if !match.isNull, (match.width * match.height) >= scrcpyArea * 0.50 {
+                    return false
+                }
+                continue
+            }
+
+            let bodyHit = winRect.intersection(cgRect)
+            if !bodyHit.isNull, (bodyHit.width * bodyHit.height) >= scrcpyArea * 0.80 {
+                return true
+            }
+            let hudHit = winRect.intersection(hudZoneCG)
+            if !hudHit.isNull, (hudHit.width * hudHit.height) >= hudZoneArea * 0.55 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func applyPanelContentSize(_ size: NSSize) {
+        let boundsRect = NSRect(origin: .zero, size: size)
+        if let cv = panel?.contentView {
+            if cv.frame != boundsRect { cv.frame = boundsRect }
+            cv.needsLayout = true
+            cv.layoutSubtreeIfNeeded()
+        }
+        if let inner = innerHostView {
+            if inner.frame != boundsRect { inner.frame = boundsRect }
+            inner.needsLayout = true
+            inner.layoutSubtreeIfNeeded()
+        }
+        controlsStackView?.needsLayout = true
+        controlsStackView?.layoutSubtreeIfNeeded()
+    }
+
+    private func syncToScrcpyWindow() {
+        guard scrcpyPID > 0, let panel else { return }
+
+        if kill(scrcpyPID, 0) != 0 && errno == ESRCH {
+            ScreenMirrorWindow.shared.clearAdoptedScrcpyIfMatches(pid: scrcpyPID)
+            hide()
+            return
+        }
+
+        guard let winInfo = queryScrcpyWindowInfo() else {
+            panel.orderOut(nil)
+            DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
+            if bootstrapRetryCount < 60 {
+                bootstrapRetryCount += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.syncToScrcpyWindow()
+                }
+            }
+            return
+        }
+        bootstrapRetryCount = 60
+
+        let cgRect = winInfo.rect
+        let scrcpyWinNum = winInfo.windowNumber
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900
+        let appKitWinRect = NSRect(
+            x: cgRect.origin.x,
+            y: primaryHeight - (cgRect.origin.y + cgRect.height),
+            width: cgRect.width,
+            height: cgRect.height
+        )
+        let hostScreen = NSScreen.screens.max(by: {
+            $0.frame.intersection(appKitWinRect).width * $0.frame.intersection(appKitWinRect).height <
+                $1.frame.intersection(appKitWinRect).width * $1.frame.intersection(appKitWinRect).height
+        }) ?? NSScreen.main
+        let screenFrame = hostScreen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: primaryHeight)
+        let visibleFrame = hostScreen?.visibleFrame ?? screenFrame
+        let isFullscreen = (cgRect.width >= screenFrame.width - 2 && cgRect.height >= screenFrame.height - 2)
+        let titlebarH: CGFloat = isFullscreen ? 0 : 28
+
+        if spaceSettleTimer != nil {
+            if panel.isVisible { panel.orderOut(nil) }
+            return
+        }
+
+        if !isUserDraggingBar, let prev = lastObservedScrcpyRect {
+            let moved = abs(cgRect.origin.x - prev.origin.x) > 1.5
+                || abs(cgRect.origin.y - prev.origin.y) > 1.5
+                || abs(cgRect.width - prev.width) > 1.5
+                || abs(cgRect.height - prev.height) > 1.5
+            if moved {
+                lastObservedScrcpyRect = cgRect
+                isScrcpyMovingOrResizing = true
+                if panel.isVisible { panel.orderOut(nil) }
+                scheduleWindowSettleReappear()
+                return
+            }
+        }
+        lastObservedScrcpyRect = cgRect
+        if isScrcpyMovingOrResizing {
+            if panel.isVisible { panel.orderOut(nil) }
+            return
+        }
+
+        let anchorOrigin = isFullscreen ? screenFrame.origin : appKitWinRect.origin
+        lastAnchorOrigin = anchorOrigin
+        lastVisibleFrame = visibleFrame
+
+        let pillW = isCollapsed ? Self.collapsedWidth : Self.expandedWidth
+        let pillH = Self.stripHeight
+        let rightAlignedX = min(
+            max(appKitWinRect.maxX - pillW, visibleFrame.minX + 6),
+            visibleFrame.maxX - pillW - 6
+        )
+
+        let targetOrigin: NSPoint
+        if isUserDraggingBar {
+            targetOrigin = panel.frame.origin
+        } else if let customOffset = customOffsetFromAnchor {
+            targetOrigin = NSPoint(
+                x: min(max(anchorOrigin.x + customOffset.x, visibleFrame.minX + 4), visibleFrame.maxX - pillW - 4),
+                y: min(max(anchorOrigin.y + customOffset.y, visibleFrame.minY + 4), visibleFrame.maxY - pillH - 4)
+            )
+        } else if isFullscreen {
+            targetOrigin = NSPoint(
+                x: visibleFrame.maxX - pillW - 14,
+                y: visibleFrame.maxY - pillH - 8
+            )
+        } else if appKitWinRect.width >= 760 {
+            let titlebarX = max(appKitWinRect.maxX - pillW - 10, appKitWinRect.minX + 78)
+            targetOrigin = NSPoint(x: titlebarX, y: appKitWinRect.maxY - 26)
+        } else if appKitWinRect.maxX + 8 + pillW <= visibleFrame.maxX {
+            targetOrigin = NSPoint(
+                x: appKitWinRect.maxX + 8,
+                y: min(appKitWinRect.maxY - pillH - 2, visibleFrame.maxY - pillH - 4)
+            )
+        } else if appKitWinRect.maxY + 4 + pillH <= visibleFrame.maxY {
+            targetOrigin = NSPoint(x: rightAlignedX, y: appKitWinRect.maxY + 4)
+        } else if appKitWinRect.minY - pillH - 4 >= visibleFrame.minY {
+            targetOrigin = NSPoint(x: rightAlignedX, y: appKitWinRect.minY - pillH - 4)
+        } else if appKitWinRect.minX - 8 - pillW >= visibleFrame.minX {
+            targetOrigin = NSPoint(
+                x: appKitWinRect.minX - 8 - pillW,
+                y: min(appKitWinRect.maxY - pillH - 2, visibleFrame.maxY - pillH - 4)
+            )
+        } else {
+            targetOrigin = NSPoint(x: visibleFrame.maxX - pillW - 10, y: visibleFrame.maxY - pillH - 6)
+        }
+
+        let targetFrame = NSRect(x: round(targetOrigin.x), y: round(targetOrigin.y), width: pillW, height: pillH)
+        let hudZoneCG = CGRect(
+            x: targetFrame.origin.x,
+            y: primaryHeight - (targetFrame.origin.y + targetFrame.height),
+            width: targetFrame.width,
+            height: targetFrame.height
+        )
+
+        let occluded = isScrcpyOccluded(scrcpyPID: scrcpyPID, cgRect: cgRect, hudZoneCG: hudZoneCG)
+        if occluded && !DragBridgeController.shared.isDragInFlight && !isUserDraggingBar {
+            if panel.isVisible { panel.orderOut(nil) }
+        } else {
+            if !isUserDraggingBar && panel.frame != targetFrame {
+                panel.setFrame(targetFrame, display: true)
+            }
+            applyPanelContentSize(targetFrame.size)
+            if scrcpyWinNum > 0 {
+                panel.order(.above, relativeTo: scrcpyWinNum)
+            } else if !panel.isVisible {
+                panel.orderFrontRegardless()
+            }
+        }
+
+        // Feed exact scrcpy video bounds to DragBridgeController so two-finger click (right-click)
+        // pops the Send File / DragReadyChip context menu seamlessly in BOTH Mirror and DeX.
+        let videoH = max(0, cgRect.height - titlebarH)
+        let cocoaVideoRect = NSRect(
+            x: cgRect.origin.x,
+            y: primaryHeight - (cgRect.origin.y + cgRect.height),
+            width: cgRect.width,
+            height: videoH
+        )
+        let cgVideoRect = CGRect(
+            x: cgRect.origin.x,
+            y: cgRect.origin.y + titlebarH,
+            width: cgRect.width,
+            height: videoH
+        )
+        DragBridgeController.shared.update(
+            cocoaVideoRect: cocoaVideoRect,
+            cgVideoRect: cgVideoRect,
+            serial: serial,
+            dexMode: isDexMode,
+            scrcpyPID: scrcpyPID,
+            active: true
+        )
+    }
+
+    private func buildPanel() {
         let p = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: barWidth, height: barHeight),
+            contentRect: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        p.isFloatingPanel = true
-        p.level = .floating
+        p.isFloatingPanel = false
+        p.level = .normal
+        p.hidesOnDeactivate = false
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
-        p.isMovableByWindowBackground = true
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        p.delegate = self
+        p.alphaValue = Self.idleAlpha
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
 
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: barWidth, height: barHeight))
-        root.wantsLayer = true
-
-        let glass = LiquidGlassAppKit.makeGlassContainer(frame: root.bounds, cornerRadius: 12, contentView: nil)
-        glass.autoresizingMask = [.width, .height]
-        root.addSubview(glass)
-
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 8)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: root.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-        ])
-
-        let dot = NSView(frame: NSRect(x: 0, y: 0, width: 7, height: 7))
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 3.5
-        dot.layer?.backgroundColor = NSColor.systemTeal.cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 7),
-            dot.heightAnchor.constraint(equalToConstant: 7),
-        ])
-        stack.addArrangedSubview(dot)
-
-        let label = NSTextField(labelWithString: "Mirror")
-        label.font = .systemFont(ofSize: 11, weight: .semibold)
-        label.textColor = .labelColor
-        label.lineBreakMode = .byTruncatingTail
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        modeLabel = label
-        stack.addArrangedSubview(label)
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        stack.addArrangedSubview(spacer)
-
-        func makeBtn(symbol: String, tooltip: String, tint: NSColor? = nil, action: Selector) -> NSButton {
-            let b = NSButton()
-            b.bezelStyle = .regularSquare
-            b.isBordered = false
-            b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
-            b.imageScaling = .scaleProportionallyDown
-            b.contentTintColor = tint ?? .labelColor
-            b.toolTip = tooltip
-            b.target = self
-            b.action = action
-            b.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                b.widthAnchor.constraint(equalToConstant: 26),
-                b.heightAnchor.constraint(equalToConstant: 26),
-            ])
-            return b
+        let inner = CastStripHoverView(frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight))
+        inner.autoresizingMask = [.width, .height]
+        inner.onHoverChanged = { [weak self] hovering in
+            self?.setHovered(hovering)
         }
 
-        stack.addArrangedSubview(makeBtn(symbol: "chevron.left", tooltip: "Back (⌥B)", action: #selector(onBack)))
-        stack.addArrangedSubview(makeBtn(symbol: "house", tooltip: "Home (⌥H)", action: #selector(onHome)))
-        stack.addArrangedSubview(makeBtn(symbol: "square.on.square", tooltip: "Recents (⌥S)", action: #selector(onRecents)))
-        stack.addArrangedSubview(makeBtn(symbol: "square.and.arrow.up", tooltip: "Send File from Phone (pops Drag Chip)", tint: .systemTeal, action: #selector(onSendFromPhone)))
-        stack.addArrangedSubview(makeBtn(symbol: "folder", tooltip: "Phone Files (⌘⇧P)", action: #selector(onPhoneFiles)))
-        stack.addArrangedSubview(makeBtn(symbol: "speaker.wave.1", tooltip: "Volume Down (⌥↓)", action: #selector(onVolDown)))
-        stack.addArrangedSubview(makeBtn(symbol: "speaker.wave.3", tooltip: "Volume Up (⌥↑)", action: #selector(onVolUp)))
-        stack.addArrangedSubview(makeBtn(symbol: "power", tooltip: "Screen On/Off (⌥O)", action: #selector(onPower)))
+        let grab = CastStripGrabHandle(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+        grab.onDragBegan = { [weak self] pt in self?.handleGrabDragBegan(at: pt) }
+        grab.onDragMoved = { [weak self] pt in self?.handleGrabDragMoved(to: pt) }
+        grab.onDragEnded = { [weak self] in self?.handleGrabDragEnded() }
+        grabHandle = grab
 
-        let sw = makeBtn(symbol: "desktopcomputer", tooltip: "Switch Mirror / DeX", action: #selector(onSwitchMode))
-        switchButton = sw
-        stack.addArrangedSubview(sw)
+        let backBtn = makeIconBtn("chevron.left", tooltip: "Back", action: #selector(tapBack))
+        let homeBtn = makeIconBtn("circle", tooltip: "Home", action: #selector(tapHome))
+        let recentsBtn = makeIconBtn("square.on.square", tooltip: "Recents", action: #selector(tapRecents))
+        let appsBtn = makeIconBtn("square.grid.2x2", tooltip: "Apps Drawer", action: #selector(tapApps))
+        let sendBtn = makeIconBtn("square.and.arrow.up", tooltip: "Pick & Send File from Phone to Mac (Drag Chip)", action: #selector(pickFileFromPhone))
+        let filesBtn = makeIconBtn("folder", tooltip: "Open Phone Files (⌘⇧P)", action: #selector(openPhoneFiles))
+        let volDownBtn = makeIconBtn("speaker.wave.1", tooltip: "Volume Down", action: #selector(tapVolDown))
+        let volUpBtn = makeIconBtn("speaker.wave.3", tooltip: "Volume Up", action: #selector(tapVolUp))
+        let powerBtn = makeIconBtn("power", tooltip: "Phone Screen On/Off", action: #selector(tapPower))
+        let modeBtn = makeIconBtn("desktopcomputer", tooltip: "Switch DeX / Normal Cast", action: #selector(toggleCastMode))
+        let hidBtn = makeIconBtn("keyboard", tooltip: "Hardware UHID Input (USB)", action: #selector(toggleHidMode))
+        let toggleBtn = makeIconBtn("chevron.left.2", tooltip: "Collapse Controls", action: #selector(toggleCollapse))
 
-        stack.addArrangedSubview(makeBtn(symbol: "xmark.circle.fill", tooltip: "Stop Cast", tint: .systemRed, action: #selector(onStop)))
+        let batLabel = NSTextField(labelWithString: "")
+        batLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+        batLabel.textColor = NSColor(white: 0.92, alpha: 1.0)
+        batLabel.alignment = .center
+        batLabel.lineBreakMode = .byClipping
+        batLabel.isHidden = true
+        batteryLabel = batLabel
 
-        p.contentView = root
+        actionButtons = [backBtn, homeBtn, recentsBtn, appsBtn, sendBtn, filesBtn, volDownBtn, volUpBtn, powerBtn, modeBtn, hidBtn]
+        modeButton = modeBtn
+        hidButton = hidBtn
+        collapseButton = toggleBtn
+
+        let stack = NSStackView(views: [grab] + actionButtons + [batLabel, toggleBtn])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 1
+        stack.detachesHiddenViews = true
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        inner.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: inner.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: inner.centerYAnchor),
+        ])
+
+        innerHostView = inner
+        controlsStackView = stack
+
+        let container = LiquidGlassAppKit.makeGlassContainer(
+            frame: NSRect(x: 0, y: 0, width: Self.expandedWidth, height: Self.stripHeight),
+            cornerRadius: Self.stripHeight * 0.5,
+            contentView: inner
+        )
+        container.wantsLayer = true
+        container.layer?.cornerRadius = Self.stripHeight * 0.5
+        container.layer?.borderWidth = 0.5
+        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        p.contentView = container
         panel = p
     }
 
-    @objc private func onBack() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(4) }
-    @objc private func onHome() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(3) }
-    @objc private func onRecents() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(187) }
-    @objc private func onSendFromPhone() { ScreenMirrorWindow.shared.triggerSendFromPhone() }
-    @objc private func onPhoneFiles() { PhoneFilesWindow.shared.show() }
-    @objc private func onVolDown() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(25) }
-    @objc private func onVolUp() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(24) }
-    @objc private func onPower() { ScreenMirrorWindow.shared.sendAndroidKeyEvent(26) }
-    @objc private func onSwitchMode() { ScreenMirrorWindow.shared.switchCastMode() }
-    @objc private func onStop() { ScreenMirrorWindow.shared.stopCast() }
+    private func makeIconBtn(_ symbol: String, tooltip: String, action: Selector) -> NSButton {
+        let b = NSButton(frame: NSRect(x: 0, y: 0, width: 22, height: 18))
+        b.isBordered = false
+        b.bezelStyle = .inline
+        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        b.imageScaling = .scaleProportionallyDown
+        b.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        b.contentTintColor = NSColor(white: 0.92, alpha: 1.0)
+        b.toolTip = tooltip
+        b.target = self
+        b.action = action
+        b.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        return b
+    }
+
+    private func updateButtonStates() {
+        modeButton?.image = NSImage(
+            systemSymbolName: isDexMode ? "iphone" : "desktopcomputer",
+            accessibilityDescription: isDexMode ? "Switch to Normal Cast" : "Switch to DeX Mode"
+        )
+        modeButton?.toolTip = isDexMode ? "Switch to Normal Cast" : "Switch to DeX Mode"
+        modeButton?.contentTintColor = isDexMode ? .systemTeal : NSColor(white: 0.92, alpha: 1.0)
+        hidButton?.contentTintColor = isHidMode ? .systemGreen : NSColor(white: 0.92, alpha: 1.0)
+
+        for btn in actionButtons { btn.isHidden = isCollapsed }
+        updateBatteryBadge()
+        if isCollapsed { batteryLabel?.isHidden = true }
+
+        let collapsePrimary = isCollapsed ? "slider.horizontal.3" : "chevron.left.2"
+        let collapseFallback = isCollapsed ? "chevron.right" : "chevron.left"
+        let collapseDesc = isCollapsed ? "Expand Controls" : "Collapse Controls"
+        collapseButton?.image = NSImage(systemSymbolName: collapsePrimary, accessibilityDescription: collapseDesc)
+            ?? NSImage(systemSymbolName: collapseFallback, accessibilityDescription: collapseDesc)
+        collapseButton?.isHidden = false
+        collapseButton?.toolTip = isCollapsed ? "Expand Cast Controls" : "Collapse Cast Controls"
+    }
+
+    private func observeBattery() {
+        guard batteryCancellables.isEmpty else { return }
+        BatteryStore.shared.$level
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in Task { @MainActor in self?.updateBatteryBadge() } }
+            .store(in: &batteryCancellables)
+        BatteryStore.shared.$isCharging
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in Task { @MainActor in self?.updateBatteryBadge() } }
+            .store(in: &batteryCancellables)
+    }
+
+    private func updateBatteryBadge() {
+        guard let lbl = batteryLabel else { return }
+        if isCollapsed { lbl.isHidden = true; return }
+        let bat = BatteryStore.shared
+        if let txt = bat.compactText {
+            lbl.stringValue = txt
+            lbl.textColor = bat.isLow ? .systemRed : (bat.isCharging ? .systemGreen : NSColor(white: 0.92, alpha: 1.0))
+            lbl.toolTip = "Phone Battery: \(bat.statusDescription)"
+            lbl.isHidden = false
+        } else {
+            lbl.isHidden = true
+        }
+    }
+
+    @objc nonisolated private func tapBack() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.sendAndroidKeyEvent(4) }
+    }
+    @objc nonisolated private func tapHome() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.sendAndroidKeyEvent(3) }
+    }
+    @objc nonisolated private func tapRecents() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.sendAndroidKeyEvent(187) }
+    }
+    @objc nonisolated private func tapApps() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.sendAndroidKeyEvent(284) }
+    }
+    @objc nonisolated private func pickFileFromPhone() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.triggerSendFromPhone() }
+    }
+    @objc nonisolated private func openPhoneFiles() {
+        MainActor.assumeIsolated { PhoneFilesWindow.shared.show() }
+    }
+    @objc nonisolated private func tapVolDown() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.sendAndroidKeyEvent(25, targetVirtualDisplay: false) }
+    }
+    @objc nonisolated private func tapVolUp() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.sendAndroidKeyEvent(24, targetVirtualDisplay: false) }
+    }
+    @objc nonisolated private func tapPower() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.sendAndroidKeyEvent(26, targetVirtualDisplay: false) }
+    }
+    @objc nonisolated private func toggleCastMode() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.requestStartAndShow(dexMode: !isDexMode, hidInputMode: isHidMode) }
+    }
+    @objc nonisolated private func toggleHidMode() {
+        MainActor.assumeIsolated { ScreenMirrorWindow.shared.requestStartAndShow(dexMode: isDexMode, hidInputMode: !isHidMode) }
+    }
+    @objc nonisolated private func toggleCollapse() {
+        MainActor.assumeIsolated {
+            isCollapsed.toggle()
+            updateButtonStates()
+            if let p = panel {
+                let targetW = isCollapsed ? Self.collapsedWidth : Self.expandedWidth
+                let newSize = NSSize(width: targetW, height: Self.stripHeight)
+                let newOrigin = NSPoint(x: p.frame.midX - targetW * 0.5, y: p.frame.origin.y)
+                p.setFrame(NSRect(origin: newOrigin, size: newSize), display: true)
+                applyPanelContentSize(newSize)
+            }
+            syncToScrcpyWindow()
+        }
+    }
 }

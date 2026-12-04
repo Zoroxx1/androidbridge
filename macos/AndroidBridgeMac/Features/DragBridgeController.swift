@@ -547,15 +547,11 @@ final class DragBridgeController: NSObject {
     }
 
     @objc private func menuPickFileFromPhone() {
-        TransferEngine.shared.requestPickFileOnPhone(displayId: isDexMode ? 2 : 0)
+        ScreenMirrorWindow.shared.triggerSendFromPhone()
     }
 
     @objc private func menuSendBack() {
-        guard !serial.isEmpty, let adbPath = ScrcpyEnvironment.resolveAdbPath() else { return }
-        let targetSerial = serial
-        Task.detached(priority: .userInitiated) {
-            _ = ScrcpyEnvironment.runAdb(adbPath: adbPath, args: ["-s", targetSerial, "shell", "input", "keyevent", "4"])
-        }
+        ScreenMirrorWindow.shared.sendAndroidKeyEvent(4)
     }
 
     func handleResolvedFilesSend(found: Bool, items: [AgentFileItem], reason: String) {
