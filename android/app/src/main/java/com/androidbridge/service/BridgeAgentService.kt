@@ -1373,6 +1373,7 @@ class BridgeAgentService : Service() {
                     }
                 }
                 "resolve_file_at_point" -> serviceScope.launch {
+                    val t0 = SystemClock.elapsedRealtime()
                     val normX = json.get("normX")?.asFloat ?: 0.5f
                     val normY = json.get("normY")?.asFloat ?: 0.5f
                     val dexMode = json.get("dexMode")?.asBoolean ?: false
@@ -1390,13 +1391,14 @@ class BridgeAgentService : Service() {
                     }
 
                     val labels = BridgeAccessibilityService.findFileLabelsAtPoint(normX, normY, dexMode)
-                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action checked=${resolvedFiles.size} labels=$labels")
                     if (resolvedFiles.isEmpty()) {
                         val single = resolveLabelsToLocalFile(labels)
                         if (single != null && single.exists()) {
                             resolvedFiles[single.canonicalPath] = single
                         }
                     }
+                    val elapsedMs = SystemClock.elapsedRealtime() - t0
+                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action resolved=${resolvedFiles.size} in ${elapsedMs}ms labels=$labels")
 
                     val fileList = resolvedFiles.values.toList()
                     if (fileList.isNotEmpty()) {
@@ -1449,6 +1451,7 @@ class BridgeAgentService : Service() {
                 "recent files", "cancel", "navigate up", "selected", "not selected",
                 "checked", "unchecked", "checkbox", "select all", "internal storage", "sd card",
                 "downloads", "documents", "images", "videos", "audio", "my files",
+                "document", "image", "video", "folder", "file",
             )
             val extRegex = Regex(".*\\.[A-Za-z0-9]{2,5}$")
             val sizeOrCountRegex = Regex(
@@ -1456,17 +1459,17 @@ class BridgeAgentService : Service() {
                 RegexOption.IGNORE_CASE,
             )
 
-            // Expand Samsung One UI composite accessibility labels like "FolderName, 3 items, Selected"
-            // into their leading clean filename/folder segment while dropping metadata noise.
+            // Expand Samsung One UI composite labels like "FolderName, 3 items, Selected"
+            // into their leading clean name while stripping UI/metadata noise.
             val rawExpanded = LinkedHashSet<String>()
             for (raw in labels) {
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty()) continue
-                rawExpanded.add(trimmed)
                 if (trimmed.contains(",")) {
                     val firstSeg = trimmed.substringBefore(",").trim()
                     if (firstSeg.isNotEmpty()) rawExpanded.add(firstSeg)
                 }
+                rawExpanded.add(trimmed)
             }
 
             val candidates = rawExpanded
@@ -1485,66 +1488,7 @@ class BridgeAgentService : Service() {
                 }
             if (candidates.isEmpty()) return null
 
-            // Fast path 1: Direct filesystem lookup in common user directories (up to depth 3)
-            // — catches folders (which MediaStore often omits) and files in ~5-15ms.
-            val primary = Environment.getExternalStorageDirectory()
-            if (primary != null && primary.exists()) {
-                val searchRoots = listOf(
-                    File(primary, "Download"),
-                    File(primary, "Documents"),
-                    File(primary, "DCIM/Camera"),
-                    File(primary, "DCIM/Screenshots"),
-                    File(primary, "Pictures/Screenshots"),
-                    File(primary, "Pictures"),
-                    File(primary, "Movies"),
-                    primary,
-                ).filter { it.exists() && it.isDirectory }
-
-                fun findInDir(rootDir: File, normalized: String, maxDepth: Int): File? {
-                    val isTruncated = normalized.contains("...")
-                    val prefix = if (isTruncated) normalized.substringBefore("...").trim().lowercase() else ""
-                    val suffix = if (isTruncated) normalized.substringAfterLast("...").trim().lowercase() else ""
-                    val exactLower = normalized.lowercase()
-                    var best: File? = null
-                    fun walk(dir: File, depth: Int) {
-                        val children = dir.listFiles() ?: return
-                        for (f in children) {
-                            val n = f.name
-                            if (n.startsWith(".") || n == "Android") continue
-                            val nl = n.lowercase()
-                            val matched = if (isTruncated) {
-                                prefix.length + suffix.length >= 3 && nl.startsWith(prefix) && nl.endsWith(suffix)
-                            } else {
-                                nl == exactLower
-                            }
-                            if (matched) {
-                                if (best == null || f.lastModified() > best!!.lastModified()) {
-                                    best = f
-                                }
-                            }
-                            if (depth < maxDepth && f.isDirectory) {
-                                walk(f, depth + 1)
-                            }
-                        }
-                    }
-                    walk(rootDir, 0)
-                    return best
-                }
-
-                for (raw in candidates) {
-                    val normalized = raw.replace("…", "...")
-                    for (dir in searchRoots) {
-                        val depth = if (dir == primary) 1 else 2
-                        val match = findInDir(dir, normalized, depth)
-                        if (match != null) {
-                            val safe = resolveSafePath(match.canonicalPath)
-                            if (safe != null && safe.exists()) return safe
-                        }
-                    }
-                }
-            }
-
-            // Fast path 2: MediaStore query for files/folders in deeper custom storage paths.
+            // Fast path 1 (~2ms indexed SQLite lookup): MediaStore.Files for all photos, docs, videos, and indexed folders.
             val filesUri = MediaStore.Files.getContentUri("external")
             val proj = arrayOf(MediaStore.Files.FileColumns.DATA, MediaStore.Files.FileColumns.DISPLAY_NAME)
 
@@ -1577,6 +1521,54 @@ class BridgeAgentService : Service() {
                 }
             }
 
+            // Fast path 2 (<1ms O(1) stat checks): direct existence check for non-indexed folders & files.
+            val primary = Environment.getExternalStorageDirectory() ?: return null
+            val commonDirs = listOf(
+                primary,
+                File(primary, "Download"),
+                File(primary, "Documents"),
+                File(primary, "Pictures"),
+                File(primary, "DCIM"),
+                File(primary, "Movies"),
+            ).filter { it.exists() && it.isDirectory }
+
+            for (raw in candidates) {
+                val normalized = raw.replace("…", "...")
+                if (!normalized.contains("...") && !normalized.contains("/")) {
+                    for (dir in commonDirs) {
+                        val direct = File(dir, normalized)
+                        if (direct.exists()) {
+                            val safe = resolveSafePath(direct.canonicalPath)
+                            if (safe != null && safe.exists()) return safe
+                        }
+                    }
+                }
+            }
+
+            // Fast path 3 (shallow 1-level scan only — never recurses into DCIM/Camera): catches case-insensitive or truncated folder names.
+            for (raw in candidates) {
+                val normalized = raw.replace("…", "...")
+                val isTruncated = normalized.contains("...")
+                val prefix = if (isTruncated) normalized.substringBefore("...").trim().lowercase() else ""
+                val suffix = if (isTruncated) normalized.substringAfterLast("...").trim().lowercase() else ""
+                val exactLower = normalized.lowercase()
+                for (dir in commonDirs) {
+                    val match = dir.listFiles()
+                        ?.filter { f ->
+                            val n = f.name
+                            !n.startsWith(".") && n != "Android" && if (isTruncated) {
+                                prefix.length + suffix.length >= 3 && n.lowercase().startsWith(prefix) && n.lowercase().endsWith(suffix)
+                            } else {
+                                n.lowercase() == exactLower
+                            }
+                        }
+                        ?.maxByOrNull { it.lastModified() }
+                    if (match != null) {
+                        val safe = resolveSafePath(match.canonicalPath)
+                        if (safe != null && safe.exists()) return safe
+                    }
+                }
+            }
             return null
         }
 
