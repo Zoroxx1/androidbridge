@@ -607,12 +607,12 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
             }
 
             let isWirelessSerial = chosenSerial.contains(":") || chosenSerial.contains("_adb-tls")
-            // Genymobile/scrcpy #7080: On Android 17 / ADB 37 wireless ADB, ensure the running ADB daemon
-            // actually has burst_mode enabled (once per app launch; never kills an already-burst daemon).
-            if isWirelessSerial && WirelessScanPreflightCache.shared.markBurstCheckNeeded() {
-                let features = runAdb(["host-features"], timeoutSec: 2.0)
-                if !features.contains("burst_mode") {
-                    NSLog("AndroidBridge/ScreenMirror: restarting ADB daemon once with ADB_BURST_MODE=1")
+            // Genymobile/scrcpy #7080: Check `adb server-status` (NOT host-features) for `burst_mode: true`.
+            // If the running ADB daemon was started without ADB_BURST_MODE=1, restart it cleanly once.
+            if isWirelessSerial {
+                let serverStatus = runAdb(["server-status"], timeoutSec: 2.0)
+                if !serverStatus.contains("burst_mode: true") {
+                    NSLog("AndroidBridge/ScreenMirror: ADB daemon missing burst_mode; restarting with ADB_BURST_MODE=1")
                     _ = runAdb(["kill-server"], timeoutSec: 3.0)
                     _ = runAdb(["start-server"], timeoutSec: 4.0)
                     if chosenSerial.contains(":") {
@@ -729,6 +729,9 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
 
             let stderrLogURL = Self.prepareScrcpyStderrLogFile()
             let stderrHandle = stderrLogURL.flatMap { try? FileHandle(forWritingTo: $0) }
+            if let header = ("[launch] " + ([scrcpyPath] + args).joined(separator: " ") + "\n").data(using: .utf8) {
+                try? stderrHandle?.write(contentsOf: header)
+            }
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = stderrHandle ?? FileHandle.nullDevice
@@ -742,11 +745,14 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                 generation: generation
             )
 
+            // Pause competing wireless adbd/mDNS/WebRTC traffic BEFORE scrcpy starts so scrcpy gets
+            // exclusive access to the wireless ADB socket (matching standalone Terminal performance).
+            TransferEngine.shared.setScrcpyActive(true)
+
             do {
                 try proc.run()
                 try? stderrHandle?.close()
                 let scrcpyPID = proc.processIdentifier
-                TransferEngine.shared.setScrcpyActive(true)
                 if isWirelessSerial && config.suppressAwdl {
                     AwdlGuard.shared.start()
                 } else {
@@ -766,7 +772,9 @@ final class ScreenMirrorWindow: NSWindowController, NSWindowDelegate, NSToolbarD
                     ConnectionManager.shared.setCastActive(true)
                     ClipboardSync.shared.setCastActive(true)
                     CastControlsHUD.shared.show(serial: chosenSerial, dexMode: dexMode, hidInputMode: hidInputMode, scrcpyPID: scrcpyPID)
-                    TransferEngine.shared.requestEnsureOverlays()
+                    if BridgeSettingsStore.shared.dragOutEnabled {
+                        TransferEngine.shared.requestEnsureOverlays()
+                    }
                 }
             } catch {
                 try? stderrHandle?.close()

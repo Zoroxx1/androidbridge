@@ -115,6 +115,18 @@ final class TransferEngine: @unchecked Sendable {
                 self.agentReconnectWork = nil
                 self.reconnectWorkItem?.cancel()
                 self.reconnectWorkItem = nil
+                // If TransferEngine is multiplexed over a wireless ADB forward, release it during
+                // scrcpy so video/audio get 100% exclusive use of the wireless adbd socket.
+                let isWireless = self.activeSerial.contains(":") || self.activeSerial.contains("_adb-tls")
+                if isWireless && self.activeLaneCandidate == .usbAdb {
+                    let old = self.connection
+                    self.connection = nil
+                    old?.cancel()
+                    self.isConnected = false
+                    self.isConnecting = false
+                    self.isAuthenticated = false
+                    self.cleanupActiveForward()
+                }
             } else if self.isStarted && !self.isAsleep && !self.isConnected && !self.isConnecting && (self.hasActiveDevice || self.canUseWifiTlsLane) {
                 self.agentBackoffIndex = 0
                 self.scheduleAgentReconnect()

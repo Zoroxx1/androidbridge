@@ -270,17 +270,18 @@ final class ConnectionManager: ObservableObject {
         current.disconnect()
     }
 
-    /// Pauses background `.searching` retries & mDNS sweeps while scrcpy is actively streaming
-    /// so zero 60s TLS/ADB-forward reconnect attempts can stall the shared wireless adbd socket.
+    /// Pauses background retries, Bonjour mDNS browsing, and WebRTC STUN/ICE probes while scrcpy
+    /// is actively streaming so zero competing hotspot/AWDL traffic stalls wireless casts.
     func setCastActive(_ active: Bool) {
         if active {
-            if case .searching = state {
-                retryTimer?.invalidate()
-                retryTimer = nil
-                mdns.stop()
-            }
+            retryTimer?.invalidate()
+            retryTimer = nil
+            mdns.stop()
+            webRtc.stop()
         } else {
-            if case .searching = state, socket == nil {
+            if case .connected = state {
+                webRtc.restartIfIdle()
+            } else if case .searching = state, socket == nil {
                 scheduleRetry()
             }
         }
