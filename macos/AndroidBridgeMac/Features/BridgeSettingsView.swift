@@ -263,13 +263,13 @@ struct BridgeSettingsView: View {
                         Text("1280 px").tag(1280)
                     }
 
-                    Picker("Wireless jitter buffer", selection: $settings.wirelessStreamProfile) {
-                        Text("Hotspot Safe (4 Mbps, 150 ms buffer, 15 ms audio — Recommended)").tag("hotspot")
-                        Text("Noisy Wi-Fi (50 ms / 80 ms)").tag("smooth")
-                        Text("Light Buffer (25 ms / 50 ms)").tag("balanced")
-                        Text("Zero-Buffer Native (0 ms — 5 GHz Router)").tag("low")
+                    Picker("Wireless stream profile", selection: $settings.wirelessStreamProfile) {
+                        Text("Auto (Recommended — Adapts to USB / 5 GHz / Hotspot)").tag("auto")
+                        Text("Hotspot / 2.4 GHz Resilient (4 Mbps, 150 ms / 150 ms / 15 ms)").tag("hotspot")
+                        Text("5 GHz Wi-Fi Balanced (6 Mbps, 35 ms / 65 ms / 15 ms)").tag("balanced")
+                        Text("Zero-Buffer Native (0 ms — Clean 5 GHz LAN)").tag("low")
                     }
-                    Text("USB is used automatically when plugged in (0 ms latency). For smooth mirroring without periodic phone-hotspot blackouts, use USB or a 5 GHz Wi-Fi router instead of a phone hotspot.")
+                    Text("Auto picks USB (0 ms) whenever plugged in, 6 Mbps + 35/65 ms on 5 GHz Wi-Fi, and 4 Mbps + 150/150 ms on Mobile Hotspot / 2.4 GHz / Dual-Radio.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -313,12 +313,24 @@ struct BridgeSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            GroupBox("Keyboard & Mouse Shortcuts (scrcpy)") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack { Text("Toggle Fullscreen"); Spacer(); Text("⌥ F").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary) }
+                    HStack { Text("Android Home / Back / Recents"); Spacer(); Text("⌥ H  ·  ⌥ B  ·  ⌥ S").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary) }
+                    HStack { Text("Turn Phone Screen Off / On"); Spacer(); Text("⌥ O  ·  ⌥ ⇧ O").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary) }
+                    HStack { Text("DeX Right-Click"); Spacer(); Text("Native context menu (0 ms local cursor)").font(.caption).foregroundStyle(.secondary) }
+                }
+                .font(.caption)
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             HStack {
-                Text("Recommended for smooth 60 fps wireless cast: 8 Mbps, 60 fps, Audio ON, DeX 1920×1080 / 240 dpi.")
+                Text(ScreenMirrorWindow.shared.lastDiagnosticsSummary.isEmpty ? "Single-daemon ADB · VideoToolbox HW decode · Auto transport selection" : ScreenMirrorWindow.shared.lastDiagnosticsSummary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Reset to Smooth Defaults") {
+                Button("Reset to Auto Defaults") {
                     settings.resetCastDefaults()
                     if ScreenMirrorWindow.shared.isCastActive {
                         ScreenMirrorWindow.shared.restartActiveCastWithCurrentSettings()

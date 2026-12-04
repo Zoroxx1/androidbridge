@@ -142,10 +142,22 @@ final class WirelessAdbAutoConnector {
         }
     }
 
-    /// Pause mDNS browsing while a device is already connected so zero background discovery
-    /// traffic runs during Mirror/DeX streaming.
+    private var isCastActive = false
+
+    func setCastActive(_ active: Bool) {
+        isCastActive = active
+        if active {
+            browser?.cancel()
+            browser = nil
+        } else {
+            reconcileBrowserState()
+        }
+    }
+
+    /// Pause mDNS browsing while a device is already connected or a cast is active
+    /// so zero background discovery traffic runs during Mirror/DeX streaming.
     private func reconcileBrowserState(forceRestart: Bool = false) {
-        if TransferEngine.shared.hasActiveDevice {
+        if isCastActive || TransferEngine.shared.hasActiveDevice {
             browser?.cancel()
             browser = nil
             return

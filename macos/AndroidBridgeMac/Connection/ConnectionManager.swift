@@ -270,9 +270,17 @@ final class ConnectionManager: ObservableObject {
         current.disconnect()
     }
 
-    /// Pauses background retries, Bonjour mDNS browsing, and WebRTC STUN/ICE probes while scrcpy
-    /// is actively streaming so zero competing hotspot/AWDL traffic stalls wireless casts.
-    func setCastActive(_ active: Bool) {
+    /// Sends `cast_state` to Android over the existing `:8765` WS (keeping SMS/Calls/Notifications
+    /// strictly passive & alive) and pauses Bonjour mDNS browsing, WebRTC STUN/ICE probes, and
+    /// aggressive reconnect loops while scrcpy is actively streaming.
+    func notifyAndSetCastActive(_ active: Bool, dexMode: Bool, isWireless: Bool) {
+        if case .connected = state {
+            _ = send(type: .castState, fields: ["active": active, "dex": dexMode])
+        }
+        setCastActive(active, isWireless: isWireless)
+    }
+
+    func setCastActive(_ active: Bool, isWireless: Bool = true) {
         if active {
             retryTimer?.invalidate()
             retryTimer = nil
@@ -293,9 +301,16 @@ final class ConnectionManager: ObservableObject {
         retryTimer?.invalidate()
         retryTimer = nil
 
-        // RC-LAG60: Completely pause background .searching retries while Mirror/DeX is streaming.
-        // setCastActive(false) resumes discovery immediately when scrcpy closes.
+        // During active Mirror/DeX cast: never run mDNS browse or 3s reconnect loops.
+        // If we have a cached direct IP endpoint, throttle passive WS reconnect to 60s.
         if ScreenMirrorWindow.shared.isCastActive {
+            guard let cached = endpoint else { return }
+            retryTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.state == .searching, self.socket == nil else { return }
+                    self.connectSocket(host: cached.host, port: cached.port)
+                }
+            }
             return
         }
 

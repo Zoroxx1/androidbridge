@@ -105,12 +105,18 @@ final class TransferEngine: @unchecked Sendable {
         defer { stateLock.unlock() }
         return _isScrcpyActive
     }
+    func setCastStreamActive(_ active: Bool) {
+        setScrcpyActive(active)
+    }
+
     func setScrcpyActive(_ active: Bool) {
         stateLock.lock()
         _isScrcpyActive = active
         stateLock.unlock()
         ioQueue.async {
             if active {
+                self.trackerRetryWork?.cancel()
+                self.trackerRetryWork = nil
                 self.agentReconnectWork?.cancel()
                 self.agentReconnectWork = nil
                 self.reconnectWorkItem?.cancel()
@@ -127,9 +133,15 @@ final class TransferEngine: @unchecked Sendable {
                     self.isAuthenticated = false
                     self.cleanupActiveForward()
                 }
-            } else if self.isStarted && !self.isAsleep && !self.isConnected && !self.isConnecting && (self.hasActiveDevice || self.canUseWifiTlsLane) {
-                self.agentBackoffIndex = 0
-                self.scheduleAgentReconnect()
+            } else {
+                if self.isStarted && !self.isAsleep && self.trackerConnection == nil {
+                    self.trackerBackoffIndex = 0
+                    self.startAdbDeviceTracker()
+                }
+                if self.isStarted && !self.isAsleep && !self.isConnected && !self.isConnecting && (self.hasActiveDevice || self.canUseWifiTlsLane) {
+                    self.agentBackoffIndex = 0
+                    self.scheduleAgentReconnect()
+                }
             }
         }
     }
@@ -458,7 +470,7 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func scheduleTrackerReconnect() {
-        guard isStarted, !isAsleep else { return }
+        guard isStarted, !isAsleep, !isScrcpyActive else { return }
         if !didKickAdbServer {
             didKickAdbServer = true
             DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -650,37 +662,13 @@ final class TransferEngine: @unchecked Sendable {
         return port
     }
 
-    /// Prefer Homebrew adb (matching Homebrew scrcpy 5.0.1) so app, scrcpy, and Terminal share one daemon.
+    /// Single-daemon binary resolution order matching ScrcpyEnvironment.
     nonisolated static func resolveAdbPath() -> String {
-        var candidates: [String] = []
-        if let envAdb = ProcessInfo.processInfo.environment["ADB"], !envAdb.isEmpty {
-            candidates.append(envAdb)
-        }
-        candidates.append(contentsOf: [
-            "/opt/homebrew/bin/adb",
-            "/usr/local/bin/adb",
-            NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
-            "/Users/\(NSUserName())/Library/Android/sdk/platform-tools/adb",
-        ])
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return path
-        }
-        return "/opt/homebrew/bin/adb"
+        ScrcpyEnvironment.resolveAdbPath() ?? "/opt/homebrew/bin/adb"
     }
 
     nonisolated static func resolveScrcpyPath() -> String {
-        var candidates: [String] = []
-        if let envScrcpy = ProcessInfo.processInfo.environment["SCRCPY"], !envScrcpy.isEmpty {
-            candidates.append(envScrcpy)
-        }
-        candidates.append(contentsOf: [
-            "/opt/homebrew/bin/scrcpy",
-            "/usr/local/bin/scrcpy",
-        ])
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return path
-        }
-        return "/opt/homebrew/bin/scrcpy"
+        ScrcpyEnvironment.resolveScrcpyPath() ?? "/opt/homebrew/bin/scrcpy"
     }
 
     private func runAdb(_ args: [String]) -> String {
@@ -1015,7 +1003,9 @@ final class TransferEngine: @unchecked Sendable {
                 connection?.send(content: frame, completion: .idempotent)
             }
             sendJSON(["type": "sync_notifications"])
-            sendJSON(["type": "ensure_overlays"])
+            if !isScrcpyActive {
+                sendJSON(["type": "ensure_overlays"])
+            }
             let serialSnap = establishedLane == .usbAdb ? activeSerial : activeWifiHost
             onConnectionChanged?(true, serialSnap)
             DispatchQueue.main.async {

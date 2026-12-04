@@ -9,7 +9,7 @@ mkdir -p "$TELEMETRY_DIR"
 NOW_IST="$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S IST')"
 
 find_adb() {
-  for p in "${ADB:-}" "$HOME/Library/Android/sdk/platform-tools/adb" /opt/homebrew/bin/adb /usr/local/bin/adb "$(command -v adb 2>/dev/null || true)"; do
+  for p in "${ADB:-}" /opt/homebrew/bin/adb /usr/local/bin/adb "$HOME/Library/Android/sdk/platform-tools/adb" "$(command -v adb 2>/dev/null || true)"; do
     if [ -n "$p" ] && [ -x "$p" ]; then
       echo "$p"
       return 0
@@ -149,7 +149,8 @@ debt_timers = scan([r'Timer\.scheduledTimer'], ['macos'])
 debt_cgwin = scan([r'CGWindowListCopyWindowInfo'], ['macos'])
 debt_vtdec = scan([r'VTDecompressionSessionDecodeFrame'], ['macos'])
 check_awdl_p2p = scan([r'includePeerToPeer\s*=\s*true'], ['macos'])
-check_burst_mode = scan([r'ADB_BURST_MODE'], ['macos'])
+check_kill_server = scan([r'kill-server'], ['macos'])
+check_hud_legacy = scan([r'CastControlsHUD|CGWindowListCopyWindowInfo'], ['macos/AndroidBridgeMac/Features/ScreenMirrorWindow.swift'])
 check_cmdline_guard = scan([r'estimateServerCmdlineBytes'], ['macos'])
 check_audio_96k = scan([r'--audio-bit-rate=96K'], ['macos'])
 
@@ -165,7 +166,8 @@ print(fmt('Check: EXTRA_IS_SENSITIVE', extra_sensitive))
 print(fmt('Check: ConcealedType', concealed_type))
 print(fmt('Check: includePeerToPeer=true (must be 0)', check_awdl_p2p))
 print(fmt('Check: --audio-bit-rate=96K (must be 0)', check_audio_96k))
-print(fmt('Check: ADB_BURST_MODE in macos/ (must be 0)', check_burst_mode))
+print(fmt('Check: adb kill-server in macos/ (must be 0)', check_kill_server))
+print(fmt('Check: CastControlsHUD/CGWindowList in ScreenMirrorWindow.swift (must be 0)', check_hud_legacy))
 print(fmt('Check: Samsung <215B cmdline guard', check_cmdline_guard))
 print(fmt('Network/IPC listeners (ServerSocket/LocalServerSocket/WebSocketServer/NWListener/NWBrowser/NsdManager)', listeners))
 print(fmt('Plaintext ws:// or http:// literals', plaintext_urls))

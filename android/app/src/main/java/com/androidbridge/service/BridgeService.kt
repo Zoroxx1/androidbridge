@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -97,7 +98,15 @@ class BridgeService : Service() {
     private var lowPowerMode: Boolean = false
 
     @Volatile
+    private var externalCastActive: Boolean = false
+
+    @Volatile
+    private var pendingContactsResyncAfterCast: Boolean = false
+
+    @Volatile
     private var lastTrafficAt: Long = System.currentTimeMillis()
+
+    private var scrcpyDisplayListener: DisplayManager.DisplayListener? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var mdns: MdnsManager
@@ -120,15 +129,24 @@ class BridgeService : Service() {
 
     private val contactsResyncTask = object : Runnable {
         override fun run() {
-            if (connected) {
-                contacts.syncAll()
-                mainHandler.postDelayed(this, CONTACTS_RESYNC_MS)
+            if (!connected) return
+            if (externalCastActive) {
+                // Defer periodic contacts resync until 60s after external scrcpy cast ends.
+                pendingContactsResyncAfterCast = true
+                return
             }
+            contacts.syncAll()
+            mainHandler.postDelayed(this, CONTACTS_RESYNC_MS)
         }
     }
 
     private val idleCheckTask = Runnable {
         val idleMs = System.currentTimeMillis() - lastTrafficAt
+        if (externalCastActive) {
+            // Keep mDNS and radios quiet during active scrcpy cast (no unregister/register churn).
+            armIdleTimer(IDLE_TIMEOUT_MS)
+            return@Runnable
+        }
         if (!lowPowerMode && idleMs >= IDLE_TIMEOUT_MS) {
             enterLowPowerMode()
         } else if (!lowPowerMode) {
@@ -210,12 +228,67 @@ class BridgeService : Service() {
     }
 
     private fun enterLowPowerMode() {
+        if (externalCastActive) return
         lowPowerMode = true
         mdns.unregisterService()
         if (mirror.isRunning()) {
             mirror.pauseForLowPower()
         }
         Log.i(TAG, "entered low-power mode after 60s idle")
+    }
+
+    private fun hasActiveScrcpyDisplay(): Boolean {
+        return try {
+            val dm = getSystemService(DisplayManager::class.java) ?: return false
+            dm.displays.any { d -> d.name?.contains("scrcpy", ignoreCase = true) == true }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun updateExternalCastActive(active: Boolean, source: String) {
+        val prev = externalCastActive
+        externalCastActive = active
+        if (active) {
+            if (mirror.isRunning()) {
+                mirror.stop()
+            }
+            if (!prev) Log.i(TAG, "external cast isolation ENABLED ($source)")
+        } else if (prev) {
+            Log.i(TAG, "external cast isolation RELEASED ($source)")
+            if (pendingContactsResyncAfterCast && connected) {
+                pendingContactsResyncAfterCast = false
+                mainHandler.removeCallbacks(contactsResyncTask)
+                mainHandler.postDelayed(contactsResyncTask, 60_000L)
+            }
+        }
+    }
+
+    private fun registerScrcpyDisplayWatcher() {
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {
+                if (hasActiveScrcpyDisplay()) updateExternalCastActive(true, "display_added:$displayId")
+            }
+            override fun onDisplayRemoved(displayId: Int) {
+                if (!hasActiveScrcpyDisplay()) updateExternalCastActive(false, "display_removed:$displayId")
+            }
+            override fun onDisplayChanged(displayId: Int) {
+                // No-op on VRR refresh changes
+            }
+        }
+        scrcpyDisplayListener = listener
+        dm.registerDisplayListener(listener, mainHandler)
+        if (hasActiveScrcpyDisplay()) updateExternalCastActive(true, "initial_display_scan")
+    }
+
+    private fun unregisterScrcpyDisplayWatcher() {
+        val listener = scrcpyDisplayListener ?: return
+        scrcpyDisplayListener = null
+        try {
+            getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener)
+        } catch (_: Throwable) {
+        }
     }
 
     fun syncClipboardIfNeeded() {
@@ -313,6 +386,7 @@ class BridgeService : Service() {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(mirrorActionReceiver, mirrorFilter)
         }
+        registerScrcpyDisplayWatcher()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -344,6 +418,7 @@ class BridgeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        unregisterScrcpyDisplayWatcher()
         mainHandler.removeCallbacks(contactsResyncTask)
         mainHandler.removeCallbacks(idleCheckTask)
         try {
@@ -390,6 +465,9 @@ class BridgeService : Service() {
         connected = false
         statusDetail = "Searching..."
         mainHandler.removeCallbacks(contactsResyncTask)
+        if (!hasActiveScrcpyDisplay()) {
+            externalCastActive = false
+        }
         notifyStatus()
         statusListener?.onStatusChanged(false, statusDetail)
     }
@@ -515,6 +593,12 @@ class BridgeService : Service() {
                 val name = Packet.string(json, "feature")
                 val enabled = json.get("enabled")?.takeIf { !it.isJsonNull }?.asBoolean ?: true
                 applyRemoteFeatureToggle(name, enabled)
+            }
+
+            Packet.CAST_STATE -> {
+                val active = json.get("active")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                val dex = json.get("dex")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                updateExternalCastActive(active, "ws_cast_state:dex=$dex")
             }
         }
     }

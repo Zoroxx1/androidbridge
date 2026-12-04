@@ -91,6 +91,21 @@ final class DragBridgeController: NSObject {
         }
     }
 
+    private var suspendedForDexCast: Bool = false
+
+    /// Suspends the CGEventTap and cancels any in-flight drag while Samsung DeX is active
+    /// so scrcpy gets native right-click and zero input-tap interference.
+    func setDexCastActive(_ active: Bool) {
+        suspendedForDexCast = active
+        if active {
+            cancelActiveDrag()
+            setEventTapEnabled(false)
+        } else if isEnabled && isActiveCast {
+            ensureEventTap()
+            setEventTapEnabled(true)
+        }
+    }
+
     var deadZonePx: Double {
         get {
             let v = UserDefaults.standard.double(forKey: "drag_dead_zone_px")
@@ -249,9 +264,9 @@ final class DragBridgeController: NSObject {
         displayHeight: Int
     ) {
         guard isEnabled else { return }
+        guard !suspendedForDexCast else { return }
         if !isActiveCast || currentVideoRect.width <= 1 {
             ScreenMirrorWindow.shared.adoptExistingScrcpyIfNeeded()
-            CastControlsHUD.shared.forceSyncNow()
         }
         phoneDragActive = true
         activeDragId = dragId
@@ -532,11 +547,15 @@ final class DragBridgeController: NSObject {
     }
 
     @objc private func menuPickFileFromPhone() {
-        CastControlsHUD.shared.triggerPickFileFromPhone()
+        TransferEngine.shared.requestPickFileOnPhone(displayId: isDexMode ? 2 : 0)
     }
 
     @objc private func menuSendBack() {
-        CastControlsHUD.shared.triggerBackKey()
+        guard !serial.isEmpty, let adbPath = ScrcpyEnvironment.resolveAdbPath() else { return }
+        let targetSerial = serial
+        Task.detached(priority: .userInitiated) {
+            _ = ScrcpyEnvironment.runAdb(adbPath: adbPath, args: ["-s", targetSerial, "shell", "input", "keyevent", "4"])
+        }
     }
 
     func handleResolvedFilesSend(found: Bool, items: [AgentFileItem], reason: String) {

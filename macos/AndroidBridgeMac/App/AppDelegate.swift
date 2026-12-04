@@ -220,6 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ScreenMirrorWindow.shared.stopCast(synchronousTeardown: true)
         unregisterGlobalHotKey()
         Self.cleanupPrivateCaches()
         ClipboardSync.shared.stop()

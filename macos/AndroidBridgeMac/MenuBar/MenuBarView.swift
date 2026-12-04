@@ -17,6 +17,7 @@ struct MenuBarView: View {
     @ObservedObject private var handoff = HandoffState.shared
     @ObservedObject private var battery = BatteryStore.shared
     @ObservedObject private var notifStore = NotificationHandler.shared
+    @ObservedObject private var mirror = ScreenMirrorWindow.shared
 
     @AppStorage("sms") private var sms = true
     @AppStorage("calls") private var calls = true
@@ -34,6 +35,10 @@ struct MenuBarView: View {
             }
 
             headerSection
+
+            if mirror.isCasting {
+                activeCastBanner
+            }
 
             if !connection.isPaired {
                 pairingField
@@ -236,6 +241,41 @@ struct MenuBarView: View {
             return "\(connection.lastActivityText) · \(timeStr)"
         }
         return isConnected ? "Connected on local network" : "Looking for paired device..."
+    }
+
+    // ------------------------------------------------------------ ACTIVE CAST BANNER
+
+    private var activeCastBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: mirror.activeDexMode ? "desktopcomputer" : "iphone")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.0, green: 0.537, blue: 0.482))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(mirror.activeDexMode ? "Samsung DeX Active" : "Screen Mirror Active")
+                        .font(.system(size: 12, weight: .semibold))
+                    if !mirror.activeTransportLabel.isEmpty {
+                        Text(mirror.activeTransportLabel)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button(mirror.activeDexMode ? "Stop DeX" : "Stop Mirror") {
+                    mirror.stopCast()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+            if mirror.dualRadioWarning {
+                Label("Phone Wi-Fi + Hotspot both on — resilient 150 ms buffer active", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(8)
+        .abLiquidGlass(cornerRadius: 8)
     }
 
     // ------------------------------------------------------------ PAIRING

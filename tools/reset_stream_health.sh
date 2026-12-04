@@ -7,9 +7,9 @@ set -euo pipefail
 ADB_BIN=""
 for candidate in \
   "${ADB:-}" \
-  "$HOME/Library/Android/sdk/platform-tools/adb" \
   "/opt/homebrew/bin/adb" \
-  "/usr/local/bin/adb"; do
+  "/usr/local/bin/adb" \
+  "$HOME/Library/Android/sdk/platform-tools/adb"; do
   if [ -n "$candidate" ] && [ -x "$candidate" ]; then
     ADB_BIN="$candidate"
     break
@@ -22,6 +22,13 @@ if [ -z "$ADB_BIN" ]; then
 fi
 
 export ADB="$ADB_BIN"
+export ADB_BURST_MODE=1
+export ADB_MDNS=1
+export ADB_MDNS_OPENSCREEN=0
+
+launchctl setenv ADB_BURST_MODE 1 2>/dev/null || true
+launchctl setenv ADB_MDNS 1 2>/dev/null || true
+launchctl setenv ADB_MDNS_OPENSCREEN 0 2>/dev/null || true
 
 echo "[reset_stream_health] Using canonical adb: $ADB_BIN"
 pkill -x scrcpy 2>/dev/null || true

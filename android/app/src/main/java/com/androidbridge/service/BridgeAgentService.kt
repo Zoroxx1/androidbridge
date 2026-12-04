@@ -406,6 +406,9 @@ class BridgeAgentService : Service() {
         val activeIds = mutableSetOf<Int>()
         for (display in discoverCandidateDisplays(dm)) {
             val id = display.displayId
+            // Never attach DragOverlayHost to DeX or scrcpy virtual displays:
+            // prevents touch/overlay collisions and SurfaceFlinger churn during Mirror/DeX.
+            if (id != Display.DEFAULT_DISPLAY) continue
             activeIds.add(id)
             val existing = overlayHosts[id]
             if (existing != null && !existing.isAttached()) {
