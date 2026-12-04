@@ -1444,20 +1444,107 @@ class BridgeAgentService : Service() {
 
         private fun resolveLabelsToLocalFile(labels: List<String>): File? {
             if (labels.isEmpty()) return null
-            val ignored = setOf("back", "search", "more options", "all", "today", "yesterday", "this week", "recent files", "cancel", "navigate up")
+            val ignored = setOf(
+                "back", "search", "more options", "all", "today", "yesterday", "this week",
+                "recent files", "cancel", "navigate up", "selected", "not selected",
+                "checked", "unchecked", "checkbox", "select all", "internal storage", "sd card",
+                "downloads", "documents", "images", "videos", "audio", "my files",
+            )
             val extRegex = Regex(".*\\.[A-Za-z0-9]{2,5}$")
-            val candidates = labels
-                .map { it.trim() }
-                .filter { it.length >= 3 && !ignored.contains(it.lowercase()) }
+            val sizeOrCountRegex = Regex(
+                "^(\\d+(?:[.,]\\d+)?\\s*(?:b|kb|mb|gb|tb|bytes|item|items|file|files|folder|folders)|\\d{1,2}:\\d{2}\\s*(?:am|pm)?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\\s+\\d{1,2}(?:,?\\s*\\d{2,4})?)$",
+                RegexOption.IGNORE_CASE,
+            )
+
+            // Expand Samsung One UI composite accessibility labels like "FolderName, 3 items, Selected"
+            // into their leading clean filename/folder segment while dropping metadata noise.
+            val rawExpanded = LinkedHashSet<String>()
+            for (raw in labels) {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) continue
+                rawExpanded.add(trimmed)
+                if (trimmed.contains(",")) {
+                    val firstSeg = trimmed.substringBefore(",").trim()
+                    if (firstSeg.isNotEmpty()) rawExpanded.add(firstSeg)
+                }
+            }
+
+            val candidates = rawExpanded
+                .filter { s ->
+                    val lower = s.lowercase()
+                    s.length >= 2 && !ignored.contains(lower) && !sizeOrCountRegex.matches(s)
+                }
                 .sortedByDescending { label ->
                     when {
-                        extRegex.matches(label) && !label.contains("...") && !label.contains("…") -> 3
-                        extRegex.matches(label) -> 2
+                        extRegex.matches(label) && !label.contains("...") && !label.contains("…") -> 4
+                        extRegex.matches(label) -> 3
+                        !label.contains(",") && !label.contains("...") && !label.contains("…") -> 2
                         label.contains("...") || label.contains("…") -> 1
                         else -> 0
                     }
                 }
+            if (candidates.isEmpty()) return null
 
+            // Fast path 1: Direct filesystem lookup in common user directories (up to depth 3)
+            // — catches folders (which MediaStore often omits) and files in ~5-15ms.
+            val primary = Environment.getExternalStorageDirectory()
+            if (primary != null && primary.exists()) {
+                val searchRoots = listOf(
+                    File(primary, "Download"),
+                    File(primary, "Documents"),
+                    File(primary, "DCIM/Camera"),
+                    File(primary, "DCIM/Screenshots"),
+                    File(primary, "Pictures/Screenshots"),
+                    File(primary, "Pictures"),
+                    File(primary, "Movies"),
+                    primary,
+                ).filter { it.exists() && it.isDirectory }
+
+                fun findInDir(rootDir: File, normalized: String, maxDepth: Int): File? {
+                    val isTruncated = normalized.contains("...")
+                    val prefix = if (isTruncated) normalized.substringBefore("...").trim().lowercase() else ""
+                    val suffix = if (isTruncated) normalized.substringAfterLast("...").trim().lowercase() else ""
+                    val exactLower = normalized.lowercase()
+                    var best: File? = null
+                    fun walk(dir: File, depth: Int) {
+                        val children = dir.listFiles() ?: return
+                        for (f in children) {
+                            val n = f.name
+                            if (n.startsWith(".") || n == "Android") continue
+                            val nl = n.lowercase()
+                            val matched = if (isTruncated) {
+                                prefix.length + suffix.length >= 3 && nl.startsWith(prefix) && nl.endsWith(suffix)
+                            } else {
+                                nl == exactLower
+                            }
+                            if (matched) {
+                                if (best == null || f.lastModified() > best!!.lastModified()) {
+                                    best = f
+                                }
+                            }
+                            if (depth < maxDepth && f.isDirectory) {
+                                walk(f, depth + 1)
+                            }
+                        }
+                    }
+                    walk(rootDir, 0)
+                    return best
+                }
+
+                for (raw in candidates) {
+                    val normalized = raw.replace("…", "...")
+                    for (dir in searchRoots) {
+                        val depth = if (dir == primary) 1 else 2
+                        val match = findInDir(dir, normalized, depth)
+                        if (match != null) {
+                            val safe = resolveSafePath(match.canonicalPath)
+                            if (safe != null && safe.exists()) return safe
+                        }
+                    }
+                }
+            }
+
+            // Fast path 2: MediaStore query for files/folders in deeper custom storage paths.
             val filesUri = MediaStore.Files.getContentUri("external")
             val proj = arrayOf(MediaStore.Files.FileColumns.DATA, MediaStore.Files.FileColumns.DISPLAY_NAME)
 
@@ -1490,43 +1577,6 @@ class BridgeAgentService : Service() {
                 }
             }
 
-            // Fallback: check common user directories directly (catches non-indexed files/folders).
-            val primary = Environment.getExternalStorageDirectory() ?: return null
-            val searchDirs = listOf(
-                File(primary, "Download"),
-                File(primary, "DCIM/Camera"),
-                File(primary, "DCIM/Screenshots"),
-                File(primary, "Pictures/Screenshots"),
-                File(primary, "Pictures"),
-                File(primary, "Documents"),
-                File(primary, "Movies"),
-                primary,
-            ).filter { it.exists() && it.isDirectory }
-
-            for (raw in candidates) {
-                val normalized = raw.replace("…", "...")
-                val isTruncated = normalized.contains("...")
-                val prefix = if (isTruncated) normalized.substringBefore("...").trim().lowercase() else ""
-                val suffix = if (isTruncated) normalized.substringAfterLast("...").trim().lowercase() else ""
-                val exactLower = normalized.lowercase()
-                for (dir in searchDirs) {
-                    val match = dir.listFiles()
-                        ?.filter { f ->
-                            val n = f.name
-                            !n.startsWith(".") && if (isTruncated) {
-                                val nl = n.lowercase()
-                                nl.startsWith(prefix) && nl.endsWith(suffix)
-                            } else {
-                                n.lowercase() == exactLower
-                            }
-                        }
-                        ?.maxByOrNull { it.lastModified() }
-                    if (match != null) {
-                        val safe = resolveSafePath(match.canonicalPath)
-                        if (safe != null && safe.exists()) return safe
-                    }
-                }
-            }
             return null
         }
 

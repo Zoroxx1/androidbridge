@@ -122,7 +122,8 @@ final class TransferEngine: @unchecked Sendable {
                 self.reconnectWorkItem?.cancel()
                 self.reconnectWorkItem = nil
                 // If TransferEngine is multiplexed over a wireless ADB forward, release it during
-                // scrcpy so video/audio get 100% exclusive use of the wireless adbd socket.
+                // scrcpy so video/audio get 100% exclusive use of the wireless adbd socket, and
+                // immediately switch to direct :7789 Wi-Fi TLS so Send-File / DragChip stays instant.
                 let isWireless = self.activeSerial.contains(":") || self.activeSerial.contains("_adb-tls")
                 if isWireless && self.activeLaneCandidate == .usbAdb {
                     let old = self.connection
@@ -132,6 +133,11 @@ final class TransferEngine: @unchecked Sendable {
                     self.isConnecting = false
                     self.isAuthenticated = false
                     self.cleanupActiveForward()
+                    self.seedWifiHostFromSerialIfNeeded()
+                    _ = self.tryOpenWifiTlsLane()
+                } else if isWireless && !self.isConnected && !self.isConnecting {
+                    self.seedWifiHostFromSerialIfNeeded()
+                    _ = self.tryOpenWifiTlsLane()
                 }
             } else {
                 if self.isStarted && !self.isAsleep && self.trackerConnection == nil {
@@ -543,7 +549,14 @@ final class TransferEngine: @unchecked Sendable {
         }
     }
 
+    private func seedWifiHostFromSerialIfNeeded() {
+        if wifiAgentHosts.isEmpty, let ip = activeWirelessHostIPv4() {
+            wifiAgentHosts = [ip]
+        }
+    }
+
     private func tryOpenWifiTlsLane() -> Bool {
+        seedWifiHostFromSerialIfNeeded()
         guard canUseWifiTlsLane else { return false }
         let host = wifiAgentHosts[wifiHostTryIndex % wifiAgentHosts.count]
         wifiHostTryIndex += 1
@@ -1482,6 +1495,12 @@ final class TransferEngine: @unchecked Sendable {
             }
             let typeName = isDir ? "fetch_dir" : "fetch"
             NSLog("AndroidBridge/TransferEngine: starting \(typeName) #\(id) -> \(destinationURL.lastPathComponent)")
+            self.ioQueue.async {
+                if !self.isConnected && !self.isConnecting {
+                    self.seedWifiHostFromSerialIfNeeded()
+                    self.ensureConnected()
+                }
+            }
             self.sendJSON([
                 "type": typeName,
                 "id": id,
@@ -1747,6 +1766,12 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     func resolveFileAtPoint(normX: Double, normY: Double, dexMode: Bool, action: String) {
+        ioQueue.async {
+            if !self.isConnected && !self.isConnecting {
+                self.seedWifiHostFromSerialIfNeeded()
+                self.ensureConnected()
+            }
+        }
         sendJSON([
             "type": "resolve_file_at_point",
             "normX": normX,
