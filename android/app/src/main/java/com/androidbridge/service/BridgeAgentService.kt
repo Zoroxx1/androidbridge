@@ -1380,17 +1380,22 @@ class BridgeAgentService : Service() {
                     val action = json.get("action")?.asString ?: "send"
 
                     val resolvedFiles = LinkedHashMap<String, File>()
+                    var checkedCount = 0
                     if (action == "send") {
                         val checkedGroups = BridgeAccessibilityService.findCheckedItemLabelGroups(dexMode)
-                        for (group in checkedGroups) {
-                            val f = resolveLabelsToLocalFile(group)
-                            if (f != null && f.exists()) {
+                        checkedCount = checkedGroups.size
+                        if (checkedGroups.isNotEmpty()) {
+                            for (f in resolveLabelGroupsBatch(checkedGroups)) {
                                 resolvedFiles[f.canonicalPath] = f
                             }
                         }
                     }
 
-                    val labels = BridgeAccessibilityService.findFileLabelsAtPoint(normX, normY, dexMode)
+                    val labels = if (resolvedFiles.isEmpty() || action != "send") {
+                        BridgeAccessibilityService.findFileLabelsAtPoint(normX, normY, dexMode)
+                    } else {
+                        emptyList()
+                    }
                     if (resolvedFiles.isEmpty()) {
                         val single = resolveLabelsToLocalFile(labels)
                         if (single != null && single.exists()) {
@@ -1398,7 +1403,7 @@ class BridgeAgentService : Service() {
                         }
                     }
                     val elapsedMs = SystemClock.elapsedRealtime() - t0
-                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action resolved=${resolvedFiles.size} in ${elapsedMs}ms labels=$labels")
+                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action checkedGroups=$checkedCount resolved=${resolvedFiles.size} in ${elapsedMs}ms labels=$labels")
 
                     val fileList = resolvedFiles.values.toList()
                     if (fileList.isNotEmpty()) {
@@ -1442,6 +1447,102 @@ class BridgeAgentService : Service() {
                     }
                 }
             }
+        }
+
+        /**
+         * Resolves multiple selected tile label groups in ONE batched MediaStore.Files IN(...) query (~5ms total)
+         * and falls back to resolveLabelsToLocalFile() only for unmatched items (e.g. non-indexed folders or truncated names).
+         */
+        private fun resolveLabelGroupsBatch(groups: List<List<String>>): List<File> {
+            if (groups.isEmpty()) return emptyList()
+            val ignored = setOf(
+                "back", "search", "more options", "all", "today", "yesterday", "this week",
+                "recent files", "cancel", "navigate up", "selected", "not selected",
+                "checked", "unchecked", "checkbox", "select all", "internal storage", "sd card",
+                "downloads", "documents", "images", "videos", "audio", "my files",
+                "document", "image", "video", "folder", "file",
+            )
+            val sizeOrCountRegex = Regex(
+                "^(\\d+(?:[.,]\\d+)?\\s*(?:b|kb|mb|gb|tb|bytes|item|items|file|files|folder|folders)|\\d{1,2}:\\d{2}\\s*(?:am|pm)?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\\s+\\d{1,2}(?:,?\\s*\\d{2,4})?)$",
+                RegexOption.IGNORE_CASE,
+            )
+
+            val perGroupClean = groups.map { group ->
+                val out = LinkedHashSet<String>()
+                for (raw in group) {
+                    val t = raw.trim()
+                    if (t.isEmpty()) continue
+                    if (t.contains(",")) {
+                        val first = t.substringBefore(",").trim()
+                        if (first.length >= 2 && !ignored.contains(first.lowercase()) && !sizeOrCountRegex.matches(first)) {
+                            out.add(first)
+                        }
+                    }
+                    if (t.length >= 2 && !ignored.contains(t.lowercase()) && !sizeOrCountRegex.matches(t)) {
+                        out.add(t)
+                    }
+                }
+                out.toList()
+            }
+
+            val exactNames = LinkedHashSet<String>()
+            for (cands in perGroupClean) {
+                for (c in cands) {
+                    if (!c.contains("...") && !c.contains("…")) exactNames.add(c)
+                }
+            }
+
+            val byName = HashMap<String, File>()
+            if (exactNames.isNotEmpty()) {
+                val filesUri = MediaStore.Files.getContentUri("external")
+                val proj = arrayOf(MediaStore.Files.FileColumns.DATA, MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val nameList = exactNames.toList()
+                // Chunk to stay well under SQLite's 999 bind parameter limit.
+                for (chunk in nameList.chunked(200)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    val sel = "${MediaStore.Files.FileColumns.DISPLAY_NAME} IN ($placeholders)"
+                    try {
+                        contentResolver.query(
+                            filesUri,
+                            proj,
+                            sel,
+                            chunk.toTypedArray(),
+                            "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC",
+                        )?.use { cursor ->
+                            while (cursor.moveToNext()) {
+                                val dataPath = cursor.getString(0) ?: continue
+                                val dispName = cursor.getString(1) ?: continue
+                                val key = dispName.lowercase()
+                                if (!byName.containsKey(key)) {
+                                    val safe = resolveSafePath(dataPath)
+                                    if (safe != null && safe.exists()) byName[key] = safe
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            val results = LinkedHashMap<String, File>()
+            for (idx in groups.indices) {
+                val cands = perGroupClean[idx]
+                var matched: File? = null
+                for (c in cands) {
+                    val hit = byName[c.lowercase()]
+                    if (hit != null) {
+                        matched = hit
+                        break
+                    }
+                }
+                if (matched == null) {
+                    matched = resolveLabelsToLocalFile(groups[idx])
+                }
+                if (matched != null && matched.exists()) {
+                    results[matched.canonicalPath] = matched
+                }
+            }
+            return results.values.toList()
         }
 
         private fun resolveLabelsToLocalFile(labels: List<String>): File? {

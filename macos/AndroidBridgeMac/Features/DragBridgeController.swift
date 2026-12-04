@@ -554,76 +554,19 @@ final class DragBridgeController: NSObject {
         ScreenMirrorWindow.shared.sendAndroidKeyEvent(4)
     }
 
+    /// Instant zero-download handoff: pops DragReadyChip immediately with lazy NSFilePromiseProvider
+    /// items so bytes only stream over Wi-Fi/USB in the background when the user actually drops them.
     func handleResolvedFilesSend(found: Bool, items: [AgentFileItem], reason: String) {
         guard found, !items.isEmpty else {
             ConnectionManager.shared.recordActivity(reason.isEmpty ? "No file detected under cursor" : reason)
             return
         }
-        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
-        let targetDir = downloadsDir.appendingPathComponent("AndroidBridge", isDirectory: true)
-        try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-
-        final class ResultsBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var urls: [URL] = []
-            private var firstErr: Error?
-            func add(_ u: URL) { lock.lock(); urls.append(u); lock.unlock() }
-            func setErr(_ e: Error) { lock.lock(); if firstErr == nil { firstErr = e }; lock.unlock() }
-            func snapshot() -> ([URL], Error?) { lock.lock(); defer { lock.unlock() }; return (urls, firstErr) }
-        }
-        let box = ResultsBox()
-        let group = DispatchGroup()
         let popPoint = lastContextScreenPoint == .zero ? NSEvent.mouseLocation : lastContextScreenPoint
-        var reservedPaths = Set<String>()
-
-        for item in items {
-            let safeName = Self.sanitizedLeafName(item.name)
-            var dest = targetDir.appendingPathComponent(safeName)
-            if FileManager.default.fileExists(atPath: dest.path) || reservedPaths.contains(dest.path) {
-                let ns = safeName as NSString
-                let stem = ns.deletingPathExtension
-                let ext = ns.pathExtension
-                for n in 2...999 {
-                    let candidate = targetDir.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
-                    if !FileManager.default.fileExists(atPath: candidate.path) && !reservedPaths.contains(candidate.path) {
-                        dest = candidate
-                        break
-                    }
-                }
-            }
-            reservedPaths.insert(dest.path)
-            let finalDest = dest
-            group.enter()
-            TransferEngine.shared.fetch(
-                source: .path(item.path),
-                isDir: item.isDir,
-                expectedSize: item.size,
-                to: finalDest
-            ) { err in
-                if let err {
-                    box.setErr(err)
-                } else {
-                    box.add(finalDest)
-                }
-                group.leave()
-            }
-        }
-
-        group.notify(queue: .main) {
-            let (downloaded, firstErr) = box.snapshot()
-            Task { @MainActor in
-                if !downloaded.isEmpty {
-                    let msg = downloaded.count == 1
-                        ? "Received \(downloaded[0].lastPathComponent)"
-                        : "Received \(downloaded.count) files"
-                    ConnectionManager.shared.recordActivity(msg)
-                    DragReadyChip.shared.showLocalFiles(downloaded, near: popPoint)
-                } else if let firstErr {
-                    ConnectionManager.shared.recordActivity("Direct send failed: \(firstErr.localizedDescription)")
-                }
-            }
-        }
+        let msg = items.count == 1
+            ? "Ready to drag: \(items[0].name)"
+            : "Ready to drag: \(items.count) items"
+        ConnectionManager.shared.recordActivity(msg)
+        DragReadyChip.shared.showFileItems(items, near: popPoint)
     }
 
     func handleLocateFileResult(found: Bool, path: String, parentDir: String, reason: String) {
@@ -1684,6 +1627,13 @@ final class DragReadyChip: NSObject {
         scheduleDismiss(seconds: 30.0)
     }
 
+    func showFileItems(_ items: [AgentFileItem], near point: NSPoint) {
+        guard !items.isEmpty else { return }
+        ensurePanel(near: point)
+        chipView?.configureFileItems(items)
+        scheduleDismiss(seconds: 45.0)
+    }
+
     func showDragItems(
         dragId: String,
         items: [AgentDragItem],
@@ -1743,6 +1693,7 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
     var onDismiss: (() -> Void)?
 
     private var localURLs: [URL] = []
+    private var fileItems: [AgentFileItem] = []
     private var dragId: String?
     private var dragItems: [AgentDragItem] = []
     private var preStagedLookup: (@Sendable (String) -> URL?)?
@@ -1821,6 +1772,7 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
 
     func configureLocalFiles(_ urls: [URL]) {
         localURLs = urls
+        fileItems = []
         dragId = nil
         dragItems = []
         titleLabel.stringValue = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) files ready"
@@ -1831,8 +1783,23 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
         }
     }
 
+    func configureFileItems(_ items: [AgentFileItem]) {
+        localURLs = []
+        fileItems = items
+        dragId = nil
+        dragItems = []
+        titleLabel.stringValue = items.count == 1 ? items[0].name : "\(items.count) items ready"
+        subtitleLabel.stringValue = "Drag anywhere on Mac (streams on drop)"
+        copyBtn.isHidden = true
+        if let first = items.first {
+            let uti = first.isDir ? UTType.folder : (UTType(mimeType: first.mime) ?? UTType(filenameExtension: (first.name as NSString).pathExtension) ?? .data)
+            iconView.image = NSWorkspace.shared.icon(for: uti)
+        }
+    }
+
     func configureDragItems(dragId: String, items: [AgentDragItem], preStagedLookup: @escaping @Sendable (String) -> URL?) {
         self.localURLs = []
+        self.fileItems = []
         self.dragId = dragId
         self.dragItems = items
         self.preStagedLookup = preStagedLookup
@@ -1851,6 +1818,23 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
             for url in localURLs {
                 let d = NSDraggingItem(pasteboardWriter: url as NSURL)
                 let icon = NSWorkspace.shared.icon(forFile: url.path)
+                icon.size = NSSize(width: 40, height: 40)
+                d.setDraggingFrame(NSRect(x: 0, y: 0, width: 40, height: 40), contents: icon)
+                out.append(d)
+            }
+        } else if !fileItems.isEmpty {
+            let del = AgentPromiseDelegate()
+            activeDelegate = del
+            for item in fileItems {
+                let uti: String = item.isDir
+                    ? UTType.folder.identifier
+                    : (UTType(mimeType: item.mime)?.identifier
+                        ?? UTType(filenameExtension: (item.name as NSString).pathExtension)?.identifier
+                        ?? UTType.data.identifier)
+                let prov = NSFilePromiseProvider(fileType: uti, delegate: del)
+                prov.userInfo = item
+                let d = NSDraggingItem(pasteboardWriter: prov)
+                let icon = NSWorkspace.shared.icon(for: UTType(uti) ?? .data)
                 icon.size = NSSize(width: 40, height: 40)
                 d.setDraggingFrame(NSRect(x: 0, y: 0, width: 40, height: 40), contents: icon)
                 out.append(d)

@@ -522,15 +522,28 @@ class BridgeAccessibilityService : AccessibilityService() {
             }
         }
 
+        fun isNodeMarkedSelected(node: AccessibilityNodeInfo): Boolean {
+            if (node.isChecked || node.isSelected) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sd = node.stateDescription?.toString()?.trim()?.lowercase().orEmpty()
+                if (sd == "checked" || sd == "selected" || sd == "on") return true
+            }
+            val cd = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            if (cd == "selected" || cd == "checked" || cd.endsWith(", selected") || cd.endsWith(", checked")) {
+                return true
+            }
+            return false
+        }
+
         fun walk(node: AccessibilityNodeInfo) {
             if (node.isPassword) return
-            val isMarked = (node.isCheckable && node.isChecked) || node.isSelected
+            val isMarked = isNodeMarkedSelected(node)
             if (isMarked) {
-                // Walk up 1-3 levels to find the enclosing file tile/row container.
+                // Walk up 1-5 levels to find the enclosing file tile/row container.
                 var container: AccessibilityNodeInfo? = node
                 var bestTile: AccessibilityNodeInfo = node
                 var hops = 0
-                while (hops < 3) {
+                while (hops < 5) {
                     val parent = container?.parent ?: break
                     val pr = Rect()
                     parent.getBoundsInScreen(pr)
