@@ -460,6 +460,8 @@ class BridgeAgentService : Service() {
         val dm = getSystemService(DisplayManager::class.java) ?: return
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                if (BridgeService.instance?.isExternalCastActive() == true) return
                 knownDynamicDisplayIds.add(displayId)
                 Log.i(TAG, "DisplayListener.onDisplayAdded displayId=$displayId")
                 ensureDragOverlaysWithRetries()
@@ -471,8 +473,10 @@ class BridgeAgentService : Service() {
                 }
             }
             override fun onDisplayChanged(displayId: Int) {
-                // RC-JITTER-4: Ignore routine Samsung LTPO VRR refresh-rate/brightness steps
-                // when overlays are disabled or this display already has an attached host.
+                // RC-JITTER-4: Ignore virtual displays, active external casts, and routine Samsung LTPO VRR
+                // refresh-rate/brightness steps when overlays are disabled or this display already has an attached host.
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                if (BridgeService.instance?.isExternalCastActive() == true) return
                 if (!shouldAttachOverlays()) return
                 if (overlayHosts[displayId]?.isAttached() == true) return
                 knownDynamicDisplayIds.add(displayId)
@@ -1296,10 +1300,12 @@ class BridgeAgentService : Service() {
                 clients.add(this)
                 reconcileDragOverlays()
                 sendJson(JsonObject().apply { addProperty("type", "auth_ok") })
-                com.androidbridge.features.NotificationHandler.ensureBoundAndSync(
-                    this@BridgeAgentService,
-                    initialSync = true,
-                )
+                if (BridgeService.instance?.isExternalCastActive() != true) {
+                    com.androidbridge.features.NotificationHandler.ensureBoundAndSync(
+                        this@BridgeAgentService,
+                        initialSync = true,
+                    )
+                }
                 BatteryHandler.readCurrent(this@BridgeAgentService)?.let { snap ->
                     lastBatterySnap = snap
                     sendJson(
