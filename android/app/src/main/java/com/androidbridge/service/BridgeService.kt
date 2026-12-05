@@ -101,12 +101,27 @@ class BridgeService : Service() {
     private var externalCastActive: Boolean = false
 
     @Volatile
+    private var wsCastStateActive: Boolean = false
+
+    @Volatile
     private var pendingContactsResyncAfterCast: Boolean = false
+
+    @Volatile
+    private var pendingLinkSyncAfterCast: Boolean = false
+
+    private val castStateLock = Any()
 
     @Volatile
     private var lastTrafficAt: Long = System.currentTimeMillis()
 
     private var scrcpyDisplayListener: DisplayManager.DisplayListener? = null
+
+    private val castWsDisconnectGraceTask = Runnable {
+        wsCastStateActive = false
+        if (!hasActiveScrcpyDisplay()) {
+            updateExternalCastActive(false, "ws_disconnect_grace_expired")
+        }
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var mdns: MdnsManager
@@ -177,6 +192,7 @@ class BridgeService : Service() {
     }
 
     fun isConnected(): Boolean = connected
+    fun isExternalCastActive(): Boolean = externalCastActive
     fun statusText(): String = statusDetail
     fun isScreenMirrorRunning(): Boolean = mirror.isRunning()
     fun isWebcamRunning(): Boolean = webcam.isRunning()
@@ -240,26 +256,49 @@ class BridgeService : Service() {
     private fun hasActiveScrcpyDisplay(): Boolean {
         return try {
             val dm = getSystemService(DisplayManager::class.java) ?: return false
-            dm.displays.any { d -> d.name?.contains("scrcpy", ignoreCase = true) == true }
+            if (dm.displays.any { d -> d.name?.contains("scrcpy", ignoreCase = true) == true }) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val allDisplays = dm.getDisplays("android.hardware.display.category.ALL_INCLUDING_DISABLED")
+                if (allDisplays?.any { d -> d.name?.contains("scrcpy", ignoreCase = true) == true } == true) {
+                    return true
+                }
+            }
+            false
         } catch (_: Throwable) {
             false
         }
     }
 
     private fun updateExternalCastActive(active: Boolean, source: String) {
-        val prev = externalCastActive
-        externalCastActive = active
+        val prev: Boolean
+        synchronized(castStateLock) {
+            prev = externalCastActive
+            externalCastActive = active
+        }
         if (active) {
             if (mirror.isRunning()) {
                 mirror.stop()
             }
-            if (!prev) Log.i(TAG, "external cast isolation ENABLED ($source)")
+            if (!prev) {
+                webRtc.stop()
+                Log.i(TAG, "external cast isolation ENABLED ($source)")
+            }
         } else if (prev) {
             Log.i(TAG, "external cast isolation RELEASED ($source)")
-            if (pendingContactsResyncAfterCast && connected) {
-                pendingContactsResyncAfterCast = false
-                mainHandler.removeCallbacks(contactsResyncTask)
-                mainHandler.postDelayed(contactsResyncTask, 60_000L)
+            if (connected) {
+                webRtc.start()
+                if (pendingLinkSyncAfterCast) {
+                    pendingLinkSyncAfterCast = false
+                    NotificationHandler.ensureBoundAndSync(this, initialSync = true)
+                    if (feature(Feature.SMS)) sms.loadHistory()
+                }
+                if (pendingContactsResyncAfterCast) {
+                    pendingContactsResyncAfterCast = false
+                    mainHandler.removeCallbacks(contactsResyncTask)
+                    mainHandler.postDelayed(contactsResyncTask, 60_000L)
+                }
             }
         }
     }
@@ -271,7 +310,9 @@ class BridgeService : Service() {
                 if (hasActiveScrcpyDisplay()) updateExternalCastActive(true, "display_added:$displayId")
             }
             override fun onDisplayRemoved(displayId: Int) {
-                if (!hasActiveScrcpyDisplay()) updateExternalCastActive(false, "display_removed:$displayId")
+                if (!hasActiveScrcpyDisplay() && !wsCastStateActive) {
+                    updateExternalCastActive(false, "display_removed:$displayId")
+                }
             }
             override fun onDisplayChanged(displayId: Int) {
                 // No-op on VRR refresh changes
@@ -319,7 +360,11 @@ class BridgeService : Service() {
             onLinkUp = { description -> onLinkUp(description) },
             onLinkDown = { onLinkDown() },
             onPaired = {
-                contacts.syncAll()
+                if (externalCastActive) {
+                    pendingContactsResyncAfterCast = true
+                } else {
+                    contacts.syncAll()
+                }
                 notifyStatus()
             },
         )
@@ -419,6 +464,7 @@ class BridgeService : Service() {
 
     override fun onDestroy() {
         unregisterScrcpyDisplayWatcher()
+        mainHandler.removeCallbacks(castWsDisconnectGraceTask)
         mainHandler.removeCallbacks(contactsResyncTask)
         mainHandler.removeCallbacks(idleCheckTask)
         try {
@@ -449,24 +495,34 @@ class BridgeService : Service() {
     private fun onLinkUp(description: String) {
         connected = true
         statusDetail = description
+        mainHandler.removeCallbacks(castWsDisconnectGraceTask)
         wakeFromIdle()
         notifyStatus()
         statusListener?.onStatusChanged(true, description)
         battery.sendCurrent(force = true)
         bindNotificationSink()
-        NotificationHandler.ensureBoundAndSync(this, initialSync = true)
-        if (feature(Feature.SMS)) sms.loadHistory()
-        contacts.syncAll()
-        mainHandler.removeCallbacks(contactsResyncTask)
-        mainHandler.postDelayed(contactsResyncTask, CONTACTS_RESYNC_MS)
+        if (externalCastActive) {
+            pendingContactsResyncAfterCast = true
+            pendingLinkSyncAfterCast = true
+        } else {
+            webRtc.start()
+            NotificationHandler.ensureBoundAndSync(this, initialSync = true)
+            if (feature(Feature.SMS)) sms.loadHistory()
+            contacts.syncAll()
+            mainHandler.removeCallbacks(contactsResyncTask)
+            mainHandler.postDelayed(contactsResyncTask, CONTACTS_RESYNC_MS)
+        }
     }
 
     private fun onLinkDown() {
         connected = false
         statusDetail = "Searching..."
         mainHandler.removeCallbacks(contactsResyncTask)
-        if (!hasActiveScrcpyDisplay()) {
-            externalCastActive = false
+        mainHandler.removeCallbacks(castWsDisconnectGraceTask)
+        if (externalCastActive && !hasActiveScrcpyDisplay()) {
+            mainHandler.postDelayed(castWsDisconnectGraceTask, 30_000L)
+        } else if (!hasActiveScrcpyDisplay() && !wsCastStateActive) {
+            updateExternalCastActive(false, "link_down")
         }
         notifyStatus()
         statusListener?.onStatusChanged(false, statusDetail)
@@ -598,7 +654,9 @@ class BridgeService : Service() {
             Packet.CAST_STATE -> {
                 val active = json.get("active")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                 val dex = json.get("dex")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
-                updateExternalCastActive(active, "ws_cast_state:dex=$dex")
+                mainHandler.removeCallbacks(castWsDisconnectGraceTask)
+                wsCastStateActive = active
+                updateExternalCastActive(active || hasActiveScrcpyDisplay(), "ws_cast_state:dex=$dex")
             }
 
             Packet.PICK_FILE_TO_MAC -> {

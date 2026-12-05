@@ -117,11 +117,16 @@ final class ConnectionManager: ObservableObject {
         speedTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.uploadBytesPerSec = self.uploadBytesWindow
-                self.downloadBytesPerSec = self.downloadBytesWindow
-                self.bytesPerSecond = Double(self.uploadBytesWindow + self.downloadBytesWindow)
+                let up = self.uploadBytesWindow
+                let down = self.downloadBytesWindow
                 self.uploadBytesWindow = 0
                 self.downloadBytesWindow = 0
+                if up == 0 && down == 0 && self.uploadBytesPerSec == 0 && self.downloadBytesPerSec == 0 && self.bytesPerSecond == 0 {
+                    return
+                }
+                self.uploadBytesPerSec = up
+                self.downloadBytesPerSec = down
+                self.bytesPerSecond = Double(up + down)
             }
         }
     }
@@ -144,8 +149,10 @@ final class ConnectionManager: ObservableObject {
         retries = 0
         startSpeedTimerIfNeeded()
 
-        mdns.start()
-        webRtc.start()
+        if !ScreenMirrorWindow.shared.isCastActive {
+            mdns.start()
+            webRtc.start()
+        }
 
         if let endpoint {
             connectSocket(host: endpoint.host, port: endpoint.port)
@@ -176,12 +183,13 @@ final class ConnectionManager: ObservableObject {
         // RC-LAG30-1: Do not spawn adb forward + 5s TLS handshake over shared wireless ADB
         // when unpaired (no pairing token and no manual pairing code in flight).
         let hasCredentials = (KeychainManager.load() != nil) || (pendingPairingCode != nil)
-        if TransferEngine.shared.hasActiveDevice && hasCredentials {
+        if !ScreenMirrorWindow.shared.isCastActive && TransferEngine.shared.hasActiveDevice && hasCredentials {
             tryingAdbControlForward = false
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let fwdPort = TransferEngine.shared.establishControlTlsForward()
                 Task { @MainActor in
                     guard let self, self.state == .searching, self.socket == nil else { return }
+                    guard !ScreenMirrorWindow.shared.isCastActive else { return }
                     if let port = fwdPort {
                         self.endpoint = ("127.0.0.1", port)
                         self.connectSocket(host: "127.0.0.1", port: port)
@@ -207,8 +215,10 @@ final class ConnectionManager: ObservableObject {
         closeSocket()
         retries = 0
         state = .searching
-        mdns.start()
-        webRtc.start()
+        if !ScreenMirrorWindow.shared.isCastActive {
+            mdns.start()
+            webRtc.start()
+        }
         if let endpoint {
             connectSocket(host: endpoint.host, port: endpoint.port)
         } else {
@@ -341,6 +351,14 @@ final class ConnectionManager: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    private func syncCastStateOrRestartWebRtc() {
+        if ScreenMirrorWindow.shared.isCastActive {
+            _ = send(type: .castState, fields: ["active": true, "dex": ScreenMirrorWindow.shared.activeDexMode])
+        } else {
+            webRtc.restartIfIdle()
         }
     }
 
@@ -501,7 +519,7 @@ final class ConnectionManager: ObservableObject {
             onPaired?()
             promote(description: "LAN · paired")
             ingestAgentHints(from: json)
-            webRtc.restartIfIdle()
+            syncCastStateOrRestartWebRtc()
             NSLog("AndroidBridge: pair_confirmed received for \(phoneName)")
             return
 
@@ -518,7 +536,7 @@ final class ConnectionManager: ObservableObject {
         if Packet.type(json) == PacketType.status.rawValue {
             promote(description: Packet.string(json, "detail"))
             ingestAgentHints(from: json)
-            webRtc.restartIfIdle()
+            syncCastStateOrRestartWebRtc()
             return
         }
 
