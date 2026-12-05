@@ -1252,9 +1252,6 @@ final class TransferEngine: @unchecked Sendable {
         case "resolved_file_send":
             let found = (json["found"] as? Bool) ?? false
             let reason = json["reason"] as? String ?? ""
-            let reasonCode = json["reason_code"] as? String ?? ""
-            let resolvedCount = (json["resolved_count"] as? NSNumber)?.intValue
-            let selectionCount = (json["selection_count"] as? NSNumber)?.intValue
             var resolvedItems: [AgentFileItem] = []
             if let rawItems = json["items"] as? [[String: Any]], !rawItems.isEmpty {
                 resolvedItems = rawItems.compactMap { item in
@@ -1285,10 +1282,7 @@ final class TransferEngine: @unchecked Sendable {
                 DragBridgeController.shared.handleResolvedFilesSend(
                     found: found,
                     items: itemsSnap,
-                    reason: reason,
-                    reasonCode: reasonCode,
-                    resolvedCount: resolvedCount,
-                    selectionCount: selectionCount
+                    reason: reason
                 )
             }
 

@@ -35,8 +35,6 @@ final class DragBridgeController: NSObject {
     private var lastContextMenuAt: CFAbsoluteTime = 0
     private var lastContextNormPoint: (x: Double, y: Double) = (0.5, 0.5)
     private var lastContextScreenPoint: NSPoint = .zero
-    private var selectionGuidancePanel: NSPanel?
-    private var selectionGuidanceTimer: Timer?
 
     private var serial: String = ""
     private var isDexMode: Bool = false
@@ -558,24 +556,9 @@ final class DragBridgeController: NSObject {
 
     /// Instant zero-download handoff: pops DragReadyChip immediately with lazy NSFilePromiseProvider
     /// items so bytes only stream over Wi-Fi/USB in the background when the user actually drops them.
-    func handleResolvedFilesSend(
-        found: Bool, items: [AgentFileItem], reason: String,
-        reasonCode: String = "", resolvedCount: Int? = nil, selectionCount: Int? = nil
-    ) {
+    func handleResolvedFilesSend(found: Bool, items: [AgentFileItem], reason: String) {
         guard found, !items.isEmpty else {
-            if reasonCode == "partial_selection" || reasonCode == "selection_unverified" {
-                let message: String
-                if reasonCode == "partial_selection", let resolvedCount, let selectionCount,
-                   resolvedCount >= 0, selectionCount > resolvedCount, selectionCount <= 1_000_000 {
-                    message = "Only \(resolvedCount) of \(selectionCount) selected items could be resolved. Use Share → AndroidBridge on your phone to send all \(selectionCount) items."
-                } else {
-                    message = "Could not verify the complete selection. Use Share → AndroidBridge on your phone to send all selected items."
-                }
-                ConnectionManager.shared.recordActivity(message)
-                showSelectionGuidance(message)
-            } else {
-                ConnectionManager.shared.recordActivity(reason.isEmpty ? "No file detected under cursor" : reason)
-            }
+            ConnectionManager.shared.recordActivity(reason.isEmpty ? "No file detected under cursor" : reason)
             return
         }
         let popPoint = lastContextScreenPoint == .zero ? NSEvent.mouseLocation : lastContextScreenPoint
@@ -584,47 +567,6 @@ final class DragBridgeController: NSObject {
             : "Ready to drag: \(items.count) items"
         ConnectionManager.shared.recordActivity(msg)
         DragReadyChip.shared.showFileItems(items, near: popPoint)
-    }
-
-    private func showSelectionGuidance(_ message: String) {
-        selectionGuidanceTimer?.invalidate()
-        selectionGuidancePanel?.orderOut(nil)
-        let width: CGFloat = 350
-        let height: CGFloat = 84
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
-        )
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        let label = NSTextField(wrappingLabelWithString: message)
-        label.frame = NSRect(x: 14, y: 10, width: width - 28, height: height - 20)
-        label.font = .systemFont(ofSize: 12, weight: .medium)
-        label.textColor = .white
-        let container = LiquidGlassAppKit.makeGlassContainer(
-            frame: NSRect(x: 0, y: 0, width: width, height: height), cornerRadius: 10, contentView: nil
-        )
-        container.addSubview(label)
-        panel.contentView = container
-        let point = lastContextScreenPoint == .zero ? NSEvent.mouseLocation : lastContextScreenPoint
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main
-        let frame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let x = max(frame.minX + 8, min(point.x - width / 2, frame.maxX - width - 8))
-        let y = max(frame.minY + 8, min(point.y + 12, frame.maxY - height - 8))
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
-        selectionGuidancePanel = panel
-        panel.orderFrontRegardless()
-        selectionGuidanceTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.selectionGuidancePanel?.orderOut(nil)
-                self?.selectionGuidancePanel = nil
-                self?.selectionGuidanceTimer = nil
-            }
-        }
     }
 
     func handleLocateFileResult(found: Bool, path: String, parentDir: String, reason: String) {

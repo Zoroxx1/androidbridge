@@ -62,8 +62,6 @@ class BridgeAccessibilityService : AccessibilityService() {
         data class CheckedSelectionSnapshot(
             val groups: List<List<String>>,
             val selectAllChecked: Boolean,
-            val reportedSelectionCount: Int? = null,
-            val selectionHeaderPresent: Boolean = false,
         )
 
         fun findFileLabelsAtPoint(normX: Float, normY: Float, dexMode: Boolean): List<String> {
@@ -528,14 +526,7 @@ class BridgeAccessibilityService : AccessibilityService() {
                     }
                 }
                 allDisplays.get(chosenDisplayId)?.forEach { win ->
-                    win.root?.let { root ->
-                        if (root.packageName?.toString() != SelectionGuard.MY_FILES || win.isActive || win.isFocused) {
-                            roots.add(root)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            root.recycle()
-                        }
-                    }
+                    win.root?.let { roots.add(it) }
                 }
             } catch (_: Throwable) {
             }
@@ -549,9 +540,6 @@ class BridgeAccessibilityService : AccessibilityService() {
         val selectedOnlyGroups = LinkedHashMap<String, LinkedHashSet<String>>()
         var sawCheckableNode = false
         var selectAllChecked = false
-        val headerCounts = mutableListOf<Int?>()
-        var selectionHeaderPresent = false
-        val myFilesPackage = SelectionGuard.MY_FILES
 
         fun collectLabels(node: AccessibilityNodeInfo, out: LinkedHashSet<String>, depth: Int) {
             if (depth > 4 || node.isPassword) return
@@ -565,25 +553,11 @@ class BridgeAccessibilityService : AccessibilityService() {
             }
         }
 
-        fun walk(node: AccessibilityNodeInfo, inHeader: Boolean = false, inRecycler: Boolean = false, inRow: Boolean = false, inMyFiles: Boolean = false) {
+        fun walk(node: AccessibilityNodeInfo) {
             if (node.isPassword) return
-            val myFiles = inMyFiles || node.packageName?.toString() == myFilesPackage
-            val id = node.viewIdResourceName
-            val header = inHeader || (myFiles && id == SelectionGuard.ACTION_MODE)
-            if (myFiles && id == SelectionGuard.ACTION_MODE) selectionHeaderPresent = true
-            val recycler = inRecycler || (myFiles && id == SelectionGuard.RECYCLER)
-            val row = inRow || (myFiles && recycler && id == SelectionGuard.ROW)
-            if (SelectionGuard.isHeaderTitle(node.packageName?.toString(), id, header)) {
-                headerCounts.add(SelectionGuard.headerCount(node.text, node.contentDescription))
-            }
-            if (SelectionGuard.isHeaderCheckbox(node.packageName?.toString(), id, header) && node.isCheckable && node.isChecked) {
-                selectAllChecked = true
-            }
-            // My Files reuses the checkbox ID in its toolbar. Only file-row descendants count.
-            val eligible = SelectionGuard.isEligibleRow(if (myFiles) myFilesPackage else node.packageName?.toString(), header, row)
-            if (eligible && node.isCheckable) sawCheckableNode = true
-            val isCheckedBox = eligible && node.isCheckable && node.isChecked
-            val isSelectedOnly = eligible && !node.isCheckable && node.isSelected
+            if (node.isCheckable) sawCheckableNode = true
+            val isCheckedBox = node.isCheckable && node.isChecked
+            val isSelectedOnly = !node.isCheckable && node.isSelected
             if (isCheckedBox || isSelectedOnly) {
                 // Walk up at most 3 levels to find the enclosing file tile/row container
                 // (allowing full-width list rows up to displayW) without merging into RecyclerView.
@@ -637,7 +611,7 @@ class BridgeAccessibilityService : AccessibilityService() {
             }
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
-                walk(child, header, recycler, row, myFiles)
+                walk(child)
                 @Suppress("DEPRECATION")
                 child.recycle()
             }
@@ -645,12 +619,7 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         for (root in roots) {
             try {
-                val refreshed = try { root.refresh() } catch (_: Throwable) { false }
-                if (!refreshed && root.packageName?.toString() == SelectionGuard.MY_FILES) {
-                    // A stale snapshot cannot establish that a multi-selection is complete.
-                    selectionHeaderPresent = true
-                    continue
-                }
+                try { root.refresh() } catch (_: Throwable) {}
                 walk(root)
             } finally {
                 @Suppress("DEPRECATION")
@@ -663,10 +632,6 @@ class BridgeAccessibilityService : AccessibilityService() {
         return CheckedSelectionSnapshot(
             groups = chosen.values.map { it.toList() }.filter { it.isNotEmpty() },
             selectAllChecked = selectAllChecked,
-            reportedSelectionCount = if (headerCounts.isNotEmpty() && headerCounts.none { it == null }) {
-                headerCounts.filterNotNull().distinct().singleOrNull()
-            } else null,
-            selectionHeaderPresent = selectionHeaderPresent,
         )
     }
 

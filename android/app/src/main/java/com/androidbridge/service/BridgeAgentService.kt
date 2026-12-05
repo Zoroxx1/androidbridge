@@ -1515,6 +1515,7 @@ class BridgeAgentService : Service() {
 
                     val resolvedFiles = LinkedHashMap<String, File>()
                     var checkedCount = 0
+                    var selectAllExpanded = false
                     if (action == "send") {
                         val snap = BridgeAccessibilityService.findCheckedSelection(dexMode)
                         checkedCount = snap.groups.size
@@ -1523,22 +1524,24 @@ class BridgeAgentService : Service() {
                                 resolvedFiles[f.canonicalPath] = f
                             }
                         }
-                        // Folder enumeration does not prove the contents match a filtered selection.
-                        // Never expand Select All by guessing; request the original shared URIs instead.
-                        val decision = SelectionGuard.decide(
-                            snap.reportedSelectionCount, checkedCount, resolvedFiles.size, snap.selectAllChecked,
-                            snap.selectionHeaderPresent,
-                        )
-                        if (decision == SelectionGuard.Decision.PARTIAL || decision == SelectionGuard.Decision.UNKNOWN) {
-                            sendJson(JsonObject().apply {
-                                addProperty("type", "resolved_file_send")
-                                addProperty("found", false)
-                                addProperty("action", action)
-                                addProperty("reason_code", if (decision == SelectionGuard.Decision.PARTIAL) "partial_selection" else "selection_unverified")
-                                addProperty("resolved_count", resolvedFiles.size)
-                                snap.reportedSelectionCount?.let { addProperty("selection_count", it) }
-                            })
-                            return@launch
+                        // If 'Select all' is checked and all visible resolved items come from the same
+                        // folder, expand to include all non-hidden items in that folder (supports 100+ items).
+                        if (snap.selectAllChecked && resolvedFiles.isNotEmpty()) {
+                            val parents = resolvedFiles.values.mapNotNull { it.parentFile?.canonicalPath }.distinct()
+                            if (parents.size == 1) {
+                                val commonDir = resolveSafePath(parents.first())
+                                if (commonDir != null && commonDir.isDirectory) {
+                                    commonDir.listFiles()
+                                        ?.filter { !it.name.startsWith(".") && !Files.isSymbolicLink(it.toPath()) }
+                                        ?.sortedByDescending { it.lastModified() }
+                                        ?.forEach { f ->
+                                            if (f.exists()) {
+                                                resolvedFiles[f.absolutePath] = f
+                                            }
+                                        }
+                                    selectAllExpanded = true
+                                }
+                            }
                         }
                     }
 
@@ -1554,7 +1557,7 @@ class BridgeAgentService : Service() {
                         }
                     }
                     val elapsedMs = SystemClock.elapsedRealtime() - t0
-                    Log.i(TAG, "resolve_file_at_point checkedGroups=$checkedCount resolved=${resolvedFiles.size} in ${elapsedMs}ms")
+                    Log.i(TAG, "resolve_file_at_point ($normX,$normY) dex=$dexMode action=$action checkedGroups=$checkedCount selectAll=$selectAllExpanded resolved=${resolvedFiles.size} in ${elapsedMs}ms labels=$labels")
 
                     val fileList = resolvedFiles.values.toList()
                     if (fileList.isNotEmpty()) {
