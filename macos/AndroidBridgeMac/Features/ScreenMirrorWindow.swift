@@ -1547,6 +1547,7 @@ final class CastControlBar: NSObject {
     private var spaceSettleTimer: Timer?
     private let windowQueryQueue = DispatchQueue(label: "com.androidbridge.castbar.windowquery", qos: .utility)
     private var inFlightWindowQuery: Bool = false
+    private var pendingWindowResync: Bool = false
     private var syncGeneration: UInt64 = 0
 
     private var innerHostView: CastStripHoverView?
@@ -1589,6 +1590,7 @@ final class CastControlBar: NSObject {
         self.spaceSettleTimer = nil
         self.syncGeneration &+= 1
         self.inFlightWindowQuery = false
+        self.pendingWindowResync = false
         if panel == nil {
             buildPanel()
             observeBattery()
@@ -1615,6 +1617,7 @@ final class CastControlBar: NSObject {
         spaceSettleTimer = nil
         syncGeneration &+= 1
         inFlightWindowQuery = false
+        pendingWindowResync = false
         panel?.orderOut(nil)
         DragBridgeController.shared.hide()
     }
@@ -1959,17 +1962,28 @@ final class CastControlBar: NSObject {
             return
         }
 
-        guard !inFlightWindowQuery else { return }
+        if inFlightWindowQuery {
+            pendingWindowResync = true
+            return
+        }
         inFlightWindowQuery = true
+        pendingWindowResync = false
         let pid = scrcpyPID
         let gen = syncGeneration
-        windowQueryQueue.async {
+        windowQueryQueue.async { [weak self] in
             let snap = Self.fetchWindowSnapshot(pid: pid)
             Task { @MainActor [weak self] in
                 guard let self, self.syncGeneration == gen else { return }
                 self.inFlightWindowQuery = false
-                guard self.scrcpyPID == pid, self.panel != nil else { return }
+                guard self.scrcpyPID == pid, self.panel != nil else {
+                    self.pendingWindowResync = false
+                    return
+                }
                 self.applyWindowSnapshot(snap)
+                if self.pendingWindowResync {
+                    self.pendingWindowResync = false
+                    self.syncToScrcpyWindow()
+                }
             }
         }
     }
