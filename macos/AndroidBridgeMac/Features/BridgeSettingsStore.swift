@@ -122,9 +122,10 @@ final class BridgeSettingsStore: ObservableObject {
     @Published var suppressAwdlDuringWirelessCast: Bool {
         didSet {
             UserDefaults.standard.set(suppressAwdlDuringWirelessCast, forKey: "settings_suppress_awdl_wireless")
-            if !suppressAwdlDuringWirelessCast {
-                AwdlGuard.shared.stop()
-            }
+            guard !isBootstrapping else { return }
+            // Enabling or disabling mid-cast must take effect immediately, and disabling must
+            // restore awdl0 rather than merely stopping the watchdog.
+            ScreenMirrorWindow.shared.syncAwdlSuppressionForCurrentSession()
         }
     }
     /// Non-persisted indicator set when Mirror/DeX settings change while a cast session is running.
@@ -136,6 +137,8 @@ final class BridgeSettingsStore: ObservableObject {
             UserDefaults.standard.set(dragOutEnabled, forKey: "settings_drag_out_enabled")
             DragBridgeController.shared.isEnabled = dragOutEnabled
             sendFeatureToAndroid(name: "drag_out", enabled: dragOutEnabled)
+            // Arm/disarm the phone-side drag overlay host for the active cast display immediately.
+            DragBridgeController.shared.syncPhoneDragTarget()
         }
     }
     @Published var dragDeadZonePx: Double {
@@ -188,6 +191,8 @@ final class BridgeSettingsStore: ObservableObject {
     @Published private(set) var accessibilityGranted: Bool = false
     @Published private(set) var screenCaptureGranted: Bool = false
     @Published private(set) var phoneOverlayGranted: Bool = true
+    /// Displays that currently have a live `DragOverlayHost` attached (0 = phone screen).
+    @Published private(set) var phoneOverlayDisplayIds: [Int] = []
     @Published private(set) var awdlGuardConfigured: Bool = false
     @Published private(set) var statusBanner: String = ""
 
@@ -372,8 +377,9 @@ final class BridgeSettingsStore: ObservableObject {
         }
     }
 
-    func updatePhoneOverlayStatus(_ granted: Bool) {
+    func updatePhoneOverlayStatus(_ granted: Bool, armedDisplays: [Int] = []) {
         phoneOverlayGranted = granted
+        phoneOverlayDisplayIds = armedDisplays
     }
 
     /// Strictly non-prompting permission preflights (zero macOS TCC dialogs).

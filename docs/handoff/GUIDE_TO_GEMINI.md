@@ -64,3 +64,68 @@ First capture the exact *effective* sanitized flags, actual display/encoder code
 Thermal status severe plus battery 44.3°C and AP 58.3°C is a safety concern: pause the sustained test, let the phone cool and avoid further heating/charging until normal; do not override throttling. A later app improvement could expose thermal state and offer a user-controlled lower-load mode or stop at severe, but only after measuring it and with clear recovery/consent. Lower resolution/bitrate/FPS may or may not reduce load on this encoder and may worsen pacing; measure rather than promise.
 
 SoftAP power-save/hostapd errors, nearby same-channel traffic, Mac memory pressure/swap and WindowServer CPU are external/platform observations, not proven causes and not directly fixed by AndroidBridge code. The 15-second idle ping is useful but is not a sustained loaded stream test or a clean causal comparison after several simultaneous changes. Monitor these signals during matched casts; investigate memory pressure and Wi-Fi channel via user-facing system tools, and document a no-router limitation. Preserve the current working native profile while diagnosing. Run #4's missing controlled USB/wireless evidence remains open; do not claim root cause or a 60 FPS guarantee.
+
+## Implementation — cast mapping, AWDL, command budget, direct multi-file drag (`34f73ea` + this commit)
+
+Code freeze lifted by the user for these two tasks only. Implemented on `arena/194b995c-androidbridge` on top of `main` `fa9255e`. **Not built, not installed, not live-verified** — the Linux sandbox has no Xcode, `swiftc`, Swift toolchain, Android SDK, JVM/Gradle or device. Everything below needs a Mac build + S24 run before it can be called working.
+
+### 1. New pure logic (single source of truth, unit-testable)
+
+- `macos/AndroidBridgeMac/Features/CastProfileTable.swift` — one table for every preset (`auto`, `low`, `balanced`, `hotspot`, plus the internal `usb` / `hotspotFast` / `autoResilient` rows). Structural guarantees, not comments:
+  - **No `maxFps` field exists.** `--max-fps` is always `castMaxFps`. `balanced` can no longer force 60 fps (previously it did).
+  - **No DeX resolution/DPI fields.** `--new-display` always carries the user's `dexResolution`/`dexDpi`; presets no longer rewrite DeX to 1920x1080/160 (previously `balanced`, `auto_resilient` and `hotspot` did). DeX load is reduced through bitrate only.
+  - Caps go through `min()`, so a preset can only *lower* bitrate/Mirror dimension, never raise them (the old `min(max(user, 4), 6)` raised a 4 Mbps choice to 4 but also silently raised unset values).
+  - **`videoBufferMs` is 0 for every profile.** The 150 ms `hotspot` video buffer and the 35/50 ms `balanced`/`auto_resilient` video buffers are gone — that client de-jitter queue was the sluggishness/burst-stall source. Audio is now a consistent 50 ms + 10 ms output on wireless and off/0 on USB and Zero-Buffer Native (previously three different magic numbers, 35/65/15, 50/80/15, 150/150/15).
+- `macos/AndroidBridgeMac/Shared/ScrcpyCommandLine.swift` — exact command-line model instead of a hand count.
+  - Every flag is classified client-only (0 server bytes) or server-modelled, in a table; an unknown server flag is counted conservatively and reported.
+  - Budget constant is `maxServerCmdlineBytes = 207` → strictly `< 208`.
+  - `enforce(_:)` **removes nothing**. It returns `overBudget: true` when the line does not fit. `--max-fps` and `--no-vd-destroy-content` can therefore never be silently shed (previously the estimator dropped `--max-fps=60` and then `--no-vd-destroy-content`, and could still return an over-budget plan; 208 was also accepted despite the strict `< 208` requirement).
+- `macos/AndroidBridgeMac/Shared/ScrcpyArgumentBuilder.swift` — the whole argument assembly as a pure function, so the mapping is testable without Xcode. `ScrcpyEnvironment.buildArguments` is now a thin adapter and also returns `overBudget`.
+- `macos/AndroidBridgeMac/Shared/DragTargetPolicy.swift` — pure helpers for display scoping + ACK rules + promise keys + partial-drop assessment.
+
+### 2. Cast behaviour changes (`ScreenMirrorWindow.swift`)
+
+- `CastLaunchPlan` gains `commandLineOverBudget`. `spawnScrcpy` **refuses to launch** an over-budget plan, sets `lastDiagnosticsSummary`, shows a non-blocking "Cast Settings Too Large" alert and releases isolation, instead of streaming a truncated (silently downgraded) configuration.
+- AWDL: new single decision point `syncAwdlSuppressionForCurrentSession()` = `isCasting && activeIsWireless && preference && isolationEngagedForCast`. `applyIsolation` now publishes `activeIsWireless`/`isCasting`/`activeDexMode` *before* deciding, so a wireless cast can no longer skip suppression because the transport was published later.
+- `BridgeSettingsStore.suppressAwdlDuringWirelessCast.didSet` now calls that decision point → **enabling mid-cast actually starts suppression**, and disabling restores `awdl0` immediately. State is persisted in `UserDefaults`, so it also survives profile changes and restarts. (Previously: only `AwdlGuard.stop()` on disable, nothing on enable, and the guard was consulted only at cast start/stop.)
+
+### 3. Settings UI (`BridgeSettingsView.swift`)
+
+- The "Wireless stream profile" picker is generated from `CastProfileTable`, so titles can no longer drift from real flags: no more "150 ms / 150 ms / 15 ms" or "35/65/15" labels. The explanatory text is the table's own summary plus a live `CastFlagSummary` line showing the flags that will actually be emitted for the current bitrate/fps/dimension.
+- Added inline notes: presets never raise bitrate, frame rate is always honoured, dimension caps only lower, AWDL toggle applies instantly and survives profile changes. The stale "Auto picks 35/65 ms and 150/150 ms" paragraph is gone.
+
+### 4. Direct multi-file drag (Android `BridgeAgentService.kt`, `DropZoneActivity.kt`)
+
+- **Session-scoped display selection instead of "all displays" and instead of "default only":** the Mac sends `set_active_cast_display {enabled, displayId}` (sent on cast start/stop, on the `update(active:)` edge, when drag-out is toggled, after the DeX display id is resolved, and re-sent over the new TLS lane when a wireless cast drops the USB agent lane). The phone attaches `DragOverlayHost` to the default display plus *that one* display, and to nothing else.
+- **Zero churn outside drags:** `reconcileDragOverlays()` is now a no-op when the host set already equals the allowed display set (`dragOverlayScopeIsCurrent()`), and retries are suppressed while a native drag is in flight. Idle hosts stay 1×1/alpha 0.01.
+- **`capture_armed` is honest.** `armFullScreenCapture` now reports success/failure; the host must be attached, the arm call must succeed, and layout must be committed (48 ms, one timer) before `capture_armed {armed:true, displayId, requestedDisplayId}` is sent. No host → `armed:false`. The Mac rejects a mismatched display or `armed:false`, cancels the fallback timer and lets the user release instead of injecting a blind drop.
+- **Drop capture never blocks the UI thread:** `ACTION_DROP` only snapshots the `ClipData` URIs, takes `requestDragAndDropPermissions(event)` while the grant is still valid, then describes metadata on `serviceScope` (IO). The old synchronous `capturePendingDropUri`/`finalizePendingDropUri` per item (query + PFD + full file copy into `cacheDir`) is removed from the drag path. That eager copy is what pre-staged 70 files over Wi-Fi before any Mac-side drop.
+- **Permissions are retained, not dropped:** the session now stores the real `DragAndDropPermissions` and releases it on expiry, cancel, replacement and service destroy (previously `registerDragPayload(..., null, ...)` threw the grant away).
+- **Explicit failures:** `drag_failed {reason_code}` for `empty_clip`, `no_uri_items`, `unreadable_items`. The Mac shows non-blocking guidance next to the action and keeps the Share fallback.
+- **Honest counts:** `drag_started` now reports `0` (unknown) instead of MIME-type count as an item count, and `drag_payload` carries `expectedCount`/`describedCount`. A partial description (e.g. 27 of 70 readable) shows "Only 27 of 70 dragged files could be read… Use Share" instead of a fake-complete chip, and the readable items stay usable.
+- **No duplicate drag sessions:** `DropZoneActivity` (same process) no longer forwards `ACTION_DRAG_STARTED` when an overlay host is live, so one drag can't fork into two Mac sessions.
+- Direct-drag items keep index identity and are streamed later through the existing `fetch` path keyed by `(dragId, index)`; nothing is pre-copied. Share staging (`capturePendingDropUri`/`finalizePendingDropUri`) is kept *only* for the Share intent path, where the activity-scoped grant can vanish — commented as such.
+
+### 5. Mac drag controller (`DragBridgeController.swift`, `TransferEngine.swift`, `BridgeSettingsStore.swift`)
+
+- Handlers updated for the richer protocol: `onCaptureArmed(dragId, armed, displayId)`, `onAgentStatus(canDraw, overlayDisplayIds)`, `onDragPayloadPartial(...)`, `onDragFailed(...)`; `TransferEngine.setActiveCastDisplay(...)` added.
+- `handleDragPayload` pre-stages at most `DragTargetPolicy.lazyBatchSize` = 12 items, each ≤ 8 MB, and only as a warm-up (previous: everything ≤ 25 MB with an unbounded loop). 70+ item transfers stay lazy: one `NSFilePromiseProvider` per item keyed `dragId#index`.
+- Seamless in-session drag only starts for USB or ≤ 12 wireless items; otherwise the lazy `DragReadyChip` is shown (the user drags from the chip and Finder pulls files as needed). This is the direct-drag path for 70+ files: no Share sheet, no bulk pre-copy.
+- Chip subtitle now states files stream lazily. `BridgeSettingsStore` publishes `phoneOverlayDisplayIds` for diagnostics.
+
+### 6. Tests (no Mac needed for the Swift ones)
+
+- `tools/run_cast_mapping_tests.command` (double-clickable) compiles `CastProfileTable.swift`, `ScrcpyCommandLine.swift`, `ScrcpyArgumentBuilder.swift`, `DragTargetPolicy.swift` and `macos/Tests/CastMappingTests/main.swift` with `swiftc` and runs them. Table-driven: every profile × transport × Mirror/DeX × 30/60 fps × 4/8/12/16 Mbps asserts the user's fps survives, no video buffer is emitted, DeX resolution/DPI survive, nothing raises a cap, and the command line stays `< 208 B`; plus Auto-resolution cases, flag classification, exact byte counts, protected-flag survival under over-budget pressure, display scoping, ACK gating, partial-drop assessment and promise-key parsing.
+- Byte budget was cross-checked in this sandbox with an independent Python implementation of the same model: worst realistic Mirror/DeX line = 182 B, maximum over all profile/bitrate/dimension/audio combinations = 194 B.
+- `android/app/src/test/java/com/androidbridge/service/SelectionGuardTest.kt` (existing) is untouched; the partial-selection guard and Share fallback are unchanged.
+
+### 7. What still must be checked on the Mac + S24 before calling this done
+
+1. `./tools/run_cast_mapping_tests.command` (expect `OK`), then `./tools/build_macos_app.sh` and a Gradle/Android Studio build (`android/gradle/wrapper/gradle-wrapper.jar` is still missing, so `./gradlew` alone will not work).
+2. Mirror and DeX on USB and hotspot: confirm the log line `AndroidBridge/Cast: profile=… cmdline=…B overBudget=false` and that `--max-fps` equals the Settings value, `--new-display` equals the DeX Settings value, and no `--video-buffer` appears.
+3. Switch each preset with Mirror running: bitrate/dimension caps must only lower; DeX resolution must not change.
+4. Toggle AWDL suppression **during** a wireless cast: `ifconfig awdl0` must go DOWN, and UP again on disable; change profile mid-cast and confirm suppression persists.
+5. 70+ file drag from My Files and Gallery, Mirror and DeX: check for `DragOverlayHost attached on display=N`, `capture_armed armed=true displayId=N`, `drag_payload expectedCount=70 describedCount=70`, no `drag_stage` growth beyond the 12-item warm-up, duplicate filenames preserved, hashes match, and normal phone touch/scroll unaffected. Then test 494, folders, cancellation mid-drag, and cast stop with a drag pending.
+6. Disable "Appear on top" and confirm `armed:false` guidance appears instead of a blind injected drop.
+
+No success claim until those run. AWDL, RF, thermal and DOZE observations from the earlier audit are unchanged: this commit fixes mapping/state bugs, not RF or thermal conditions.

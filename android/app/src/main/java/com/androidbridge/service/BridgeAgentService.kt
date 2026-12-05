@@ -168,6 +168,18 @@ class BridgeAgentService : Service() {
     @Volatile
     private var dragOutEnabled = false
 
+    /**
+     * Display the active Mirror (0, default) or DeX (scrcpy virtual display) session is really
+     * driving, as reported by the Mac with `set_active_cast_display`. `-1` = unknown: attach to the
+     * default display only, exactly as before.
+     */
+    @Volatile
+    private var activeCastDisplayId: Int = -1
+
+    /** Set while a native drag is in flight so the phone-side session set can be validated. */
+    @Volatile
+    private var nativeDragActive = false
+
     @Volatile
     private var pendingNotificationSyncAfterCast = false
 
@@ -275,6 +287,7 @@ class BridgeAgentService : Service() {
         dragId: String,
         permissions: DragAndDropPermissions?,
         items: List<DragItemEntry>,
+        expectedCount: Int = -1,
     ) {
         dragSessions[dragId]?.permissions?.let {
             try {
@@ -306,6 +319,9 @@ class BridgeAgentService : Service() {
             addProperty("type", "drag_payload")
             addProperty("dragId", dragId)
             addProperty("tsMs", nowMs)
+            // Honest counts: how many URIs the ClipData actually carried vs how many were described.
+            addProperty("expectedCount", if (expectedCount >= 0) expectedCount else items.size)
+            addProperty("describedCount", items.size)
             add("items", arr)
         }
         broadcastJson(msg)
@@ -339,8 +355,43 @@ class BridgeAgentService : Service() {
     private fun shouldAttachOverlays(): Boolean =
         dragOutEnabled && (clients.isNotEmpty() || BridgeService.instance?.isScreenMirrorRunning() == true)
 
+    /**
+     * Cheap guard used by the cast-state watchers: during a live Mirror/DeX session the existing
+     * hosts must not be torn down and rebuilt on every Samsung LTPO refresh change or display echo.
+     * Returns true when the current host set already matches the allowed display set.
+     */
+    fun dragOverlayScopeIsCurrent(): Boolean {
+        if (!shouldAttachOverlays()) return overlayHosts.isEmpty()
+        if (nativeDragActive) return true
+        val dm = getSystemService(DisplayManager::class.java) ?: return false
+        val allowed = allowedOverlayDisplayIds(dm)
+        return overlayHosts.keys == allowed && overlayHosts.values.all { it.isAttached() }
+    }
+
+    /**
+     * Displays this host may attach to: the default display (always, for drags started on the phone
+     * itself) plus the single display the active Mirror/DeX session is driving. Never "all displays"
+     * — that was the source of touch collisions and SurfaceFlinger churn.
+     */
+    private fun allowedOverlayDisplayIds(dm: DisplayManager): Set<Int> {
+        val ids = mutableSetOf(Display.DEFAULT_DISPLAY)
+        val target = activeCastDisplayId
+        if (target > 0) {
+            val display = try {
+                dm.getDisplay(target)
+            } catch (_: Throwable) {
+                null
+            }
+            if (display != null) ids.add(target)
+        }
+        return ids
+    }
+
     fun reconcileDragOverlays() {
         if (shouldAttachOverlays()) {
+            // No-op when the receivers already sit on exactly the allowed displays: repeated calls
+            // from display echoes / refresh changes must never rebuild overlay windows.
+            if (dragOverlayScopeIsCurrent()) return
             ensureDragOverlaysWithRetries()
         } else {
             removeAllDragOverlays()
@@ -413,11 +464,12 @@ class BridgeAgentService : Service() {
         }
         val dm = getSystemService(DisplayManager::class.java) ?: return false
         val activeIds = mutableSetOf<Int>()
+        val allowed = allowedOverlayDisplayIds(dm)
         for (display in discoverCandidateDisplays(dm)) {
             val id = display.displayId
-            // Never attach DragOverlayHost to DeX or scrcpy virtual displays:
-            // prevents touch/overlay collisions and SurfaceFlinger churn during Mirror/DeX.
-            if (id != Display.DEFAULT_DISPLAY) continue
+            // Scoped to the active cast session: default display + the one Mirror/DeX display.
+            // Every other display is skipped so SurfaceFlinger never churns and no touch is stolen.
+            if (!allowed.contains(id)) continue
             activeIds.add(id)
             val existing = overlayHosts[id]
             if (existing != null && !existing.isAttached()) {
@@ -451,6 +503,9 @@ class BridgeAgentService : Service() {
         )
         return overlayHosts.isNotEmpty()
     }
+
+    /** True when at least one drag receiver is live (used to de-duplicate drag events). */
+    fun hasActiveDragOverlayHosts(): Boolean = overlayHosts.isNotEmpty()
 
     fun ensureDragOverlays() {
         mainHandler.post {
@@ -547,7 +602,16 @@ class BridgeAgentService : Service() {
         broadcastJson(msg)
     }
 
+    /**
+     * One drag receiver per display. Lifecycle rules:
+     * - Idle: 1x1, alpha 0.01, not focusable — no SurfaceFlinger cost, no touch impact.
+     * - While a drag is in progress: still 1x1 so an in-phone drag is never intercepted.
+     * - Only on an explicit `capture_drag_drop` from the Mac (cursor left the Mirror/DeX window)
+     *   does it grow to MATCH_PARENT so the injected release lands on it and `ACTION_DROP` exposes
+     *   the complete `ClipData`.
+     */
     private inner class DragOverlayHost(private val display: Display) {
+        val displayId: Int = display.displayId
         private val ctx: Context = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
                 createWindowContext(display, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
@@ -611,7 +675,8 @@ class BridgeAgentService : Service() {
                 gravity = Gravity.TOP or Gravity.START
                 x = 0
                 y = 0
-                alpha = 0.85f
+                // Fully transparent: the capture surface must be invisible, not a 15% tint over the cast.
+                alpha = 0.01f
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -619,30 +684,39 @@ class BridgeAgentService : Service() {
                 }
             }
 
-        fun armFullScreenCapture(dragId: String, onArmed: () -> Unit) {
+        /**
+         * Grows the host to MATCH_PARENT and only then acknowledges. `onArmed(true)` is invoked
+         * strictly after the window is attached with the new layout, so the Mac never injects a
+         * release into a host that cannot receive it; `onArmed(false)` reports the failure.
+         */
+        fun armFullScreenCapture(dragId: String, onArmed: (Boolean) -> Unit) {
             mainHandler.post {
-                if (!attached) {
-                    onArmed()
+                if (!attached || !container.isAttachedToWindow) {
+                    onArmed(false)
                     return@post
                 }
-                if (activeDragId.isEmpty() || activeDragId == dragId) {
-                    container.alpha = 0.85f
-                    params = makeFullCaptureParams()
-                    try {
-                        wm.updateViewLayout(container, params)
-                        container.requestLayout()
-                        Log.i(TAG, "DragOverlayHost armed MATCH_PARENT alpha=0.85 on display=${display.displayId} dragId=$dragId")
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "DragOverlayHost arm failed: ${t.message}")
-                        onArmed()
-                        return@post
-                    }
-                    // Wait ~55ms (3+ vsync frames) so SurfaceFlinger & InputDispatcher commit the
-                    // MATCH_PARENT touchableRegion before Mac posts the synthetic drop.
-                    mainHandler.postDelayed({ onArmed() }, 55L)
-                } else {
-                    onArmed()
+                if (activeDragId.isNotEmpty() && activeDragId != dragId) {
+                    // Another drag owns this display; do not steal it.
+                    onArmed(false)
+                    return@post
                 }
+                params = makeFullCaptureParams()
+                try {
+                    wm.updateViewLayout(container, params)
+                    container.requestLayout()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "DragOverlayHost arm failed on display=$displayId: ${t.message}")
+                    onArmed(false)
+                    return@post
+                }
+                // Wait for layout + input-region commit (2 vsync frames at 120 Hz ≈ 17 ms; 48 ms is a
+                // safe floor at any refresh rate) before telling the Mac it may release.
+                mainHandler.postDelayed({
+                    val ready = attached && container.isAttachedToWindow &&
+                        (container.width > 0 || params.width == WindowManager.LayoutParams.MATCH_PARENT)
+                    Log.i(TAG, "DragOverlayHost armed display=$displayId dragId=$dragId ready=$ready")
+                    onArmed(ready)
+                }, 48L)
             }
         }
 
@@ -675,7 +749,7 @@ class BridgeAgentService : Service() {
             container.setOnDragListener { _, event -> onDragEvent(event) }
             wm.addView(container, params)
             attached = true
-            Log.i(TAG, "DragOverlayHost attached on display=${display.displayId}")
+            Log.i(TAG, "DragOverlayHost attached on display=$displayId (idle 1x1)")
         }
 
         fun detach() {
@@ -697,11 +771,13 @@ class BridgeAgentService : Service() {
                     if (desc != null) {
                         for (i in 0 until desc.mimeTypeCount) mimes.add(desc.getMimeType(i))
                     }
-                    // STAGE 2: Stay 1x1 alpha=0.01 while dragging inside Mirror/DeX so intra-phone drags are untouched.
+                    // Metadata only: ClipData here may be empty on Samsung. The URI count is unknown
+                    // until ACTION_DROP, so report 0 and let the Mac stay honest about the count.
                     val (nx, ny) = normalizedDropCenter()
                     val (dw, dh) = displaySizePx()
-                    notifyDragStarted(dragId, mimes, maxOf(1, mimes.size), nx, ny, display.displayId, dw, dh)
-                    Log.i(TAG, "overlay ACTION_DRAG_STARTED display=${display.displayId} (${dw}x${dh}) dragId=$dragId norm=($nx,$ny) mimes=$mimes")
+                    nativeDragActive = true
+                    notifyDragStarted(dragId, mimes, 0, nx, ny, displayId, dw, dh)
+                    Log.i(TAG, "overlay ACTION_DRAG_STARTED display=$displayId (${dw}x${dh}) dragId=$dragId mimes=$mimes")
                     true
                 }
 
@@ -709,34 +785,60 @@ class BridgeAgentService : Service() {
 
                 DragEvent.ACTION_DROP -> {
                     val dragId = activeDragId.ifEmpty { UUID.randomUUID().toString() }
-                    val clip = event.clipData
-                    val pending = mutableListOf<PendingDropUri>()
-                    if (clip != null) {
-                        for (i in 0 until clip.itemCount) {
-                            val uri = clip.getItemAt(i)?.uri ?: continue
-                            // FIX-P1-A: Acquire fast metadata + kernel ParcelFileDescriptor synchronously
-                            // BEFORE onDragEvent(ACTION_DROP) returns so transient URI grants cannot be revoked.
-                            pending.add(capturePendingDropUri(i, uri))
-                        }
-                    }
                     shrinkToIdle()
-                    if (pending.isNotEmpty()) {
-                        serviceScope.launch {
-                            val resolved = pending.map { finalizePendingDropUri(dragId, it) }
-                            if (resolved.isNotEmpty()) {
-                                registerDragPayload(dragId, null, resolved)
-                            }
-                        }
-                        true
-                    } else {
-                        false
+                    val clip = event.clipData
+                    if (clip == null || clip.itemCount == 0) {
+                        notifyDropFailed(dragId, "empty_clip")
+                        return false
                     }
+
+                    // Transient URI grants must be taken while still inside onDragEvent, or the
+                    // URIs become unreadable the moment the source app finishes its drag.
+                    val permissions = try {
+                        requestDragAndDropPermissions(event)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "requestDragAndDropPermissions failed: ${t.message}")
+                        null
+                    }
+                    if (permissions == null) {
+                        // Without a grant the URIs cannot be streamed later; still describe them so
+                        // the Mac shows a real reason rather than a silent no-op.
+                        Log.w(TAG, "ACTION_DROP has no DragAndDropPermissions for dragId=$dragId")
+                    }
+
+                    // UI thread work only: snapshot the URIs. No query(), no openFileDescriptor(),
+                    // no file copying here — 70+ items must not stall the input thread.
+                    val uris = ArrayList<Uri>(clip.itemCount)
+                    for (i in 0 until clip.itemCount) {
+                        val uri = clip.getItemAt(i)?.uri
+                        if (uri != null) uris.add(uri)
+                    }
+                    if (uris.isEmpty()) {
+                        releasePermissionsQuietly(permissions)
+                        notifyDropFailed(dragId, "no_uri_items")
+                        return false
+                    }
+
+                    serviceScope.launch {
+                        val items = describeDropUris(uris)
+                        if (items.isEmpty()) {
+                            releasePermissionsQuietly(permissions)
+                            notifyDropFailed(dragId, "unreadable_items")
+                            return@launch
+                        }
+                        registerDragPayload(dragId, permissions, items, expectedCount = uris.size)
+                        if (items.size < uris.size) {
+                            Log.w(TAG, "ACTION_DROP resolved ${items.size}/${uris.size} URIs dragId=$dragId")
+                        }
+                    }
+                    true
                 }
 
                 DragEvent.ACTION_DRAG_ENDED -> {
                     shrinkToIdle()
                     val dragId = activeDragId
                     activeDragId = ""
+                    nativeDragActive = false
                     if (dragId.isNotEmpty()) {
                         notifyDragEnded(dragId, event.result)
                     }
@@ -747,6 +849,93 @@ class BridgeAgentService : Service() {
             }
         }
     }
+
+    private fun releasePermissionsQuietly(permissions: DragAndDropPermissions?) {
+        try {
+            permissions?.release()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun notifyDropFailed(dragId: String, reasonCode: String) {
+        Log.w(TAG, "drag drop failed dragId=$dragId reason=$reasonCode")
+        broadcastJson(
+            JsonObject().apply {
+                addProperty("type", "drag_failed")
+                addProperty("dragId", dragId)
+                addProperty("reason_code", reasonCode)
+            },
+        )
+    }
+
+    /**
+     * Metadata-only description of dropped URIs, run on `Dispatchers.IO`.
+     *
+     * Deliberately does NOT open or stage file contents: 70+ files must never be copied to
+     * `cacheDir` before the user drops them in Finder. Content is streamed later, one item at a
+     * time, through the existing `fetch` path keyed by (dragId, index).
+     */
+    private fun describeDropUris(uris: List<Uri>): List<DragItemEntry> {
+        val out = ArrayList<DragItemEntry>(uris.size)
+        uris.forEachIndexed { index, uri ->
+            var name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "item_$index"
+            var size = 0L
+            var mime = try {
+                contentResolver.getType(uri)
+            } catch (_: Throwable) {
+                null
+            } ?: "application/octet-stream"
+            var isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+            var localPath: String? = null
+
+            val direct = try {
+                resolveUriToLocalFile(uri)
+            } catch (_: Throwable) {
+                null
+            }
+
+            if (direct != null && direct.exists()) {
+                name = direct.name
+                isDir = direct.isDirectory
+                size = if (direct.isFile) direct.length() else 0L
+                mime = guessMime(direct)
+                localPath = direct.canonicalPath
+            } else {
+                try {
+                    val proj = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+                    contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (nIdx >= 0) c.getString(nIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                            val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (sIdx >= 0 && !c.isNull(sIdx)) size = c.getLong(sIdx)
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            out.add(
+                DragItemEntry(
+                    index = index,
+                    uri = uri,
+                    name = name,
+                    mime = mime,
+                    size = size,
+                    isDir = isDir,
+                    localPath = localPath,
+                ),
+            )
+        }
+        return out
+    }
+
+    // ------------------------------------------------------- Share fallback staging (kept intact)
+    //
+    // Share -> AndroidBridge delivers URIs through an Activity intent, whose read grant is
+    // activity-scoped: it can be revoked as soon as the sending activity finishes. Those items must
+    // therefore be captured while the grant is alive. The *direct drag* path never does this — it
+    // keeps lazily addressable (dragId, index) items and streams them on demand.
 
     private data class PendingDropUri(
         val index: Int,
@@ -799,11 +988,14 @@ class BridgeAgentService : Service() {
             } catch (_: Throwable) {
             }
 
+            // Share grants can be revoked the moment the source activity finishes, so hold a real
+            // read descriptor (not the URI) whenever the item is not a direct file path. Directories
+            // are walked from their tree URI instead.
             if (localFile == null && !isDir) {
                 openPfd = try {
                     contentResolver.openFileDescriptor(uri, "r")
                 } catch (t: Throwable) {
-                    Log.w(TAG, "FIX-P1-A openFileDescriptor failed for $uri: ${t.message}")
+                    Log.w(TAG, "share capture: openFileDescriptor failed for ${uri.lastPathSegment}: ${t.message}")
                     null
                 }
             }
@@ -829,7 +1021,7 @@ class BridgeAgentService : Service() {
                     size = staged.length()
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "FIX-P1-A PFD stage failed for ${p.uri}: ${t.message}")
+                Log.w(TAG, "share capture: staging failed for item ${p.index}: ${t.message}")
                 try { pfd.close() } catch (_: Throwable) {}
             }
         }
@@ -1409,34 +1601,49 @@ class BridgeAgentService : Service() {
                     val dragId = json.get("dragId")?.asString ?: ""
                     val displayId = json.get("displayId")?.asInt ?: Display.DEFAULT_DISPLAY
                     mainHandler.post {
+                        // Never ACK before a host is actually armed on the requested display:
+                        // the Mac waits for `capture_armed` and then injects the drop immediately.
                         if (!overlayHosts.containsKey(displayId)) {
                             attachOverlaysOnMainSync()
                         }
-                        val targetHost = overlayHosts[displayId]
-                            ?: overlayHosts.values.firstOrNull { it.matchesDrag(dragId) }
-                            ?: overlayHosts.values.firstOrNull()
                         val dragOwnerHost = overlayHosts.values.firstOrNull { it.matchesDrag(dragId) }
-                        if (dragOwnerHost != null && dragOwnerHost !== targetHost) {
-                            dragOwnerHost.armFullScreenCapture(dragId) {}
-                        }
+                        val targetHost = overlayHosts[displayId] ?: dragOwnerHost
+                        val armedOnDisplay = targetHost?.displayId ?: -1
                         if (targetHost != null) {
-                            targetHost.armFullScreenCapture(dragId) {
+                            targetHost.armFullScreenCapture(dragId) { ok ->
                                 sendJson(
                                     JsonObject().apply {
                                         addProperty("type", "capture_armed")
                                         addProperty("dragId", dragId)
+                                        addProperty("armed", ok)
+                                        addProperty("displayId", targetHost.displayId)
+                                        addProperty("requestedDisplayId", displayId)
                                     },
                                 )
                             }
                         } else {
+                            Log.w(TAG, "capture_drag_drop: no overlay host for display=$displayId dragId=$dragId")
                             sendJson(
                                 JsonObject().apply {
                                     addProperty("type", "capture_armed")
                                     addProperty("dragId", dragId)
+                                    addProperty("armed", false)
+                                    addProperty("displayId", armedOnDisplay)
+                                    addProperty("requestedDisplayId", displayId)
                                 },
                             )
                         }
                     }
+                }
+                "set_active_cast_display" -> {
+                    val enabled = json.get("enabled")?.takeIf { !it.isJsonNull }?.asBoolean ?: true
+                    val displayId = json.get("displayId")?.asInt ?: Display.DEFAULT_DISPLAY
+                    val next = if (enabled && displayId >= 0) displayId else -1
+                    if (next != activeCastDisplayId) {
+                        activeCastDisplayId = next
+                        Log.i(TAG, "active cast display set to $next (dragOut=$enabled)")
+                    }
+                    reconcileDragOverlays()
                 }
                 "release_drag" -> {
                     json.get("dragId")?.asString?.takeIf { it.isNotEmpty() }?.let {

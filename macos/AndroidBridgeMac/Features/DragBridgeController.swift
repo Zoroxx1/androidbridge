@@ -68,6 +68,11 @@ final class DragBridgeController: NSObject {
     private var latestMouseSample: MouseSample?
 
     private var activeMimeTypes: [String] = []
+    /// Display the current drag actually started on (from `drag_started`), used to validate the
+    /// phone's `capture_armed` acknowledgement instead of assuming the cast display.
+    private var activeDragDisplayId: Int = -1
+    private var lastSyncedCastDisplayId: Int = -2
+    private var lastSyncedDragTargetEnabled: Bool = false
     private var activeEstimatedCount: Int = 1
     private var dragPayloadReceivedForCurrentDrag = false
     private var placeholderTimer: Timer?
@@ -153,22 +158,35 @@ final class DragBridgeController: NSObject {
                 )
             }
         }
-        TransferEngine.shared.onCaptureArmed = { dragId in
+        TransferEngine.shared.onCaptureArmed = { dragId, armed, displayId in
             Task { @MainActor in
-                DragBridgeController.shared.handleCaptureArmed(dragId: dragId)
+                DragBridgeController.shared.handleCaptureArmed(dragId: dragId, armed: armed, displayId: displayId)
             }
         }
-        TransferEngine.shared.onAgentStatus = { canDraw in
+        TransferEngine.shared.onAgentStatus = { canDraw, _ in
             Task { @MainActor in
                 DragBridgeController.shared.phoneCanDrawOverlays = canDraw
+                DragBridgeController.shared.refreshPhoneDragTargetIfNeeded()
                 if !canDraw {
                     ConnectionManager.shared.recordActivity("Enable 'Appear on top' for AndroidBridge on phone for Mirror/DeX drag")
                 }
             }
         }
+        TransferEngine.shared.onDragFailed = { dragId, reasonCode in
+            Task { @MainActor in
+                DragBridgeController.shared.handleDragFailed(dragId: dragId, reasonCode: reasonCode)
+            }
+        }
         TransferEngine.shared.onDragPayload = { dragId, items in
             Task { @MainActor in
                 DragBridgeController.shared.handleDragPayload(dragId: dragId, items: items)
+            }
+        }
+        TransferEngine.shared.onDragPayloadPartial = { dragId, items, described, expected in
+            Task { @MainActor in
+                DragBridgeController.shared.handleDragPayloadPartial(
+                    dragId: dragId, items: items, described: described, expected: expected
+                )
             }
         }
         TransferEngine.shared.onDragEnded = { dragId, success in
@@ -187,6 +205,7 @@ final class DragBridgeController: NSObject {
         active: Bool
     ) {
         let serialChanged = (self.serial != serial) && !serial.isEmpty
+        let wasActive = self.isActiveCast
         self.serial = serial
         self.isDexMode = dexMode
         self.scrcpyPID = scrcpyPID
@@ -195,6 +214,11 @@ final class DragBridgeController: NSObject {
         self.currentCGVideoRect = cgVideoRect
 
         tapState.updateGeometry(cgVideoRect: cgVideoRect, scrcpyPID: scrcpyPID, isDexMode: dexMode, deadZonePx: deadZonePx)
+
+        if wasActive != active {
+            // Cast start/stop: announce or retract the phone-side drag receiver for this display.
+            syncPhoneDragTarget(force: true)
+        }
 
         if !active && !macSessionActive {
             phoneDragActive = false
@@ -232,6 +256,7 @@ final class DragBridgeController: NSObject {
     }
 
     func hide() {
+        if isActiveCast { syncPhoneDragTarget(force: true) }
         isActiveCast = false
         phoneDragActive = false
         exitTriggered = false
@@ -273,8 +298,10 @@ final class DragBridgeController: NSObject {
         phoneDragActive = true
         activeDragId = dragId
         activeDisplayId = displayId
+        activeDragDisplayId = displayId
         activeMimeTypes = mimeTypes
-        activeEstimatedCount = max(1, estimatedCount)
+        // 0 = the phone cannot tell yet (ClipDescription has MIME types, not item counts).
+        activeEstimatedCount = max(0, estimatedCount)
         dragPayloadReceivedForCurrentDrag = false
         self.dropNormX = dropNormX
         self.dropNormY = dropNormY
@@ -299,11 +326,74 @@ final class DragBridgeController: NSObject {
         latencyTracker.begin(dragId: dragId, note: "est=\(estimatedCount) disp=\(displayWidth)x\(displayHeight) norm=(\(String(format: "%.2f", dropNormX)),\(String(format: "%.2f", dropNormY)))")
     }
 
-    private func handleCaptureArmed(dragId: String) {
+    /// Only an *honest* acknowledgement may trigger the injected drop. If the phone reports that
+    /// nothing was armed (`armed: false`) or armed a different display, we keep the cursor inside
+    /// the Mirror/DeX window and let the user release — no blind synthetic release is injected.
+    /// Re-announces the phone drag target when the DeX display id is resolved after launch.
+    func refreshPhoneDragTargetIfNeeded() {
+        guard isActiveCast else { return }
+        syncPhoneDragTarget()
+    }
+
+    private func handleCaptureArmed(dragId: String, armed: Bool, displayId: Int) {
         guard exitTriggered, !dropInjectedForCurrentDrag, activeDragId == dragId else { return }
+        let expectedDisplay = activeDragDisplayId >= 0 ? activeDragDisplayId : activeDisplayId
+        if !armed || (displayId >= 0 && displayId != expectedDisplay) {
+            NSLog("[DragBridge] capture_armed rejected dragId=\(dragId) armed=\(armed) display=\(displayId) expected=\(expectedDisplay)")
+            captureFallbackTimer?.invalidate()
+            captureFallbackTimer = nil
+            tapState.setSuppressScrcpy(false)
+            exitTriggered = false
+            dropInjectedForCurrentDrag = false
+            phoneDragActive = true
+            return
+        }
         captureFallbackTimer?.invalidate()
         captureFallbackTimer = nil
         performSyntheticScrcpyMouseUp()
+    }
+
+    /// The phone could not describe the dropped payload (empty ClipData, no URI items, unreadable
+    /// URIs). Surface a clear, non-blocking reason instead of silently doing nothing.
+    private func handleDragFailed(dragId: String, reasonCode: String) {
+        guard activeDragId == dragId || activeDragId.isEmpty else { return }
+        phoneDragActive = false
+        exitTriggered = false
+        dropInjectedForCurrentDrag = false
+        tapState.setSuppressScrcpy(false)
+        tapState.setPhoneDragActive(false)
+        let message: String
+        switch reasonCode {
+        case "empty_clip":
+            message = "This app exposed an empty drag (0 items). Use right-click → Send File, or Share → AndroidBridge."
+        case "no_uri_items":
+            message = "This app shared text instead of files. Use right-click → Send File, or Share → AndroidBridge."
+        case "unreadable_items":
+            message = "None of the dragged files could be read. Use right-click → Send File, or Share → AndroidBridge."
+        default:
+            message = "The drag could not be read on the phone (\(reasonCode)). Use right-click → Send File, or Share → AndroidBridge."
+        }
+        NSLog("[DragBridge] drag_failed dragId=\(dragId) reason=\(reasonCode)")
+        showSelectionGuidance(message)
+    }
+
+    /// Tells the phone which display this Mirror/DeX session drives, so its overlay host is attached
+    /// to exactly that display and nowhere else. When the cast has ended the same message switches
+    /// the phone-side receivers off, so no overlay survives outside an active Mirror/DeX session.
+    func syncPhoneDragTarget(force: Bool = false) {
+        guard isActiveCast else {
+            guard force || lastSyncedCastDisplayId != -1 else { return }
+            lastSyncedCastDisplayId = -1
+            lastSyncedDragTargetEnabled = false
+            TransferEngine.shared.setActiveCastDisplay(dragOutEnabled: false, displayId: 0)
+            return
+        }
+        let displayId = isDexMode ? (Int(CastControlBar.shared.cachedDexDisplayId ?? "") ?? 0) : 0
+        guard force || displayId != lastSyncedCastDisplayId || isEnabled != lastSyncedDragTargetEnabled else { return }
+        lastSyncedCastDisplayId = displayId
+        lastSyncedDragTargetEnabled = isEnabled
+        NSLog("[DragBridge] sync phone target display=\(displayId) dragOut=\(isEnabled)")
+        TransferEngine.shared.setActiveCastDisplay(dragOutEnabled: isEnabled, displayId: displayId)
     }
 
     private func handleDragPayload(dragId: String, items: [AgentDragItem]) {
@@ -326,20 +416,21 @@ final class DragBridgeController: NSObject {
             return
         }
 
-        let preStageMaxBytes: Int64 = 25 * 1024 * 1024
+        // Lazy by design: nothing is pre-staged here. 70+ files must never be copied to disk over
+        // Wi-Fi before the user has dropped them; each item is streamed on demand by its
+        // (dragId, index) promise. Only a small preview batch is warmed for the first few items,
+        // purely to make Finder's progress feel instant.
+        let preStageMaxBytes: Int64 = 8 * 1024 * 1024
+        let warmCount = DragTargetPolicy.lazyBatchSize(itemCount: items.count)
         let stageRoot = Self.dragStagingDir(for: dragId)
         try? FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
         let store = self.preStagedStore
-        let stageGroup = DispatchGroup()
-        var stagingCount = 0
-        for item in items where !item.isDir && item.size > 0 && item.size <= preStageMaxBytes {
-            let key = "\(dragId)#\(item.index)"
+        for item in items.prefix(warmCount) where !item.isDir && item.size > 0 && item.size <= preStageMaxBytes {
+            let key = DragTargetPolicy.promiseKey(dragId: dragId, index: item.index)
             let itemDir = stageRoot.appendingPathComponent("\(item.index)", isDirectory: true)
             try? FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
             let safeName = Self.sanitizedLeafName(item.name)
             let dest = itemDir.appendingPathComponent(safeName)
-            stagingCount += 1
-            stageGroup.enter()
             TransferEngine.shared.fetch(
                 source: .dragItem(dragId: dragId, index: item.index),
                 isDir: false,
@@ -349,14 +440,20 @@ final class DragBridgeController: NSObject {
                 if err == nil {
                     store.set(key, dest)
                 }
-                stageGroup.leave()
             }
         }
 
+        let seamless = DragTargetPolicy.shouldUseSeamlessDrag(
+            isWireless: ScreenMirrorWindow.shared.isWirelessCast,
+            itemCount: items.count,
+            phoneDragActive: (NSEvent.pressedMouseButtons & 1) != 0
+        )
+
         let launchNow: @MainActor () -> Void = { [weak self] in
             guard let self, !self.macSessionActive, self.activeDragId == dragId else { return }
-            let mouseStillDown = (NSEvent.pressedMouseButtons & 1) != 0
-            if mouseStillDown {
+            if seamless {
+                // Every item becomes one lazy NSFilePromiseProvider keyed by (dragId, index);
+                // Finder pulls them at its own pace, so 70 files never saturate the link at t=0.
                 self.startSeamlessMacDrag(dragId: dragId, items: items)
             } else {
                 DragReadyChip.shared.showDragItems(dragId: dragId, items: items, near: NSEvent.mouseLocation) { key in
@@ -367,14 +464,25 @@ final class DragBridgeController: NSObject {
             }
         }
 
-        if stagingCount > 0 {
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = stageGroup.wait(timeout: .now() + .milliseconds(220))
+        if warmCount > 0 && seamless {
+            // Give the first items a brief head start (capped), then launch the session anyway.
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.12) {
                 Task { @MainActor in launchNow() }
             }
         } else {
             launchNow()
         }
+    }
+
+    /// The phone described fewer files than the drag carried (e.g. an app exposes 70 URIs but only
+    /// some are readable). Report the real numbers next to the action instead of pretending the
+    /// transfer is complete; the items that *were* described stay available.
+    private func handleDragPayloadPartial(dragId: String, items: [AgentDragItem], described: Int, expected: Int) {
+        NSLog("[DragBridge] drag_payload_partial dragId=\(dragId) described=\(described) expected=\(expected)")
+        showSelectionGuidance(
+            "Only \(described) of \(expected) dragged files could be read. Use Share → AndroidBridge on your phone to send all \(expected)."
+        )
+        handleDragPayload(dragId: dragId, items: items)
     }
 
     private func handleDragEnded(dragId: String, success: Bool) {
@@ -1863,7 +1971,7 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
         self.dragItems = items
         self.preStagedLookup = preStagedLookup
         titleLabel.stringValue = items.count == 1 ? items[0].name : "\(items.count) items ready"
-        subtitleLabel.stringValue = "Drag anywhere on Mac (background transfer)"
+        subtitleLabel.stringValue = "Drag anywhere on Mac — files stream lazily as Finder asks for them"
         copyBtn.isHidden = true
         if let first = items.first {
             let uti = first.isDir ? UTType.folder : (UTType(mimeType: first.mime) ?? .data)
@@ -1908,6 +2016,9 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
                 out.append(d)
             }
         } else if let dragId, !dragItems.isEmpty {
+            // One lazy NSFilePromiseProvider per (dragId, index): Finder pulls each file when it
+            // wants it, so a 70-file drop never copies everything over Wi-Fi up front and duplicate
+            // filenames stay independently addressable.
             let del = AgentPromiseDelegate(
                 dragId: dragId,
                 expectedPromiseCount: dragItems.count,

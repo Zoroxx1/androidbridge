@@ -146,6 +146,27 @@ struct BridgeSettingsView: View {
         }
     }
 
+    // MARK: Cast profile labels (single source of truth = CastProfileTable)
+
+    private static let selectableProfiles: [CastProfileSpec] = [
+        CastProfileID.auto, .low, .balanced, .hotspot,
+    ].map { CastProfileTable.spec($0) }
+
+    /// Describes the flags the current settings will really emit, computed from the same table the
+    /// launcher uses — so the UI can never drift from `--max-fps` / `--max-size` / buffer behaviour.
+    private var currentFlagPreview: String {
+        let spec = CastProfileTable.spec(forProfileString: settings.wirelessStreamProfile)
+        let resolved = CastProfileTable.resolve(
+            id: spec.id,
+            userBitrateMbps: settings.castBitrateMbps,
+            userMaxFps: settings.castMaxFps,
+            userMaxDimension: settings.mirrorMaxDimension,
+            dexResolution: settings.dexResolution,
+            dexDpi: settings.dexDpi
+        )
+        return spec.summary + "\nNow: " + CastFlagSummary.describe(resolved, dexMode: false)
+    }
+
     // MARK: 1. General
     private var generalTab: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -247,7 +268,7 @@ struct BridgeSettingsView: View {
                         Text("12 Mbps (High)").tag(12)
                         Text("16 Mbps (Sharpest)").tag(16)
                     }
-                    Text("Higher bit rates look sharper over USB or 5 GHz Wi-Fi; lower values reduce stutter on busy networks.")
+                    Text("Profiles never raise this value — they only cap it lower when the link needs it.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -255,6 +276,9 @@ struct BridgeSettingsView: View {
                         Text("30 fps").tag(30)
                         Text("60 fps").tag(60)
                     }
+                    Text("Always honoured exactly. No profile overrides your frame rate.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
                     Picker("Mirror max resolution", selection: $settings.mirrorMaxDimension) {
                         Text("Native (Full)").tag(0)
@@ -262,18 +286,23 @@ struct BridgeSettingsView: View {
                         Text("1600 px").tag(1600)
                         Text("1280 px").tag(1280)
                     }
+                    Text("A profile can only lower this cap, never raise it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
                     Picker("Wireless stream profile", selection: $settings.wirelessStreamProfile) {
-                        Text("Auto (Recommended — Adapts to USB / 5 GHz / Hotspot)").tag("auto")
-                        Text("Hotspot / 2.4 GHz Resilient (4 Mbps, 150 ms / 150 ms / 15 ms)").tag("hotspot")
-                        Text("5 GHz Wi-Fi Balanced (6 Mbps, 35 ms / 65 ms / 15 ms)").tag("balanced")
-                        Text("Zero-Buffer Native (0 ms — Clean 5 GHz LAN)").tag("low")
+                        ForEach(Self.selectableProfiles, id: \.id.rawValue) { spec in
+                            Text(spec.pickerTitle).tag(spec.id.rawValue as String)
+                        }
                     }
-                    Text("Auto picks USB (0 ms) whenever plugged in, 6 Mbps + 35/65 ms on 5 GHz Wi-Fi, and 4 Mbps + 150/150 ms on Mobile Hotspot / 2.4 GHz / Dual-Radio.")
+                    Text(currentFlagPreview)
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     Toggle("Auto-suppress macOS awdl0 during wireless cast", isOn: $settings.suppressAwdlDuringWirelessCast)
+                    Text("Applies instantly, including during an active wireless cast, and survives profile changes. Disabling restores awdl0 immediately.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     HStack(spacing: 6) {
                         Image(systemName: settings.awdlGuardConfigured ? "checkmark.circle.fill" : "info.circle")
                             .foregroundStyle(settings.awdlGuardConfigured ? .green : .secondary)

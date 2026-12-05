@@ -160,6 +160,8 @@ struct CastLaunchPlan: Sendable {
     let wifiFreqMhz: Int
     let args: [String]
     let serverCmdlineBytes: Int
+    /// True when the server command line could not fit the strict < 208 B budget.
+    let commandLineOverBudget: Bool
 }
 
 enum ScrcpyEnvironment {
@@ -445,73 +447,15 @@ enum ScrcpyEnvironment {
         return (String(data: d1, encoding: .utf8) ?? "") + (String(data: d2, encoding: .utf8) ?? "")
     }
 
-    /// Estimates the byte length of the `app_process` server command line that `scrcpy 5.0.1`
-    /// forwards to Android (Samsung Android 16/17 truncates `/proc/self/cmdline` past ~215 B).
-    /// Client-only flags (`--hwdec`, `--video-buffer`, `--audio-buffer`, `--audio-output-buffer`,
-    /// `--window-title`, `--push-target`, `--mouse-bind`, `-S`/`--turn-screen-off`,
-    /// `--mouse=uhid`, `--keyboard=uhid`) cost 0 server bytes.
+    /// Byte estimate of the `app_process` server command line, delegated to the shared,
+    /// table-driven model in `ScrcpyCommandLine` (client-only flags cost 0 bytes).
     static func estimateServerCmdlineBytes(_ args: [String]) -> Int {
-        // Base `app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info`
-        var bytes = 80
-        var idx = 0
-        func expandBitrate(_ raw: String) -> String {
-            let upper = raw.uppercased()
-            if upper.hasSuffix("M") {
-                return String(upper.dropLast()) + "000000"
-            }
-            if upper.hasSuffix("K") {
-                return String(upper.dropLast()) + "000"
-            }
-            return raw
-        }
-        while idx < args.count {
-            let a = args[idx]
-            func nextVal() -> String {
-                if idx + 1 < args.count {
-                    idx += 1
-                    return args[idx]
-                }
-                return ""
-            }
-            if a == "-b" || a == "--video-bit-rate" {
-                let v = expandBitrate(nextVal())
-                bytes += " video_bit_rate=\(v)".utf8.count
-            } else if a.hasPrefix("--video-bit-rate=") {
-                let v = expandBitrate(String(a.dropFirst("--video-bit-rate=".count)))
-                bytes += " video_bit_rate=\(v)".utf8.count
-            } else if a == "--max-fps" {
-                let v = nextVal()
-                bytes += " max_fps=\(v)".utf8.count
-            } else if a.hasPrefix("--max-fps=") {
-                let v = String(a.dropFirst("--max-fps=".count))
-                bytes += " max_fps=\(v)".utf8.count
-            } else if a == "-m" || a == "--max-size" {
-                let v = nextVal()
-                bytes += " max_size=\(v)".utf8.count
-            } else if a.hasPrefix("--max-size=") {
-                let v = String(a.dropFirst("--max-size=".count))
-                bytes += " max_size=\(v)".utf8.count
-            } else if a.hasPrefix("--new-display=") {
-                let v = String(a.dropFirst("--new-display=".count))
-                bytes += " new_display=\(v)".utf8.count
-            } else if a == "--no-vd-destroy-content" {
-                bytes += " vd_destroy_content=false".utf8.count
-            } else if a == "--no-audio" {
-                bytes += " audio=false".utf8.count
-            } else if a == "--keep-active" {
-                bytes += " keep_active=true".utf8.count
-            } else if a == "-w" || a == "--stay-awake" {
-                bytes += " stay_awake=true".utf8.count
-            } else if a.hasPrefix("--video-codec=") {
-                let v = String(a.dropFirst("--video-codec=".count))
-                bytes += " video_codec=\(v)".utf8.count
-            }
-            idx += 1
-        }
-        return bytes
+        ScrcpyCommandLine.estimate(args).bytes
     }
 
-    /// Builds the transport-adaptive `scrcpy 5.0.1` argument list and enforces `estimateServerCmdlineBytes < 210`.
+    /// Adapts AppKit-facing types to the pure, unit-tested `ScrcpyArgumentBuilder`.
+    /// Enforces the strict `< 208 B` Samsung server budget without ever deleting `--max-fps` or
+    /// `--no-vd-destroy-content`.
     static func buildArguments(
         serial: String,
         dexMode: Bool,
@@ -530,185 +474,31 @@ enum ScrcpyEnvironment {
         dexTurnScreenOff: Bool,
         useHidOnUsb: Bool,
         phoneDropFolder: String
-    ) -> (args: [String], serverBytes: Int) {
-        var args: [String] = ["-s", serial]
-
-        // Window title & client-side hardware decode (0 server bytes)
-        let titlePrefix = dexMode ? "Samsung DeX" : "AndroidBridge Mirror"
-        args.append("--window-title=\(titlePrefix) · \(transport.displayLabel)")
-        args.append("--hwdec=videotoolbox")
-
-        if stayAwake {
-            args.append("--stay-awake")
-        }
-
-        let cleanDrop = phoneDropFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanDrop.isEmpty {
-            let normalizedDrop = cleanDrop.hasSuffix("/") ? cleanDrop : (cleanDrop + "/")
-            args.append("--push-target=\(normalizedDrop)")
-        }
-
-        if !audioForwarding {
-            args.append("--no-audio")
-        }
-
-        // Resolve effective wireless tier
-        let resolvedProfile: String
-        if !transport.isWireless {
-            resolvedProfile = "usb"
-        } else if profile == "auto" {
-            if dualRadioWarning || transport == .wifi24GHz || (transport == .mobileHotspot && wifiFreqMhz < 5000) {
-                resolvedProfile = "auto_resilient"
-            } else if transport == .mobileHotspot {
-                resolvedProfile = "hotspot_fast"
-            } else {
-                resolvedProfile = "low"
-            }
-        } else {
-            resolvedProfile = profile
-        }
-
-        var bitrateMbps: Int
-        var maxFps: Int
-        var maxSize: Int = 0
-        var videoBufferMs: Int = 0
-        var audioBufferMs: Int = 0
-        var audioOutputBufferMs: Int = 10
-        var effectiveDexRes = dexResolution
-        var effectiveDexDpi = dexDpi
-
-        switch resolvedProfile {
-        case "usb":
-            bitrateMbps = dexMode ? (useHidOnUsb ? 8 : max(userBitrateMbps, 12)) : userBitrateMbps
-            maxFps = dexMode ? 60 : userMaxFps
-            maxSize = dexMode ? 0 : userMaxDimension
-            videoBufferMs = 0
-            audioBufferMs = 0
-            audioOutputBufferMs = 10
-
-        case "low":
-            // Zero-Buffer Native (0 ms — Clean 5 GHz LAN)
-            bitrateMbps = userBitrateMbps
-            maxFps = userMaxFps
-            maxSize = dexMode ? 0 : userMaxDimension
-            videoBufferMs = 0
-            audioBufferMs = 0
-            audioOutputBufferMs = 10
-
-        case "hotspot_fast":
-            // Auto on 5 GHz Mobile Hotspot (no dual-radio): 0 ms video buffer avoids 150 ms lag & TCP burst stalls
-            bitrateMbps = min(max(userBitrateMbps, 4), 6)
-            maxFps = userMaxFps
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1920) : 1920)
-            videoBufferMs = 0
-            audioBufferMs = 35
-            audioOutputBufferMs = 15
-
-        case "balanced":
-            // 5 GHz Wi-Fi LAN
-            bitrateMbps = min(max(userBitrateMbps, 4), 6)
-            maxFps = 60
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1920) : 1920)
-            videoBufferMs = 35
-            audioBufferMs = 65
-            audioOutputBufferMs = 15
-            if dexMode {
-                effectiveDexRes = "1920x1080"
-            }
-
-        case "auto_resilient":
-            // Auto on 2.4 GHz or Dual-Radio: low-jitter resilient fallback without 150 ms sluggishness
-            bitrateMbps = 4
-            maxFps = userMaxFps
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
-            videoBufferMs = 50
-            audioBufferMs = 80
-            audioOutputBufferMs = 15
-            if dexMode {
-                effectiveDexRes = "1920x1080"
-                effectiveDexDpi = 160
-            }
-
-        default:
-            // "hotspot" — Explicit Hotspot / 2.4 GHz Resilient (4 Mbps, 150 ms / 150 ms / 15 ms)
-            bitrateMbps = 4
-            maxFps = 60
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
-            videoBufferMs = 150
-            audioBufferMs = 150
-            audioOutputBufferMs = 15
-            if dexMode {
-                effectiveDexRes = "1920x1080"
-                effectiveDexDpi = 160
-            }
-        }
-
-        // Video bitrate (omit default 8M to save server cmdline bytes)
-        if bitrateMbps != 8 {
-            args.append(contentsOf: ["-b", "\(bitrateMbps)M"])
-        }
-        if maxFps > 0 {
-            args.append("--max-fps=\(maxFps)")
-        }
-
-        if dexMode {
-            args.append("--new-display=\(effectiveDexRes)/\(effectiveDexDpi)")
-            args.append("--no-vd-destroy-content")
-            if dexTurnScreenOff {
-                args.append("-S")
-            }
-            if !transport.isWireless && useHidOnUsb {
-                args.append("--mouse=uhid")
-                args.append("--keyboard=uhid")
-            } else {
-                // Disable scrcpy two-finger/right-click (Option+right-click still passes through)
-                // so right-click pops AndroidBridge's Send File / DragReadyChip context menu.
-                args.append("--mouse-bind=----:++++")
-            }
-        } else {
-            if maxSize > 0 {
-                args.append(contentsOf: ["-m", "\(maxSize)"])
-            }
-            if mirrorTurnScreenOff {
-                args.append("-S")
-            }
-            if !transport.isWireless && useHidOnUsb {
-                args.append("--mouse=uhid")
-                args.append("--keyboard=uhid")
-            } else {
-                args.append("--mouse-bind=----:++++")
-            }
-        }
-
-        // Client-only jitter & audio buffers (0 server bytes)
-        if videoBufferMs > 0 {
-            args.append("--video-buffer=\(videoBufferMs)")
-        }
-        if audioForwarding {
-            if audioBufferMs > 0 {
-                args.append("--audio-buffer=\(audioBufferMs)")
-            }
-            if audioOutputBufferMs > 0 {
-                args.append("--audio-output-buffer=\(audioOutputBufferMs)")
-            }
-        }
-
-        // Deterministic Samsung < 210 B server cmdline shedding
-        var serverBytes = estimateServerCmdlineBytes(args)
-        if serverBytes > 208 {
-            // 1. Shed --max-fps=60 (native refresh default)
-            if let idx = args.firstIndex(of: "--max-fps=60") {
-                args.remove(at: idx)
-                serverBytes = estimateServerCmdlineBytes(args)
-            }
-        }
-        if serverBytes > 208 {
-            // 2. Shed --no-vd-destroy-content as last resort
-            args.removeAll { $0 == "--no-vd-destroy-content" }
-            serverBytes = estimateServerCmdlineBytes(args)
-        }
-
-        return (args, serverBytes)
+    ) -> (args: [String], serverBytes: Int, overBudget: Bool) {
+        let input = ScrcpyArgumentBuilder.Input(
+            serial: serial,
+            dexMode: dexMode,
+            transportIsWireless: transport.isWireless,
+            mobileHotspot: transport == .mobileHotspot,
+            transportLabel: transport.displayLabel,
+            dualRadioWarning: dualRadioWarning,
+            wifiFreqMhz: wifiFreqMhz,
+            profile: profile,
+            userBitrateMbps: userBitrateMbps,
+            userMaxFps: userMaxFps,
+            userMaxDimension: userMaxDimension,
+            audioForwarding: audioForwarding,
+            stayAwake: stayAwake,
+            mirrorTurnScreenOff: mirrorTurnScreenOff,
+            dexResolution: dexResolution,
+            dexDpi: dexDpi,
+            dexTurnScreenOff: dexTurnScreenOff,
+            useHidOnUsb: useHidOnUsb,
+            phoneDropFolder: phoneDropFolder
+        )
+        let out = ScrcpyArgumentBuilder.build(input)
+        NSLog("AndroidBridge/Cast: profile=\(out.resolved.id.rawValue) \(CastFlagSummary.describe(out.resolved, dexMode: dexMode)) cmdline=\(out.serverBytes)B budget=\(ScrcpyCommandLine.budget)B overBudget=\(out.overBudget)")
+        return (out.args, out.serverBytes, out.overBudget)
     }
 
     private static func parseKV(_ text: String) -> [String: String] {
@@ -748,6 +538,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
     private(set) var isStreaming: Bool = false
     var isCastActive: Bool { isCasting }
+    /// True while a wireless (Wi-Fi / hotspot) Mirror or DeX session is streaming.
+    var isWirelessCast: Bool { isCasting && activeIsWireless }
 
     private var activeProcess: Process?
     private var adoptedPID: pid_t = 0
@@ -961,7 +753,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 dualRadioWarning: preflight.dualRadioWarning,
                 wifiFreqMhz: preflight.wifiFreqMhz,
                 args: built.args,
-                serverCmdlineBytes: built.serverBytes
+                serverCmdlineBytes: built.serverBytes,
+                commandLineOverBudget: built.overBudget
             )
 
             await MainActor.run { [weak self] in
@@ -1130,7 +923,10 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 ).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !q.isEmpty {
                     resolvedDid = q
-                    await MainActor.run { CastControlBar.shared.cachedDexDisplayId = q }
+                    await MainActor.run {
+                        CastControlBar.shared.cachedDexDisplayId = q
+                        DragBridgeController.shared.refreshPhoneDragTargetIfNeeded()
+                    }
                 }
             }
             var args = ["-s", serialSnap, "shell", "input"]
@@ -1232,6 +1028,18 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     // MARK: - Spawn & Teardown
 
     private func spawnScrcpy(plan: CastLaunchPlan, useHid: Bool) {
+        // A truncated server command line is not a supported fallback: Samsung silently ignores the
+        // tail, which is how --no-vd-destroy-content and --max-fps used to disappear. Refuse instead.
+        if plan.commandLineOverBudget {
+            NSLog("AndroidBridge/Cast: refusing to launch, server cmdline \(plan.serverCmdlineBytes)B exceeds \(ScrcpyCommandLine.budget)B")
+            lastDiagnosticsSummary = "Command line \(plan.serverCmdlineBytes)B exceeds \(ScrcpyCommandLine.budget)B budget — lower Mirror resolution or bitrate"
+            presentAlert(
+                title: "Cast Settings Too Large",
+                message: "The generated scrcpy command line needs \(plan.serverCmdlineBytes) bytes but Android only accepts \(ScrcpyCommandLine.budget). Lower Mirror resolution or bitrate, then try again."
+            )
+            applyIsolation(active: false, dexMode: false, isWireless: false)
+            return
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: plan.scrcpyPath)
         proc.arguments = plan.args
@@ -1275,18 +1083,20 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             }
         }
 
-        // Engage full Mac + Android cast isolation BEFORE launching scrcpy
+        // Publish session identity BEFORE isolation so the AWDL decision sees the live transport.
+        activeIsWireless = plan.transport.isWireless
+        isCasting = true
+        activeDexMode = plan.dexMode
+        activeTransportLabel = plan.transport.displayLabel
+
+        // Engage full Mac + Android cast isolation (also applies / restores awdl0) before launching scrcpy
         applyIsolation(active: true, dexMode: plan.dexMode, isWireless: plan.transport.isWireless)
 
         userRequestedStop = false
         activeProcess = proc
         activeSerial = plan.serial
         activeAdbPath = plan.adbPath
-        activeIsWireless = plan.transport.isWireless
         activeStartedAt = Date()
-        isCasting = true
-        activeDexMode = plan.dexMode
-        activeTransportLabel = plan.transport.displayLabel
         dualRadioWarning = plan.dualRadioWarning
         lastDiagnosticsSummary = "\(plan.dexMode ? "DeX" : "Mirror") · \(plan.transport.displayLabel) · cmdline \(plan.serverCmdlineBytes)B"
         BridgeSettingsStore.shared.castSettingsDirty = false
@@ -1342,7 +1152,6 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         adoptedExitSource = nil
         activeSerial = ""
         activeAdbPath = ""
-        activeIsWireless = false
         activeHidMode = false
         activeStartedAt = nil
         userRequestedStop = false
@@ -1350,6 +1159,9 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         isCasting = false
         activeDexMode = false
         activeTransportLabel = ""
+        // Clear transport before the (possibly late) AWDL sync below so the guard cannot keep
+        // suppression engaged after teardown.
+        activeIsWireless = false
         dualRadioWarning = false
         isControlBarVisible = false
         CastControlBar.shared.hide()
@@ -1399,10 +1211,26 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         WirelessAdbAutoConnector.shared.setCastActive(active)
         // Keep DragBridgeController right-click (two-finger tap -> Send File / DragReadyChip) active in BOTH Mirror & DeX.
         DragBridgeController.shared.setDexCastActive(false)
+        // Tell the phone which display to host the single drag receiver on; disarm when the cast ends.
+        DragBridgeController.shared.syncPhoneDragTarget()
 
-        if active && isWireless && BridgeSettingsStore.shared.suppressAwdlDuringWirelessCast {
+        syncAwdlSuppressionForCurrentSession()
+    }
+
+    /// Single place that decides whether awdl0 must be down right now.
+    ///
+    /// Previously this ran only inside `applyIsolation` (cast start / stop), so flipping the
+    /// Settings toggle mid-cast either did nothing or restored awdl0 forever. Every path that can
+    /// change either input — cast start/stop, the Settings toggle, a profile/AWDL re-apply — calls
+    /// this, so suppression always matches "wireless cast active AND preference enabled".
+    func syncAwdlSuppressionForCurrentSession() {
+        let shouldSuppress = isCasting
+            && activeIsWireless
+            && BridgeSettingsStore.shared.suppressAwdlDuringWirelessCast
+            && isolationEngagedForCast
+        if shouldSuppress {
             AwdlGuard.shared.suppressIfConfigured()
-        } else if !active {
+        } else {
             AwdlGuard.shared.restoreIfSuppressed(synchronous: false)
         }
     }

@@ -220,8 +220,11 @@ final class TransferEngine: @unchecked Sendable {
     var onDragStarted: (@Sendable (_ dragId: String, _ mimeTypes: [String], _ estimatedCount: Int, _ dropNormX: Double, _ dropNormY: Double, _ displayId: Int, _ displayWidth: Int, _ displayHeight: Int) -> Void)?
     var onDragPayload: (@Sendable (_ dragId: String, _ items: [AgentDragItem]) -> Void)?
     var onDragEnded: (@Sendable (_ dragId: String, _ success: Bool) -> Void)?
-    var onCaptureArmed: (@Sendable (_ dragId: String) -> Void)?
-    var onAgentStatus: (@Sendable (_ canDrawOverlays: Bool) -> Void)?
+    var onCaptureArmed: (@Sendable (_ dragId: String, _ armed: Bool, _ displayId: Int) -> Void)?
+    var onAgentStatus: (@Sendable (_ canDrawOverlays: Bool, _ overlayDisplayIds: [Int]) -> Void)?
+    var onDragFailed: (@Sendable (_ dragId: String, _ reasonCode: String) -> Void)?
+    /// Fired when the phone described fewer items than the ClipData actually carried.
+    var onDragPayloadPartial: (@Sendable (_ dragId: String, _ items: [AgentDragItem], _ described: Int, _ expected: Int) -> Void)?
     var onConnectionChanged: (@Sendable (_ connected: Bool, _ deviceName: String) -> Void)?
 
     private final class ThumbRequestState {
@@ -1154,6 +1157,12 @@ final class TransferEngine: @unchecked Sendable {
                 sendJSON(["type": "ensure_overlays"])
             } else {
                 pendingNotificationSyncAfterCast = true
+                // A wireless cast deliberately drops the USB agent lane, so the display-scoped drag
+                // target must be re-announced on the new TLS lane or the phone keeps the stale (or
+                // no) overlay host for the rest of the session.
+                Task { @MainActor in
+                    DragBridgeController.shared.syncPhoneDragTarget(force: true)
+                }
             }
             let serialSnap = establishedLane == .usbAdb ? activeSerial : activeWifiHost
             onConnectionChanged?(true, serialSnap)
@@ -1183,13 +1192,16 @@ final class TransferEngine: @unchecked Sendable {
 
         case "capture_armed":
             let dragId = json["dragId"] as? String ?? ""
-            onCaptureArmed?(dragId)
+            let displayId = (json["displayId"] as? NSNumber)?.intValue ?? 0
+            let armed = (json["armed"] as? Bool) ?? true
+            onCaptureArmed?(dragId, armed, displayId)
 
         case "agent_status":
             let canDraw = (json["canDrawOverlays"] as? Bool) ?? true
-            onAgentStatus?(canDraw)
+            let ids = (json["overlayDisplayIds"] as? [NSNumber])?.map { $0.intValue } ?? []
+            onAgentStatus?(canDraw, ids)
             Task { @MainActor in
-                BridgeSettingsStore.shared.updatePhoneOverlayStatus(canDraw)
+                BridgeSettingsStore.shared.updatePhoneOverlayStatus(canDraw, armedDisplays: ids)
             }
 
         case "battery":
@@ -1232,6 +1244,8 @@ final class TransferEngine: @unchecked Sendable {
 
         case "drag_payload":
             let dragId = json["dragId"] as? String ?? ""
+            let expectedCount = (json["expectedCount"] as? NSNumber)?.intValue
+            let describedCount = (json["describedCount"] as? NSNumber)?.intValue
             let rawItems = json["items"] as? [[String: Any]] ?? []
             let parsed = rawItems.map { item in
                 AgentDragItem(
@@ -1242,7 +1256,16 @@ final class TransferEngine: @unchecked Sendable {
                     isDir: (item["isDir"] as? Bool) ?? false
                 )
             }
-            onDragPayload?(dragId, parsed)
+            if let expectedCount, expectedCount > 0, let describedCount, describedCount < expectedCount {
+                onDragPayloadPartial?(dragId, parsed, describedCount, expectedCount)
+            } else {
+                onDragPayload?(dragId, parsed)
+            }
+
+        case "drag_failed":
+            let dragId = json["dragId"] as? String ?? ""
+            let reason = json["reason_code"] as? String ?? "unknown"
+            onDragFailed?(dragId, reason)
 
         case "drag_ended":
             let dragId = json["dragId"] as? String ?? ""
@@ -1818,6 +1841,16 @@ final class TransferEngine: @unchecked Sendable {
 
     func captureDragDrop(dragId: String, displayId: Int) {
         sendJSON(["type": "capture_drag_drop", "dragId": dragId, "displayId": displayId])
+    }
+
+    /// Tells the phone which display the active Mirror/DeX session is really driving, so its drag
+    /// overlay host is attached to exactly that display (kept as a 1x1 idle probe outside drags).
+    func setActiveCastDisplay(dragOutEnabled: Bool, displayId: Int) {
+        sendJSON([
+            "type": "set_active_cast_display",
+            "enabled": dragOutEnabled,
+            "displayId": displayId,
+        ])
     }
 
     func releaseDrag(dragId: String) {

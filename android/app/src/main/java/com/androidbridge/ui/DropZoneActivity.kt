@@ -100,14 +100,21 @@ class DropZoneActivity : Activity() {
                 hintLabel.visibility = View.VISIBLE
                 val dm = resources.displayMetrics
                 val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.displayId ?: 0 else 0
-                BridgeAgentService.instance?.notifyDragStarted(
-                    dragId = dragId,
-                    mimeTypes = mimes,
-                    estimatedCount = maxOf(1, mimes.size),
-                    displayId = dispId,
-                    displayWidth = dm.widthPixels,
-                    displayHeight = dm.heightPixels,
-                )
+                // The overlay host in this same process usually owns the drag already; forwarding a
+                // second `drag_started` would fork one drag into two sessions on the Mac.
+                val overlayOwnsDrag = BridgeAgentService.instance?.hasActiveDragOverlayHosts() == true
+                if (!overlayOwnsDrag) {
+                    // ClipDescription mimeTypeCount is not an item count — report 0 (unknown) so the
+                    // Mac never shows a fabricated "1 item"/"N items" estimate.
+                    BridgeAgentService.instance?.notifyDragStarted(
+                        dragId = dragId,
+                        mimeTypes = mimes,
+                        estimatedCount = 0,
+                        displayId = dispId,
+                        displayWidth = dm.widthPixels,
+                        displayHeight = dm.heightPixels,
+                    )
+                }
                 Log.i(TAG, "ACTION_DRAG_STARTED dragId=$dragId mimes=$mimes")
                 return true
             }
