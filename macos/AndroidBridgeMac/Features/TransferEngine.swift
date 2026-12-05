@@ -109,6 +109,10 @@ final class TransferEngine: @unchecked Sendable {
         setScrcpyActive(active)
     }
 
+    private static func isWirelessSerial(_ serial: String) -> Bool {
+        serial.contains(":") || serial.contains("_adb-tls")
+    }
+
     func setScrcpyActive(_ active: Bool) {
         stateLock.lock()
         _isScrcpyActive = active
@@ -117,14 +121,20 @@ final class TransferEngine: @unchecked Sendable {
             if active {
                 self.trackerRetryWork?.cancel()
                 self.trackerRetryWork = nil
+                let oldTracker = self.trackerConnection
+                self.trackerConnection = nil
+                oldTracker?.cancel()
                 self.agentReconnectWork?.cancel()
                 self.agentReconnectWork = nil
                 self.reconnectWorkItem?.cancel()
                 self.reconnectWorkItem = nil
+                self.wifiHostTryIndex = 0
+                self.reconnectAttempt = 0
                 // If TransferEngine is multiplexed over a wireless ADB forward, release it during
                 // scrcpy so video/audio get 100% exclusive use of the wireless adbd socket, and
                 // immediately switch to direct :7789 Wi-Fi TLS so Send-File / DragChip stays instant.
-                let isWireless = self.activeSerial.contains(":") || self.activeSerial.contains("_adb-tls")
+                let effectiveSerial = self.activeSerial.isEmpty ? self.currentActiveSerial : self.activeSerial
+                let isWireless = Self.isWirelessSerial(effectiveSerial) || Self.isWirelessSerial(self.currentActiveSerial)
                 if isWireless && self.activeLaneCandidate == .usbAdb {
                     let old = self.connection
                     self.connection = nil
@@ -132,14 +142,18 @@ final class TransferEngine: @unchecked Sendable {
                     self.isConnected = false
                     self.isConnecting = false
                     self.isAuthenticated = false
+                    self.activeLaneCandidate = .disconnected
+                    self.activeWifiHost = ""
+                    self.stateLock.lock()
+                    self._activeTransportLane = .disconnected
+                    self.stateLock.unlock()
                     self.cleanupActiveForward()
-                    self.seedWifiHostFromSerialIfNeeded()
                     _ = self.tryOpenWifiTlsLane()
-                } else if isWireless && !self.isConnected && !self.isConnecting {
-                    self.seedWifiHostFromSerialIfNeeded()
+                } else if (isWireless || (effectiveSerial.isEmpty && self.canUseWifiTlsLane)) && !self.isConnected && !self.isConnecting {
                     _ = self.tryOpenWifiTlsLane()
                 }
             } else {
+                self.wifiHostTryIndex = 0
                 if self.isStarted && !self.isAsleep && self.trackerConnection == nil {
                     self.trackerBackoffIndex = 0
                     self.startAdbDeviceTracker()
@@ -259,7 +273,13 @@ final class TransferEngine: @unchecked Sendable {
             self.wifiAgentPort = resolvedPort
             self.wifiHostTryIndex = 0
             if self.isStarted && !self.isAsleep && !self.isConnected && !self.isConnecting && !resolvedHosts.isEmpty {
-                self.ensureConnected()
+                if self.isScrcpyActive {
+                    if self.canUseWifiTlsLane {
+                        _ = self.tryOpenWifiTlsLane()
+                    }
+                } else {
+                    self.ensureConnected()
+                }
             }
         }
     }
@@ -278,6 +298,9 @@ final class TransferEngine: @unchecked Sendable {
                 return
             }
             if self.isScrcpyActive {
+                if !self.isConnected && !self.isConnecting && !self.isAsleep && Self.isWirelessSerial(serial) {
+                    _ = self.tryOpenWifiTlsLane()
+                }
                 return
             }
             if serialChanged && (self.isConnected || self.isConnecting) {
@@ -456,7 +479,13 @@ final class TransferEngine: @unchecked Sendable {
                 agentReconnectWork = nil
                 connection?.cancel()
             } else if !isConnected && !isConnecting && !wifiAgentHosts.isEmpty {
-                ensureConnected()
+                if isScrcpyActive {
+                    if canUseWifiTlsLane {
+                        _ = tryOpenWifiTlsLane()
+                    }
+                } else {
+                    ensureConnected()
+                }
             }
             return
         }
@@ -471,7 +500,13 @@ final class TransferEngine: @unchecked Sendable {
             NotificationCenter.default.post(name: Self.adbDeviceDetectedNotification, object: nil, userInfo: ["serial": chosen])
         }
         if !isConnected && !isConnecting {
-            ensureConnected(explicitSerial: chosen)
+            if isScrcpyActive {
+                if canUseWifiTlsLane {
+                    _ = tryOpenWifiTlsLane()
+                }
+            } else {
+                ensureConnected(explicitSerial: chosen)
+            }
         }
     }
 
@@ -499,16 +534,25 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func scheduleAgentReconnect() {
-        // RC-LAG60: Completely pause background agent reconnects while Mirror/DeX is streaming.
-        // setScrcpyActive(false) resumes immediately when scrcpy closes.
-        guard isStarted, !isAsleep, !isScrcpyActive, (hasActiveDevice || canUseWifiTlsLane), !isConnected, !isConnecting else { return }
+        // RC-LAG60: Pause background ADB reconnects while Mirror/DeX is streaming.
+        // During wireless cast, only cycle remaining :7789 Wi-Fi TLS hosts (never ADB).
+        guard isStarted, !isAsleep, (hasActiveDevice || canUseWifiTlsLane), !isConnected, !isConnecting else { return }
+        if isScrcpyActive {
+            guard canUseWifiTlsLane, wifiHostTryIndex < wifiAgentHosts.count else { return }
+        }
         let delays: [TimeInterval] = [2.0, 5.0, 15.0, 60.0]
         let delay = delays[min(agentBackoffIndex, delays.count - 1)]
         agentBackoffIndex = min(agentBackoffIndex + 1, delays.count - 1)
         agentReconnectWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isStarted, !self.isAsleep, !self.isScrcpyActive, (self.hasActiveDevice || self.canUseWifiTlsLane), !self.isConnected, !self.isConnecting else { return }
-            self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
+            guard let self, self.isStarted, !self.isAsleep, !self.isConnected, !self.isConnecting else { return }
+            if self.isScrcpyActive {
+                guard self.canUseWifiTlsLane, self.wifiHostTryIndex < self.wifiAgentHosts.count else { return }
+                _ = self.tryOpenWifiTlsLane()
+            } else {
+                guard self.hasActiveDevice || self.canUseWifiTlsLane else { return }
+                self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
+            }
         }
         agentReconnectWork = work
         ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
@@ -521,13 +565,38 @@ final class TransferEngine: @unchecked Sendable {
         reconnectWorkItem = nil
         agentReconnectWork?.cancel()
         agentReconnectWork = nil
+        if isScrcpyActive {
+            let fallbackSerial = !activeSerial.isEmpty ? activeSerial : (!currentActiveSerial.isEmpty ? currentActiveSerial : nil)
+            if let serial = explicitSerial ?? fallbackSerial {
+                activeSerial = serial
+                stateLock.lock()
+                _hasActiveDevice = true
+                _currentSerial = serial
+                stateLock.unlock()
+                if !Self.isWirelessSerial(serial), let port = establishAdbForward(serial: serial) {
+                    activeLaneCandidate = .usbAdb
+                    activeWifiHost = ""
+                    openTCPConnection(port: port)
+                    return
+                }
+            }
+            if tryOpenWifiTlsLane() {
+                return
+            }
+            isConnecting = false
+            if canUseWifiTlsLane {
+                scheduleAgentReconnect()
+            }
+            return
+        }
         if let serial = explicitSerial ?? resolveOnlineSerial() {
             activeSerial = serial
             stateLock.lock()
             _hasActiveDevice = true
             _currentSerial = serial
             stateLock.unlock()
-            let isWirelessSerial = serial.contains(":") || serial.contains("_adb-tls")
+            seedWifiHostFromSerialIfNeeded()
+            let isWirelessSerial = Self.isWirelessSerial(serial)
             // RC-POSTSET-5: On wireless ADB, prefer direct :7789 Wi-Fi TLS first so TransferEngine
             // traffic stays completely off scrcpy's shared wireless adbd socket.
             if isWirelessSerial && canUseWifiTlsLane && tryOpenWifiTlsLane() {
@@ -557,9 +626,14 @@ final class TransferEngine: @unchecked Sendable {
 
     private func tryOpenWifiTlsLane() -> Bool {
         seedWifiHostFromSerialIfNeeded()
-        guard canUseWifiTlsLane else { return false }
+        guard canUseWifiTlsLane,
+              NWEndpoint.Port(rawValue: wifiAgentPort) != nil,
+              let fp = KeychainManager.loadFingerprint(), !fp.isEmpty else {
+            return false
+        }
         let host = wifiAgentHosts[wifiHostTryIndex % wifiAgentHosts.count]
         wifiHostTryIndex += 1
+        isConnecting = true
         activeLaneCandidate = .wifiTls
         activeWifiHost = host
         openWifiTLSConnection(host: host, port: wifiAgentPort)
@@ -808,18 +882,34 @@ final class TransferEngine: @unchecked Sendable {
         readBuffer.removeAll(keepingCapacity: true)
 
         let canRetry = hasActiveDevice || canUseWifiTlsLane
-        if isStarted && !isAsleep && !isScrcpyActive && !wasAuthenticated && canRetry && reconnectAttempt < 4 {
-            let graceDelays: [TimeInterval] = [0.25, 0.5, 1.0, 2.0]
-            let delay = graceDelays[min(reconnectAttempt, graceDelays.count - 1)]
-            reconnectAttempt += 1
-            reconnectWorkItem?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.isStarted, !self.isAsleep, (self.hasActiveDevice || self.canUseWifiTlsLane) else { return }
-                self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
+        if isStarted && !isAsleep && !wasAuthenticated {
+            if isScrcpyActive {
+                if canUseWifiTlsLane && wifiHostTryIndex < wifiAgentHosts.count {
+                    let graceDelays: [TimeInterval] = [0.25, 0.5, 1.0, 2.0]
+                    let delay = graceDelays[min(reconnectAttempt, graceDelays.count - 1)]
+                    reconnectAttempt += 1
+                    reconnectWorkItem?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, self.isStarted, !self.isAsleep, self.isScrcpyActive, !self.isConnected, !self.isConnecting else { return }
+                        _ = self.tryOpenWifiTlsLane()
+                    }
+                    reconnectWorkItem = work
+                    ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
+                    return
+                }
+            } else if canRetry && reconnectAttempt < 4 {
+                let graceDelays: [TimeInterval] = [0.25, 0.5, 1.0, 2.0]
+                let delay = graceDelays[min(reconnectAttempt, graceDelays.count - 1)]
+                reconnectAttempt += 1
+                reconnectWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.isStarted, !self.isAsleep, !self.isScrcpyActive, (self.hasActiveDevice || self.canUseWifiTlsLane) else { return }
+                    self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
+                }
+                reconnectWorkItem = work
+                ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
+                return
             }
-            reconnectWorkItem = work
-            ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
-            return
         }
 
         pendingJSONFrames.removeAll(keepingCapacity: false)
@@ -998,6 +1088,7 @@ final class TransferEngine: @unchecked Sendable {
             lastAttemptedAuthMode = ""
             reconnectAttempt = 0
             agentBackoffIndex = 0
+            wifiHostTryIndex = 0
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
             agentReconnectWork?.cancel()
