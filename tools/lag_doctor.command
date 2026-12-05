@@ -1106,12 +1106,16 @@ class CastTestRunner:
 
 def analyze_test_run(runner: CastTestRunner, actual_sec: float) -> dict:
     samples = runner.fps_samples
+    min_expected_sec = max(1.0, runner.duration_sec * 0.8) if runner.duration_sec > 0 else 0.0
     if not samples:
         return {
             "name": runner.name,
-            "status": "NO_FPS_OUTPUT",
+            "status": "INCONCLUSIVE",
+            "inconclusive_reason": f"NO_FPS_OUTPUT ({round(actual_sec, 1)}s / {runner.duration_sec}s, exit={runner.scrcpy_exit_code})",
             "setup": runner.setup_desc,
+            "expected_s": runner.duration_sec,
             "elapsed_s": round(actual_sec, 1),
+            "sample_count": 0,
             "under_30_count": 0,
             "active_stall_readings": 0,
             "stall_episodes": [],
@@ -1193,10 +1197,20 @@ def analyze_test_run(runner: CastTestRunner, actual_sec: float) -> dict:
     active_stall_readings = len(true_stall_samples)
     longest_stall_s = max((ep["duration_s"] for ep in episodes), default=0)
 
+    early_exit = actual_sec < min_expected_sec
+    status = "INCONCLUSIVE" if early_exit else "COMPLETED"
+    inconclusive_reason = (
+        f"EARLY_EXIT ({round(actual_sec, 1)}s / {runner.duration_sec}s, exit={runner.scrcpy_exit_code})"
+        if early_exit
+        else ""
+    )
+
     return {
         "name": runner.name,
-        "status": "COMPLETED",
+        "status": status,
+        "inconclusive_reason": inconclusive_reason,
         "setup": runner.setup_desc,
+        "expected_s": runner.duration_sec,
         "elapsed_s": round(actual_sec, 1),
         "sample_count": len(samples),
         "baseline_fps": baseline_fps,
@@ -1401,6 +1415,16 @@ def run_self_test() -> int:
     assert len(corrs) == 1 and "CONTACTS_SYNC" in corrs[0]["events"][0]
     assert "R5CW123456A" not in corrs[0]["events"][0], "PII leak in sanitized event!"
     assert "192.168.1.55" not in corrs[0]["events"][0], "IP leak in sanitized event!"
+
+    early = CastTestRunner("T-WIFI-BRIDGE", "Mocked early exit", "/bin/echo", "/bin/echo", "R5CW123456A", "192.168.1.55", 35)
+    early.fps_samples = [(t0 + 1, 60.0, 0, "60 fps"), (t0 + 2, 60.0, 0, "60 fps")]
+    early_res = analyze_test_run(early, 11.8)
+    assert early_res["status"] == "INCONCLUSIVE", f"expected INCONCLUSIVE for early exit, got {early_res['status']}"
+
+    empty = CastTestRunner("T-WIFI-APP", "Mocked empty fps", "/bin/echo", "/bin/echo", "R5CW123456A", "192.168.1.55", 35)
+    empty_res = analyze_test_run(empty, 35.0)
+    assert empty_res["status"] == "INCONCLUSIVE", f"expected INCONCLUSIVE for NO_FPS_OUTPUT, got {empty_res['status']}"
+
     log(f"Self-test PASSED: {verdict}")
     return 0
 
@@ -1419,6 +1443,7 @@ def main() -> int:
     log("==================================================================")
     log(f"AndroidBridge Lag Doctor — Mode: {mode_label}")
     log("Read-only diagnostics + standalone A1-A5 tests (zero sudo, zero settings edits)")
+    log("Note: Uses standalone scrcpy flags (--video-bit-rate=8M --max-fps=60), NOT AndroidBridge Auto launch profile.")
     log("Tip: If possible, leave phone unlocked playing a looping video during tests.")
     log("==================================================================")
 
@@ -1623,6 +1648,7 @@ def main() -> int:
     lines.append(f"# AndroidBridge Lag Doctor Report (`{ts_slug}`)")
     lines.append("")
     lines.append(f"- **Mode:** `{mode_label}` (`{duration_sec}s` per active test)")
+    lines.append("- **Harness Scope:** Standalone `scrcpy --video-bit-rate=8M --max-fps=60 --keep-active --print-fps` diagnostic probe — does **NOT** test AndroidBridge's app-launched `Auto` profile (`hotspot_fast` / `auto_resilient` / `AwdlGuard` / DeX flags).")
     lines.append(f"- **Link Topology:** **`{net_info.get('link_topology', 'UNKNOWN')}`**")
     lines.append(f"- **Phone Model / OS:** `{sanitize_text(net_info.get('phone_props') or 'unavailable')}`")
     lines.append(f"- **State Restored:** `com.androidbridge` re-enabled = `YES` | `AndroidBridgeMac` restored = `{'YES' if mac_app_was_running else 'N/A (was not running)'}`")
@@ -1632,7 +1658,18 @@ def main() -> int:
     for r in results:
         nm = r["name"]
         st = r.get("status", "UNKNOWN")
-        if st != "COMPLETED":
+        if st == "INCONCLUSIVE":
+            reason = sanitize_text(r.get("inconclusive_reason") or "incomplete run")
+            if r.get("sample_count", 0) > 0:
+                ts_cnt = r.get("active_stall_readings", r["under_30_count"])
+                lines.append(
+                    f"- **`{nm}` Verdict:** `INCONCLUSIVE` ({reason}) — partial window: "
+                    f"`{ts_cnt}` true stalls (`{r['under_30_count']}` raw `<30 fps`), "
+                    f"avg `{r['avg_fps']} fps`, `{r['skipped_frames_total']}` skipped frames."
+                )
+            else:
+                lines.append(f"- **`{nm}` Verdict:** `INCONCLUSIVE` ({reason})")
+        elif st != "COMPLETED":
             lines.append(f"- **`{nm}` Verdict:** `{st}`")
         else:
             ts_cnt = r.get("active_stall_readings", r["under_30_count"])
@@ -1655,12 +1692,19 @@ def main() -> int:
 
     lines.append("## 2. A1 Standalone Test Summary Table")
     lines.append("")
+    lines.append("> Standalone `scrcpy` probe flags above do not exercise AndroidBridge's in-app `Auto` launch profile.")
+    lines.append("")
     lines.append("| Test | Setup | Status | True Stalls (`<30fps`) | Longest Stall | Avg / Med FPS | Skipped Frames | Ping `>100ms` Spikes | Stall Timestamps |")
     lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
     for r in results:
-        if r.get("status") != "COMPLETED":
-            lines.append(f"| `{r['name']}` | {sanitize_text(r.get('setup', ''))} | `{r['status']}` | — | — | — | — | — | — |")
+        st = r.get("status", "UNKNOWN")
+        if st not in ("COMPLETED", "INCONCLUSIVE"):
+            lines.append(f"| `{r['name']}` | {sanitize_text(r.get('setup', ''))} | `{st}` | — | — | — | — | — | — |")
             continue
+        if st == "INCONCLUSIVE" and r.get("sample_count", 0) == 0:
+            lines.append(f"| `{r['name']}` | {sanitize_text(r.get('setup', ''))} | `INCONCLUSIVE ({sanitize_text(r.get('inconclusive_reason', 'no output'))})` | — | — | — | — | `{len(r.get('ping_spikes', []))}/{r.get('ping_total', 0)}` | — |")
+            continue
+        status_cell = f"`INCONCLUSIVE ({r['elapsed_s']}s/{r.get('expected_s', duration_sec)}s)`" if st == "INCONCLUSIVE" else f"`OK ({r['elapsed_s']}s)`"
         ts_cnt = r.get("active_stall_readings", r["under_30_count"])
         ep_strs = [
             f"`{epoch_to_hms(ep['start_ts'])}` ({ep['duration_s']}s, min {ep['min_fps']:.0f}fps, +{ep['skipped_after']}skip)"
@@ -1669,7 +1713,7 @@ def main() -> int:
         if len(r["stall_episodes"]) > 12:
             ep_strs.append(f"*(+{len(r['stall_episodes']) - 12} more)*")
         lines.append(
-            f"| `{r['name']}` | {sanitize_text(r['setup'])} | `OK ({r['elapsed_s']}s)` | "
+            f"| `{r['name']}` | {sanitize_text(r['setup'])} | {status_cell} | "
             f"**{ts_cnt}** (`{r['under_30_count']}`) | `{r['longest_stall_s']}s` | `{r['avg_fps']}` / `{r.get('baseline_fps', 0)}` | "
             f"`{r['skipped_frames_total']}` ({r['skipped_bursts']} bursts) | `{len(r['ping_spikes'])}/{r['ping_total']}` | "
             f"{', '.join(ep_strs) if ep_strs else 'None'} |"
