@@ -355,9 +355,9 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func syncCastStateOrRestartWebRtc() {
-        if ScreenMirrorWindow.shared.isCastActive {
-            _ = send(type: .castState, fields: ["active": true, "dex": ScreenMirrorWindow.shared.activeDexMode])
-        } else {
+        let active = ScreenMirrorWindow.shared.isCastActive
+        _ = send(type: .castState, fields: ["active": active, "dex": active ? ScreenMirrorWindow.shared.activeDexMode : false])
+        if !active {
             webRtc.restartIfIdle()
         }
     }

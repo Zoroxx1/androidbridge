@@ -115,6 +115,7 @@ class BridgeService : Service() {
     private var lastTrafficAt: Long = System.currentTimeMillis()
 
     private var scrcpyDisplayListener: DisplayManager.DisplayListener? = null
+    private val scrcpyDisplayIds = mutableSetOf<Int>()
 
     private val castWsDisconnectGraceTask = Runnable {
         wsCastStateActive = false
@@ -253,23 +254,28 @@ class BridgeService : Service() {
         Log.i(TAG, "entered low-power mode after 60s idle")
     }
 
-    private fun hasActiveScrcpyDisplay(): Boolean {
+    private fun scanScrcpyDisplayIds(): Set<Int> {
         return try {
-            val dm = getSystemService(DisplayManager::class.java) ?: return false
-            if (dm.displays.any { d -> d.name?.contains("scrcpy", ignoreCase = true) == true }) {
-                return true
+            val dm = getSystemService(DisplayManager::class.java) ?: return emptySet()
+            val ids = mutableSetOf<Int>()
+            for (d in dm.displays) {
+                if (d.name?.contains("scrcpy", ignoreCase = true) == true) ids.add(d.displayId)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val allDisplays = dm.getDisplays("android.hardware.display.category.ALL_INCLUDING_DISABLED")
-                if (allDisplays?.any { d -> d.name?.contains("scrcpy", ignoreCase = true) == true } == true) {
-                    return true
+                if (allDisplays != null) {
+                    for (d in allDisplays) {
+                        if (d.name?.contains("scrcpy", ignoreCase = true) == true) ids.add(d.displayId)
+                    }
                 }
             }
-            false
+            ids
         } catch (_: Throwable) {
-            false
+            emptySet()
         }
     }
+
+    private fun hasActiveScrcpyDisplay(): Boolean = scanScrcpyDisplayIds().isNotEmpty()
 
     private fun updateExternalCastActive(active: Boolean, source: String) {
         val prev: Boolean
@@ -311,11 +317,25 @@ class BridgeService : Service() {
         val dm = getSystemService(DisplayManager::class.java) ?: return
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {
-                if (hasActiveScrcpyDisplay()) updateExternalCastActive(true, "display_added:$displayId")
+                val ids = scanScrcpyDisplayIds()
+                synchronized(castStateLock) { scrcpyDisplayIds.addAll(ids) }
+                if (ids.isNotEmpty()) updateExternalCastActive(true, "display_added:$displayId")
             }
             override fun onDisplayRemoved(displayId: Int) {
-                if (!hasActiveScrcpyDisplay() && !wsCastStateActive) {
-                    updateExternalCastActive(false, "display_removed:$displayId")
+                val ids = scanScrcpyDisplayIds()
+                val removedKnownScrcpy = synchronized(castStateLock) {
+                    val removed = scrcpyDisplayIds.remove(displayId)
+                    scrcpyDisplayIds.retainAll(ids)
+                    removed
+                }
+                if (ids.isEmpty()) {
+                    if (removedKnownScrcpy) {
+                        wsCastStateActive = false
+                        mainHandler.removeCallbacks(castWsDisconnectGraceTask)
+                    }
+                    if (!wsCastStateActive || removedKnownScrcpy) {
+                        updateExternalCastActive(false, "display_removed:$displayId")
+                    }
                 }
             }
             override fun onDisplayChanged(displayId: Int) {
@@ -324,7 +344,12 @@ class BridgeService : Service() {
         }
         scrcpyDisplayListener = listener
         dm.registerDisplayListener(listener, mainHandler)
-        if (hasActiveScrcpyDisplay()) updateExternalCastActive(true, "initial_display_scan")
+        val initialIds = scanScrcpyDisplayIds()
+        synchronized(castStateLock) {
+            scrcpyDisplayIds.clear()
+            scrcpyDisplayIds.addAll(initialIds)
+        }
+        if (initialIds.isNotEmpty()) updateExternalCastActive(true, "initial_display_scan")
     }
 
     private fun unregisterScrcpyDisplayWatcher() {
@@ -508,6 +533,11 @@ class BridgeService : Service() {
         if (externalCastActive) {
             pendingContactsResyncAfterCast = true
             pendingLinkSyncAfterCast = true
+            if (wsCastStateActive && !hasActiveScrcpyDisplay()) {
+                // Reconcile quickly if Mac reconnects after stopping Mirror while WS was down
+                // and did not send CAST_STATE(false) before or right on handshake.
+                mainHandler.postDelayed(castWsDisconnectGraceTask, 5_000L)
+            }
         } else {
             webRtc.start()
             NotificationHandler.ensureBoundAndSync(this, initialSync = true)
@@ -523,7 +553,7 @@ class BridgeService : Service() {
         statusDetail = "Searching..."
         mainHandler.removeCallbacks(contactsResyncTask)
         mainHandler.removeCallbacks(castWsDisconnectGraceTask)
-        if (externalCastActive && !hasActiveScrcpyDisplay()) {
+        if ((externalCastActive || wsCastStateActive) && !hasActiveScrcpyDisplay()) {
             mainHandler.postDelayed(castWsDisconnectGraceTask, 30_000L)
         } else if (!hasActiveScrcpyDisplay() && !wsCastStateActive) {
             updateExternalCastActive(false, "link_down")
