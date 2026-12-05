@@ -287,11 +287,15 @@ class BridgeService : Service() {
             }
         } else if (prev) {
             Log.i(TAG, "external cast isolation RELEASED ($source)")
+            val hadPendingLinkSync = pendingLinkSyncAfterCast
+            val hadAgentPendingSync = BridgeAgentService.instance?.consumePendingNotificationSync() == true
+            if (hadPendingLinkSync || hadAgentPendingSync) {
+                pendingLinkSyncAfterCast = false
+                NotificationHandler.ensureBoundAndSync(this, initialSync = true)
+            }
             if (connected) {
                 webRtc.start()
-                if (pendingLinkSyncAfterCast) {
-                    pendingLinkSyncAfterCast = false
-                    NotificationHandler.ensureBoundAndSync(this, initialSync = true)
+                if (hadPendingLinkSync) {
                     if (feature(Feature.SMS)) sms.loadHistory()
                 }
                 if (pendingContactsResyncAfterCast) {
@@ -588,7 +592,11 @@ class BridgeService : Service() {
             Packet.NOTIFICATION, Packet.NOTIF_ACTION, Packet.NOTIF_REMOVED,
             Packet.SYNC_NOTIFICATIONS -> {
                 if (type == Packet.SYNC_NOTIFICATIONS) {
-                    NotificationHandler.ensureBoundAndSync(this, initialSync = true)
+                    if (externalCastActive) {
+                        pendingLinkSyncAfterCast = true
+                    } else {
+                        NotificationHandler.ensureBoundAndSync(this, initialSync = true)
+                    }
                 } else if (NotificationHandler.isMirroringEnabled(this)) {
                     NotificationHandler.instance?.handlePacket(json)
                 }

@@ -69,6 +69,7 @@ final class TransferEngine: @unchecked Sendable {
     private var isConnecting = false
     private var isAuthenticated = false
     private var pendingJSONFrames: [Data] = []
+    private var pendingNotificationSyncAfterCast = false
     private var activeSerial: String = ""
     private var activeForwardPort: UInt16 = 0
     private var activeForwardSerial: String = ""
@@ -136,6 +137,7 @@ final class TransferEngine: @unchecked Sendable {
                 let effectiveSerial = self.activeSerial.isEmpty ? self.currentActiveSerial : self.activeSerial
                 let isWireless = Self.isWirelessSerial(effectiveSerial) || Self.isWirelessSerial(self.currentActiveSerial)
                 if isWireless && self.activeLaneCandidate == .usbAdb {
+                    let wasConnected = self.isConnected
                     let old = self.connection
                     self.connection = nil
                     old?.cancel()
@@ -144,16 +146,41 @@ final class TransferEngine: @unchecked Sendable {
                     self.isAuthenticated = false
                     self.activeLaneCandidate = .disconnected
                     self.activeWifiHost = ""
+                    self.pendingJSONFrames.removeAll(keepingCapacity: false)
+                    self.readBuffer.removeAll(keepingCapacity: true)
                     self.stateLock.lock()
                     self._activeTransportLane = .disconnected
                     self.stateLock.unlock()
                     self.cleanupActiveForward()
-                    _ = self.tryOpenWifiTlsLane()
+                    if wasConnected {
+                        self.notifyAgentDisconnected()
+                    }
+                    self.failInFlightWaiters(with: NSError(
+                        domain: "AndroidBridge.Agent",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "Switched to Wi-Fi TLS for active cast"]
+                    ))
+                    if !self.tryOpenWifiTlsLane() {
+                        self.isConnecting = false
+                        if self.canUseWifiTlsLane {
+                            self.scheduleAgentReconnect()
+                        }
+                    }
                 } else if (isWireless || (effectiveSerial.isEmpty && self.canUseWifiTlsLane)) && !self.isConnected && !self.isConnecting {
-                    _ = self.tryOpenWifiTlsLane()
+                    if !self.tryOpenWifiTlsLane() {
+                        self.isConnecting = false
+                        if self.canUseWifiTlsLane {
+                            self.scheduleAgentReconnect()
+                        }
+                    }
                 }
             } else {
                 self.wifiHostTryIndex = 0
+                if self.pendingNotificationSyncAfterCast && self.isConnected && self.isAuthenticated {
+                    self.pendingNotificationSyncAfterCast = false
+                    self.sendJSON(["type": "sync_notifications"])
+                    self.sendJSON(["type": "ensure_overlays"])
+                }
                 if self.isStarted && !self.isAsleep && self.trackerConnection == nil {
                     self.trackerBackoffIndex = 0
                     self.startAdbDeviceTracker()
@@ -535,11 +562,9 @@ final class TransferEngine: @unchecked Sendable {
 
     private func scheduleAgentReconnect() {
         // RC-LAG60: Pause background ADB reconnects while Mirror/DeX is streaming.
-        // During wireless cast, only cycle remaining :7789 Wi-Fi TLS hosts (never ADB).
+        // During wireless cast, cycle :7789 Wi-Fi TLS hosts with backoff (never ADB).
         guard isStarted, !isAsleep, (hasActiveDevice || canUseWifiTlsLane), !isConnected, !isConnecting else { return }
-        if isScrcpyActive {
-            guard canUseWifiTlsLane, wifiHostTryIndex < wifiAgentHosts.count else { return }
-        }
+        if isScrcpyActive && !canUseWifiTlsLane { return }
         let delays: [TimeInterval] = [2.0, 5.0, 15.0, 60.0]
         let delay = delays[min(agentBackoffIndex, delays.count - 1)]
         agentBackoffIndex = min(agentBackoffIndex + 1, delays.count - 1)
@@ -547,8 +572,14 @@ final class TransferEngine: @unchecked Sendable {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isStarted, !self.isAsleep, !self.isConnected, !self.isConnecting else { return }
             if self.isScrcpyActive {
-                guard self.canUseWifiTlsLane, self.wifiHostTryIndex < self.wifiAgentHosts.count else { return }
-                _ = self.tryOpenWifiTlsLane()
+                guard self.canUseWifiTlsLane else { return }
+                if self.wifiHostTryIndex >= self.wifiAgentHosts.count {
+                    self.wifiHostTryIndex = 0
+                }
+                if !self.tryOpenWifiTlsLane() {
+                    self.isConnecting = false
+                    self.scheduleAgentReconnect()
+                }
             } else {
                 guard self.hasActiveDevice || self.canUseWifiTlsLane else { return }
                 self.ensureConnected(explicitSerial: self.activeSerial.isEmpty ? nil : self.activeSerial)
@@ -882,22 +913,25 @@ final class TransferEngine: @unchecked Sendable {
         readBuffer.removeAll(keepingCapacity: true)
 
         let canRetry = hasActiveDevice || canUseWifiTlsLane
-        if isStarted && !isAsleep && !wasAuthenticated {
+        if isStarted && !isAsleep {
             if isScrcpyActive {
-                if canUseWifiTlsLane && wifiHostTryIndex < wifiAgentHosts.count {
+                if !wasAuthenticated && canUseWifiTlsLane && wifiHostTryIndex < wifiAgentHosts.count {
                     let graceDelays: [TimeInterval] = [0.25, 0.5, 1.0, 2.0]
                     let delay = graceDelays[min(reconnectAttempt, graceDelays.count - 1)]
                     reconnectAttempt += 1
                     reconnectWorkItem?.cancel()
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.isStarted, !self.isAsleep, self.isScrcpyActive, !self.isConnected, !self.isConnecting else { return }
-                        _ = self.tryOpenWifiTlsLane()
+                        if !self.tryOpenWifiTlsLane() {
+                            self.isConnecting = false
+                            self.scheduleAgentReconnect()
+                        }
                     }
                     reconnectWorkItem = work
                     ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
                     return
                 }
-            } else if canRetry && reconnectAttempt < 4 {
+            } else if !wasAuthenticated && canRetry && reconnectAttempt < 4 {
                 let graceDelays: [TimeInterval] = [0.25, 0.5, 1.0, 2.0]
                 let delay = graceDelays[min(reconnectAttempt, graceDelays.count - 1)]
                 reconnectAttempt += 1
@@ -914,19 +948,31 @@ final class TransferEngine: @unchecked Sendable {
 
         pendingJSONFrames.removeAll(keepingCapacity: false)
         if wasConnected {
-            onConnectionChanged?(false, "")
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": false, "serial": "", "lane": ActiveTransportLane.disconnected.rawValue])
-                Task { @MainActor in
-                    if case .connected = ConnectionManager.shared.state {
-                        // Wi-Fi bridge still active
-                    } else {
-                        BatteryStore.shared.clear()
-                    }
+            notifyAgentDisconnected()
+        }
+        let err = NSError(domain: "AndroidBridge.Agent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Phone agent disconnected"])
+        failInFlightWaiters(with: err)
+
+        if isStarted && !isAsleep && canRetry {
+            scheduleAgentReconnect()
+        }
+    }
+
+    private func notifyAgentDisconnected() {
+        onConnectionChanged?(false, "")
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.connectionStateDidChangeNotification, object: nil, userInfo: ["connected": false, "serial": "", "lane": ActiveTransportLane.disconnected.rawValue])
+            Task { @MainActor in
+                if case .connected = ConnectionManager.shared.state {
+                    // Wi-Fi bridge still active
+                } else {
+                    BatteryStore.shared.clear()
                 }
             }
         }
-        let err = NSError(domain: "AndroidBridge.Agent", code: -1, userInfo: [NSLocalizedDescriptionKey: "Phone agent disconnected"])
+    }
+
+    private func failInFlightWaiters(with err: Error) {
         stateLock.lock()
         let lw = listWaiters; listWaiters.removeAll()
         let tw = thumbWaiters; thumbWaiters.removeAll()
@@ -944,10 +990,6 @@ final class TransferEngine: @unchecked Sendable {
         }
         for (_, cb) in pw { cb(.failure(err)) }
         for (_, st) in sw { st.onDone() }
-
-        if isStarted && !isAsleep && canRetry {
-            scheduleAgentReconnect()
-        }
     }
 
     // ------------------------------------------------------------- Frame Codec
@@ -1107,8 +1149,11 @@ final class TransferEngine: @unchecked Sendable {
                 connection?.send(content: frame, completion: .idempotent)
             }
             if !isScrcpyActive {
+                pendingNotificationSyncAfterCast = false
                 sendJSON(["type": "sync_notifications"])
                 sendJSON(["type": "ensure_overlays"])
+            } else {
+                pendingNotificationSyncAfterCast = true
             }
             let serialSnap = establishedLane == .usbAdb ? activeSerial : activeWifiHost
             onConnectionChanged?(true, serialSnap)

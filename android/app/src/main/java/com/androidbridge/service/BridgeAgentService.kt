@@ -168,6 +168,15 @@ class BridgeAgentService : Service() {
     @Volatile
     private var dragOutEnabled = false
 
+    @Volatile
+    private var pendingNotificationSyncAfterCast = false
+
+    fun consumePendingNotificationSync(): Boolean {
+        val pending = pendingNotificationSyncAfterCast
+        pendingNotificationSyncAfterCast = false
+        return pending
+    }
+
     private val bootstrapLock = Any()
     private var usbBootstrapToken: String = ""
     private var usbBootstrapExpiresAt: Long = 0L
@@ -1301,10 +1310,13 @@ class BridgeAgentService : Service() {
                 reconcileDragOverlays()
                 sendJson(JsonObject().apply { addProperty("type", "auth_ok") })
                 if (BridgeService.instance?.isExternalCastActive() != true) {
+                    pendingNotificationSyncAfterCast = false
                     com.androidbridge.features.NotificationHandler.ensureBoundAndSync(
                         this@BridgeAgentService,
                         initialSync = true,
                     )
+                } else {
+                    pendingNotificationSyncAfterCast = true
                 }
                 BatteryHandler.readCurrent(this@BridgeAgentService)?.let { snap ->
                     lastBatterySnap = snap
@@ -1450,10 +1462,13 @@ class BridgeAgentService : Service() {
                 }
                 "sync_notifications" -> {
                     if (BridgeService.instance?.isExternalCastActive() != true) {
+                        pendingNotificationSyncAfterCast = false
                         com.androidbridge.features.NotificationHandler.ensureBoundAndSync(
                             this@BridgeAgentService,
                             initialSync = true,
                         )
+                    } else {
+                        pendingNotificationSyncAfterCast = true
                     }
                 }
                 "notif_action" -> {
