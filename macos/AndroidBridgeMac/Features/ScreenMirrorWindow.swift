@@ -326,7 +326,7 @@ enum ScrcpyEnvironment {
         W=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         S=$(ip -4 -o addr show swlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         if [ -z "$S" ]; then S=$(ip -4 -o addr show ap0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); fi; \
-        F=$(dumpsys wifi 2>/dev/null | grep -m1 -oE 'Frequency: [0-9]+' | awk '{print $2}'); \
+        F=$(dumpsys wifi 2>/dev/null | sed -n 's/.*frequency= *\\([0-9][0-9]*\\).*/\\1/p' | head -n 1); \
         D=$(settings get global force_desktop_mode_on_external_displays 2>/dev/null); \
         \(dexStageSnippet) \
         echo "WLAN=$W"; echo "SWLAN=$S"; echo "FREQ=$F"; echo "DEX=$D"
@@ -417,11 +417,22 @@ enum ScrcpyEnvironment {
     /// Estimates the byte length of the `app_process` server command line that `scrcpy 5.0.1`
     /// forwards to Android (Samsung Android 16/17 truncates `/proc/self/cmdline` past ~215 B).
     /// Client-only flags (`--hwdec`, `--video-buffer`, `--audio-buffer`, `--audio-output-buffer`,
-    /// `--window-title`, `--push-target`, `--mouse-bind`, `--keep-active`) cost 0 server bytes.
+    /// `--window-title`, `--push-target`, `--mouse-bind`, `-S`/`--turn-screen-off`,
+    /// `--mouse=uhid`, `--keyboard=uhid`) cost 0 server bytes.
     static func estimateServerCmdlineBytes(_ args: [String]) -> Int {
-        // Base `CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 5.0.1`
-        var bytes = 66
+        // Base `app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info`
+        var bytes = 80
         var idx = 0
+        func expandBitrate(_ raw: String) -> String {
+            let upper = raw.uppercased()
+            if upper.hasSuffix("M") {
+                return String(upper.dropLast()) + "000000"
+            }
+            if upper.hasSuffix("K") {
+                return String(upper.dropLast()) + "000"
+            }
+            return raw
+        }
         while idx < args.count {
             let a = args[idx]
             func nextVal() -> String {
@@ -432,10 +443,10 @@ enum ScrcpyEnvironment {
                 return ""
             }
             if a == "-b" || a == "--video-bit-rate" {
-                let v = nextVal()
+                let v = expandBitrate(nextVal())
                 bytes += " video_bit_rate=\(v)".utf8.count
             } else if a.hasPrefix("--video-bit-rate=") {
-                let v = String(a.dropFirst("--video-bit-rate=".count))
+                let v = expandBitrate(String(a.dropFirst("--video-bit-rate=".count)))
                 bytes += " video_bit_rate=\(v)".utf8.count
             } else if a == "--max-fps" {
                 let v = nextVal()
@@ -454,17 +465,15 @@ enum ScrcpyEnvironment {
                 bytes += " new_display=\(v)".utf8.count
             } else if a == "--no-vd-destroy-content" {
                 bytes += " vd_destroy_content=false".utf8.count
-            } else if a == "-S" || a == "--turn-screen-off" {
-                bytes += " power_off_on_close=false".utf8.count // client sends screen-off control; small safety budget
             } else if a == "--no-audio" {
                 bytes += " audio=false".utf8.count
+            } else if a == "--keep-active" {
+                bytes += " keep_active=true".utf8.count
             } else if a == "-w" || a == "--stay-awake" {
                 bytes += " stay_awake=true".utf8.count
             } else if a.hasPrefix("--video-codec=") {
                 let v = String(a.dropFirst("--video-codec=".count))
                 bytes += " video_codec=\(v)".utf8.count
-            } else if a == "--mouse=uhid" || a == "--keyboard=uhid" {
-                bytes += " control=true".utf8.count
             }
             idx += 1
         }
@@ -498,7 +507,7 @@ enum ScrcpyEnvironment {
         args.append("--hwdec=videotoolbox")
 
         if stayAwake {
-            args.append("--keep-active")
+            args.append("--stay-awake")
         }
 
         let cleanDrop = phoneDropFolder.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -512,12 +521,17 @@ enum ScrcpyEnvironment {
         }
 
         // Resolve effective wireless tier
-        let effectiveResilient = dualRadioWarning || transport == .mobileHotspot || transport == .wifi24GHz
         let resolvedProfile: String
         if !transport.isWireless {
             resolvedProfile = "usb"
         } else if profile == "auto" {
-            resolvedProfile = effectiveResilient ? "hotspot" : "balanced"
+            if dualRadioWarning || transport == .wifi24GHz {
+                resolvedProfile = "auto_resilient"
+            } else if transport == .mobileHotspot {
+                resolvedProfile = "hotspot_fast"
+            } else {
+                resolvedProfile = "low"
+            }
         } else {
             resolvedProfile = profile
         }
@@ -541,12 +555,21 @@ enum ScrcpyEnvironment {
             audioOutputBufferMs = 10
 
         case "low":
-            // Zero-buffer native for clean 5 GHz LAN
-            bitrateMbps = min(max(userBitrateMbps, 4), 8)
-            maxFps = 60
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? userMaxDimension : 1920)
+            // Zero-Buffer Native (0 ms — Clean 5 GHz LAN)
+            bitrateMbps = userBitrateMbps
+            maxFps = userMaxFps
+            maxSize = dexMode ? 0 : userMaxDimension
             videoBufferMs = 0
             audioBufferMs = 0
+            audioOutputBufferMs = 10
+
+        case "hotspot_fast":
+            // Auto on 5 GHz Mobile Hotspot (no dual-radio): 0 ms video buffer avoids 150 ms lag & TCP burst stalls
+            bitrateMbps = min(max(userBitrateMbps, 4), 6)
+            maxFps = userMaxFps
+            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1920) : 1920)
+            videoBufferMs = 0
+            audioBufferMs = 35
             audioOutputBufferMs = 15
 
         case "balanced":
@@ -561,8 +584,21 @@ enum ScrcpyEnvironment {
                 effectiveDexRes = "1920x1080"
             }
 
+        case "auto_resilient":
+            // Auto on 2.4 GHz or Dual-Radio: low-jitter resilient fallback without 150 ms sluggishness
+            bitrateMbps = 4
+            maxFps = userMaxFps
+            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
+            videoBufferMs = 50
+            audioBufferMs = 80
+            audioOutputBufferMs = 15
+            if dexMode {
+                effectiveDexRes = "1920x1080"
+                effectiveDexDpi = 160
+            }
+
         default:
-            // "hotspot" — Hotspot / 2.4 GHz / Dual-Radio resilient sweet spot
+            // "hotspot" — Explicit Hotspot / 2.4 GHz Resilient (4 Mbps, 150 ms / 150 ms / 15 ms)
             bitrateMbps = 4
             maxFps = 60
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
@@ -628,28 +664,16 @@ enum ScrcpyEnvironment {
         // Deterministic Samsung < 210 B server cmdline shedding
         var serverBytes = estimateServerCmdlineBytes(args)
         if serverBytes > 208 {
-            // 1. Shed -b 8M if present
-            if let idx = args.firstIndex(of: "-b"), idx + 1 < args.count, args[idx + 1] == "8M" {
-                args.remove(at: idx + 1)
-                args.remove(at: idx)
-                serverBytes = estimateServerCmdlineBytes(args)
-            }
-        }
-        if serverBytes > 208 {
-            // 2. Shed --max-fps=60 (native refresh default)
+            // 1. Shed --max-fps=60 (native refresh default)
             if let idx = args.firstIndex(of: "--max-fps=60") {
                 args.remove(at: idx)
                 serverBytes = estimateServerCmdlineBytes(args)
             }
         }
         if serverBytes > 208 {
-            // 3. Shed --no-vd-destroy-content and -S as last resort
+            // 2. Shed --no-vd-destroy-content as last resort
             args.removeAll { $0 == "--no-vd-destroy-content" }
             serverBytes = estimateServerCmdlineBytes(args)
-            if serverBytes > 208 {
-                args.removeAll { $0 == "-S" }
-                serverBytes = estimateServerCmdlineBytes(args)
-            }
         }
 
         return (args, serverBytes)
