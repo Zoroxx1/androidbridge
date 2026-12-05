@@ -1384,6 +1384,9 @@ final class CastControlBar: NSObject {
     private var isScrcpyMovingOrResizing: Bool = false
     private var windowSettleTimer: Timer?
     private var spaceSettleTimer: Timer?
+    private let windowQueryQueue = DispatchQueue(label: "com.androidbridge.castbar.windowquery", qos: .utility)
+    private var inFlightWindowQuery: Bool = false
+    private var syncGeneration: UInt64 = 0
 
     private var innerHostView: CastStripHoverView?
     private var controlsStackView: NSStackView?
@@ -1423,6 +1426,8 @@ final class CastControlBar: NSObject {
         self.windowSettleTimer = nil
         self.spaceSettleTimer?.invalidate()
         self.spaceSettleTimer = nil
+        self.syncGeneration &+= 1
+        self.inFlightWindowQuery = false
         if panel == nil {
             buildPanel()
             observeBattery()
@@ -1447,6 +1452,8 @@ final class CastControlBar: NSObject {
         windowSettleTimer = nil
         spaceSettleTimer?.invalidate()
         spaceSettleTimer = nil
+        syncGeneration &+= 1
+        inFlightWindowQuery = false
         panel?.orderOut(nil)
         DragBridgeController.shared.hide()
     }
@@ -1599,7 +1606,7 @@ final class CastControlBar: NSObject {
         stopObservingScrcpy()
         guard scrcpyPID > 0 else { return }
         attachAXObserverIfPossible()
-        scheduleFallbackTimer(interval: axObserver != nil ? 2.0 : 0.50)
+        scheduleFallbackTimer(interval: axObserver != nil ? 3.0 : 0.75)
         workspaceObservers = Self.installWorkspaceObservers()
     }
 
@@ -1615,7 +1622,7 @@ final class CastControlBar: NSObject {
                 if self.axObserver == nil {
                     self.attachAXObserverIfPossible()
                     if self.axObserver != nil {
-                        self.scheduleFallbackTimer(interval: 2.0)
+                        self.scheduleFallbackTimer(interval: 3.0)
                     }
                 }
                 self.syncToScrcpyWindow()
@@ -1649,11 +1656,22 @@ final class CastControlBar: NSObject {
         workspaceObservers.removeAll()
     }
 
-    private func queryScrcpyWindowInfo() -> (rect: CGRect, windowNumber: Int)? {
-        guard scrcpyPID > 0 else { return nil }
-        guard let onscreen = Self.findOnScreenScrcpyWindow(pid: scrcpyPID) else {
-            return nil
-        }
+    private struct ScrcpyWindowMatch: Sendable {
+        let rect: CGRect
+        let windowNumber: Int
+    }
+
+    private struct WindowSnapshotEntry: Sendable {
+        let ownerPID: pid_t
+        let rect: CGRect
+    }
+
+    private struct WindowQuerySnapshot: Sendable {
+        let scrcpyMatch: ScrcpyWindowMatch?
+        let entries: [WindowSnapshotEntry]
+    }
+
+    private func refineScrcpyRectWithAX(_ onscreen: ScrcpyWindowMatch) -> ScrcpyWindowMatch {
         if let appEl = observedAppElement {
             var winRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) != .success || winRef == nil {
@@ -1675,7 +1693,7 @@ final class CastControlBar: NSObject {
                     let okPos = AXValueGetValue(posVal, .cgPoint, &pt)
                     let okSize = AXValueGetValue(sizeVal, .cgSize, &sz)
                     if okPos, okSize, pt.x.isFinite, pt.y.isFinite, sz.width.isFinite, sz.height.isFinite, sz.width > 120, sz.height > 120 {
-                        return (CGRect(origin: pt, size: sz), onscreen.windowNumber)
+                        return ScrcpyWindowMatch(rect: CGRect(origin: pt, size: sz), windowNumber: onscreen.windowNumber)
                     }
                 }
             }
@@ -1683,22 +1701,29 @@ final class CastControlBar: NSObject {
         return onscreen
     }
 
-    private nonisolated static func findOnScreenScrcpyWindow(pid: pid_t) -> (rect: CGRect, windowNumber: Int)? {
+    private nonisolated static func fetchWindowSnapshot(pid: pid_t) -> WindowQuerySnapshot {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
+            return WindowQuerySnapshot(scrcpyMatch: nil, entries: [])
         }
         var bestRect: CGRect?
         var bestWinNum = 0
         var bestArea: CGFloat = 0
+        var entries: [WindowSnapshotEntry] = []
+        entries.reserveCapacity(list.count)
+
         for info in list {
-            guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner == pid else { continue }
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
             guard layer == 0 else { continue }
-            if let isOnscreen = info[kCGWindowIsOnscreen as String] as? Bool, !isOnscreen { continue }
-            if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-               let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-               rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite,
-               rect.width > 120, rect.height > 120 {
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? true
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let ownerPID = pid_t(pidNum.int32Value)
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite else {
+                continue
+            }
+            if ownerPID == pid, isOnscreen, rect.width > 120, rect.height > 120 {
                 let area = rect.width * rect.height
                 if area > bestArea {
                     bestArea = area
@@ -1706,36 +1731,29 @@ final class CastControlBar: NSObject {
                     bestWinNum = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
                 }
             }
+            if alpha > 0.05, rect.width > 80, rect.height > 80 {
+                entries.append(WindowSnapshotEntry(ownerPID: ownerPID, rect: rect))
+            }
         }
-        guard let bestRect else { return nil }
-        return (bestRect, bestWinNum)
+        let match = bestRect.map { ScrcpyWindowMatch(rect: $0, windowNumber: bestWinNum) }
+        return WindowQuerySnapshot(scrcpyMatch: match, entries: entries)
     }
 
-    private func isScrcpyOccluded(scrcpyPID: pid_t, cgRect: CGRect, hudZoneCG: CGRect) -> Bool {
-        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return false
-        }
-        let selfPID = ProcessInfo.processInfo.processIdentifier
+    private nonisolated static func isScrcpyOccluded(
+        entries: [WindowSnapshotEntry],
+        scrcpyPID: pid_t,
+        selfPID: pid_t,
+        cgRect: CGRect,
+        hudZoneCG: CGRect
+    ) -> Bool {
         let scrcpyArea = max(1.0, cgRect.width * cgRect.height)
         let hudZoneArea = max(1.0, hudZoneCG.width * hudZoneCG.height)
 
-        for info in windowList {
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
-            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
-            guard alpha > 0.05 else { continue }
-            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
-            let ownerPID = pid_t(pidNum.int32Value)
-            if ownerPID == selfPID { continue }
-            guard let bounds = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
-            let winRect = CGRect(
-                x: bounds["X"] ?? 0,
-                y: bounds["Y"] ?? 0,
-                width: bounds["Width"] ?? 0,
-                height: bounds["Height"] ?? 0
-            )
-            guard winRect.width > 80, winRect.height > 80 else { continue }
+        for entry in entries {
+            if entry.ownerPID == selfPID { continue }
+            let winRect = entry.rect
 
-            if ownerPID == scrcpyPID {
+            if entry.ownerPID == scrcpyPID {
                 let match = winRect.intersection(cgRect)
                 if !match.isNull, (match.width * match.height) >= scrcpyArea * 0.50 {
                     return false
@@ -1772,7 +1790,7 @@ final class CastControlBar: NSObject {
     }
 
     private func syncToScrcpyWindow() {
-        guard scrcpyPID > 0, let panel else { return }
+        guard scrcpyPID > 0, panel != nil else { return }
 
         if kill(scrcpyPID, 0) != 0 && errno == ESRCH {
             ScreenMirrorWindow.shared.clearAdoptedScrcpyIfMatches(pid: scrcpyPID)
@@ -1780,7 +1798,24 @@ final class CastControlBar: NSObject {
             return
         }
 
-        guard let winInfo = queryScrcpyWindowInfo() else {
+        guard !inFlightWindowQuery else { return }
+        inFlightWindowQuery = true
+        let pid = scrcpyPID
+        let gen = syncGeneration
+        windowQueryQueue.async {
+            let snap = Self.fetchWindowSnapshot(pid: pid)
+            Task { @MainActor [weak self] in
+                guard let self, self.syncGeneration == gen else { return }
+                self.inFlightWindowQuery = false
+                guard self.scrcpyPID == pid, self.panel != nil else { return }
+                self.applyWindowSnapshot(snap)
+            }
+        }
+    }
+
+    private func applyWindowSnapshot(_ snap: WindowQuerySnapshot) {
+        guard scrcpyPID > 0, let panel else { return }
+        guard let matched = snap.scrcpyMatch else {
             panel.orderOut(nil)
             DragBridgeController.shared.update(cocoaVideoRect: .zero, cgVideoRect: .zero, serial: serial, dexMode: isDexMode, scrcpyPID: 0, active: false)
             if bootstrapRetryCount < 60 {
@@ -1792,6 +1827,7 @@ final class CastControlBar: NSObject {
             return
         }
         bootstrapRetryCount = 60
+        let winInfo = refineScrcpyRectWithAX(matched)
 
         let cgRect = winInfo.rect
         let scrcpyWinNum = winInfo.windowNumber
@@ -1888,14 +1924,23 @@ final class CastControlBar: NSObject {
             height: targetFrame.height
         )
 
-        let occluded = isScrcpyOccluded(scrcpyPID: scrcpyPID, cgRect: cgRect, hudZoneCG: hudZoneCG)
+        let occluded = Self.isScrcpyOccluded(
+            entries: snap.entries,
+            scrcpyPID: scrcpyPID,
+            selfPID: ProcessInfo.processInfo.processIdentifier,
+            cgRect: cgRect,
+            hudZoneCG: hudZoneCG
+        )
         if occluded && !DragBridgeController.shared.isDragInFlight && !isUserDraggingBar {
             if panel.isVisible { panel.orderOut(nil) }
         } else {
+            let sizeChanged = panel.frame.size != targetFrame.size
             if !isUserDraggingBar && panel.frame != targetFrame {
                 panel.setFrame(targetFrame, display: true)
             }
-            applyPanelContentSize(targetFrame.size)
+            if sizeChanged {
+                applyPanelContentSize(targetFrame.size)
+            }
             if scrcpyWinNum > 0 {
                 panel.order(.above, relativeTo: scrcpyWinNum)
             } else if !panel.isVisible {
