@@ -141,6 +141,7 @@ struct CastPreflightResult: Sendable {
     let transport: CastTransport
     let dualRadioWarning: Bool
     let previousDexFlag: String
+    let didMutateDexFlag: Bool
     let wifiFreqMhz: Int
 }
 
@@ -299,12 +300,13 @@ enum ScrcpyEnvironment {
                 args: ["-s", serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true; D=$(settings get global force_desktop_mode_on_external_displays 2>/dev/null); if [ \"$D\" = \"1\" ]; then settings put global force_desktop_mode_on_external_displays 0; fi; echo \"DEX=$D\""],
                 timeoutSeconds: 3.0
             )
-            let dexVal = parseKV(prevDex)["DEX"] ?? "0"
+            let dexVal = (parseKV(prevDex)["DEX"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1") ? "1" : "0"
             return CastPreflightResult(
                 serial: serial,
                 transport: .usb,
                 dualRadioWarning: false,
                 previousDexFlag: dexVal,
+                didMutateDexFlag: dexVal == "1",
                 wifiFreqMhz: 0
             )
         }
@@ -338,7 +340,8 @@ enum ScrcpyEnvironment {
         let wlan = kv["WLAN"] ?? ""
         let swlan = kv["SWLAN"] ?? ""
         let freq = Int(kv["FREQ"] ?? "") ?? 0
-        let prevDex = kv["DEX"] ?? "0"
+        let prevDex = ((kv["DEX"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == "1") ? "1" : "0"
+        let didMutateDex = dexMode || prevDex == "1"
 
         // Race-free wait when flipping force_desktop_mode_on_external_displays from 0 -> 1.
         if dexMode && prevDex != "1" {
@@ -351,6 +354,7 @@ enum ScrcpyEnvironment {
                 transport: .usb,
                 dualRadioWarning: false,
                 previousDexFlag: prevDex,
+                didMutateDexFlag: didMutateDex,
                 wifiFreqMhz: freq
             )
         }
@@ -373,15 +377,17 @@ enum ScrcpyEnvironment {
             transport: transport,
             dualRadioWarning: dualRadio,
             previousDexFlag: prevDex,
+            didMutateDexFlag: didMutateDex,
             wifiFreqMhz: freq
         )
     }
 
-    static func resetDexGlobalFlag(adbPath: String, serial: String) {
+    static func restoreDexGlobalFlag(adbPath: String, serial: String, value: String = "0") {
         guard !serial.isEmpty else { return }
+        let target = (value.trimmingCharacters(in: .whitespacesAndNewlines) == "1") ? "1" : "0"
         _ = runAdb(
             adbPath: adbPath,
-            args: ["-s", serial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", "0"],
+            args: ["-s", serial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", target],
             timeoutSeconds: 3.0
         )
     }
@@ -729,6 +735,12 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     private var userRequestedStop: Bool = false
     private var launchInFlight: Bool = false
     private var launchGeneration: UInt64 = 0
+    private var activeLaunchTask: Task<Void, Never>?
+    private var sessionOriginalDexFlag: String?
+    private var sessionDidMutateDexFlag: Bool = false
+    private var sessionDexAdbPath: String = ""
+    private var sessionDexSerial: String = ""
+    private var isolationEngagedForCast: Bool = false
 
     private init() {
         super.init(window: nil)
@@ -742,28 +754,31 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     // MARK: - Public Controls
 
     func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool? = nil, forceRestart: Bool = false) {
-        guard !launchInFlight else { return }
-
-        var previousPID: pid_t = 0
-        var hadPreviousCast = false
-        if isCasting {
+        if !launchInFlight && isCasting {
             // If already casting in the same mode & HID state, bring scrcpy to front; otherwise restart cleanly.
             if !forceRestart && activeDexMode == dexMode && (hidInputMode == nil || hidInputMode == activeHidMode) {
                 focusScrcpyWindow()
                 return
             }
-            hadPreviousCast = true
+        }
+
+        var previousPID: pid_t = 0
+        if isCasting {
             if let proc = activeProcess, proc.isRunning {
                 previousPID = proc.processIdentifier
             } else if adoptedPID > 0 {
                 previousPID = adoptedPID
             }
-            stopCast(synchronousTeardown: false)
         }
 
+        let priorLaunchTask = activeLaunchTask
+        priorLaunchTask?.cancel()
         launchGeneration &+= 1
         let myGeneration = launchGeneration
         launchInFlight = true
+        if isCasting {
+            terminateRunningCastProcess(synchronousTeardown: false)
+        }
         let settings = BridgeSettingsStore.shared
         let profile = settings.wirelessStreamProfile
         let userBitrate = settings.castBitrateMbps
@@ -778,7 +793,11 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         let useHid = hidInputMode ?? settings.castDefaultHidInput
         let dropFolder = settings.phoneDropFolder
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        activeLaunchTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if let priorLaunchTask {
+                await priorLaunchTask.value
+            }
+
             if previousPID > 0 {
                 let deadline = Date().addingTimeInterval(0.8)
                 while Darwin.kill(previousPID, 0) == 0 && Date() < deadline {
@@ -793,16 +812,21 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 }
             }
 
-            let stillCurrent = await MainActor.run { self?.launchGeneration == myGeneration }
-            guard stillCurrent else { return }
+            let stillCurrentBeforePreflight = await MainActor.run { [weak self] in
+                guard let self else { return false }
+                return self.launchGeneration == myGeneration && !Task.isCancelled
+            }
+            guard stillCurrentBeforePreflight else {
+                await MainActor.run { [weak self] in
+                    self?.finalizeAbortedLaunchIfNeeded(generation: myGeneration, adbPath: nil, serial: nil)
+                }
+                return
+            }
 
             guard let scrcpyPath = ScrcpyEnvironment.resolveScrcpyPath() else {
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     guard let self, self.launchGeneration == myGeneration else { return }
-                    self.launchInFlight = false
-                    if hadPreviousCast {
-                        self.applyIsolation(active: false, dexMode: false, isWireless: false)
-                    }
+                    self.finalizeAbortedLaunchIfNeeded(generation: myGeneration, adbPath: nil, serial: nil)
                     self.presentAlert(
                         title: "scrcpy Not Installed",
                         message: "Install scrcpy 5.0.1 and Android Platform Tools via Homebrew in Terminal:\n\nbrew install scrcpy android-platform-tools"
@@ -811,12 +835,9 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 return
             }
             guard let adbPath = ScrcpyEnvironment.resolveAdbPath() else {
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     guard let self, self.launchGeneration == myGeneration else { return }
-                    self.launchInFlight = false
-                    if hadPreviousCast {
-                        self.applyIsolation(active: false, dexMode: false, isWireless: false)
-                    }
+                    self.finalizeAbortedLaunchIfNeeded(generation: myGeneration, adbPath: nil, serial: nil)
                     self.presentAlert(
                         title: "ADB Not Found",
                         message: "Install Android Platform Tools via Homebrew in Terminal:\n\nbrew install android-platform-tools"
@@ -828,12 +849,9 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             ScrcpyEnvironment.ensureDaemonRunning(adbPath: adbPath)
 
             guard let selection = ScrcpyEnvironment.selectBestSerial(adbPath: adbPath) else {
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     guard let self, self.launchGeneration == myGeneration else { return }
-                    self.launchInFlight = false
-                    if hadPreviousCast {
-                        self.applyIsolation(active: false, dexMode: false, isWireless: false)
-                    }
+                    self.finalizeAbortedLaunchIfNeeded(generation: myGeneration, adbPath: adbPath, serial: nil)
                     self.presentAlert(
                         title: "No Android Device Found",
                         message: "Connect your phone with a USB cable (USB Debugging enabled) or pair via Wireless Debugging QR in AndroidBridge."
@@ -848,6 +866,46 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 isUsb: selection.isUsb,
                 dexMode: dexMode
             )
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.sessionOriginalDexFlag == nil {
+                    self.sessionOriginalDexFlag = preflight.previousDexFlag
+                }
+                if preflight.didMutateDexFlag {
+                    self.sessionDidMutateDexFlag = true
+                }
+                self.sessionDexAdbPath = adbPath
+                self.sessionDexSerial = preflight.serial
+            }
+
+            let stillCurrentAfterPreflight = await MainActor.run { [weak self] in
+                guard let self else { return false }
+                return self.launchGeneration == myGeneration && !Task.isCancelled
+            }
+            guard stillCurrentAfterPreflight else {
+                let restoreTarget = await MainActor.run { [weak self] () -> String? in
+                    guard let self else { return preflight.didMutateDexFlag ? preflight.previousDexFlag : nil }
+                    // Only restore immediately if no newer launch preempted us OR if we were cancelled via stopCast;
+                    // if a newer launch is starting right after us, restore the true pre-session value before it runs preflight.
+                    let didMutate = self.sessionDidMutateDexFlag || preflight.didMutateDexFlag
+                    let target = self.sessionOriginalDexFlag ?? preflight.previousDexFlag
+                    if self.launchInFlight == false {
+                        self.sessionOriginalDexFlag = nil
+                        self.sessionDidMutateDexFlag = false
+                        self.sessionDexAdbPath = ""
+                        self.sessionDexSerial = ""
+                    }
+                    return didMutate ? target : nil
+                }
+                if let restoreTarget {
+                    ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: adbPath, serial: preflight.serial, value: restoreTarget)
+                }
+                await MainActor.run { [weak self] in
+                    self?.finalizeAbortedLaunchIfNeeded(generation: myGeneration, adbPath: adbPath, serial: preflight.serial)
+                }
+                return
+            }
 
             let built = ScrcpyEnvironment.buildArguments(
                 serial: preflight.serial,
@@ -879,17 +937,85 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 serverCmdlineBytes: built.serverBytes
             )
 
-            await MainActor.run {
-                guard let self, self.launchGeneration == myGeneration else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard self.launchGeneration == myGeneration, !Task.isCancelled else {
+                    if self.sessionDidMutateDexFlag && !self.launchInFlight {
+                        let target = self.sessionOriginalDexFlag ?? preflight.previousDexFlag
+                        Task.detached(priority: .utility) {
+                            ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: adbPath, serial: preflight.serial, value: target)
+                        }
+                        self.sessionOriginalDexFlag = nil
+                        self.sessionDidMutateDexFlag = false
+                        self.sessionDexAdbPath = ""
+                        self.sessionDexSerial = ""
+                    }
+                    self.finalizeAbortedLaunchIfNeeded(generation: myGeneration, adbPath: adbPath, serial: preflight.serial)
+                    return
+                }
                 self.launchInFlight = false
+                self.activeLaunchTask = nil
                 self.spawnScrcpy(plan: plan, useHid: useHid)
             }
+        }
+    }
+
+    private func finalizeAbortedLaunchIfNeeded(generation: UInt64, adbPath: String?, serial: String?) {
+        if launchGeneration == generation {
+            launchInFlight = false
+            activeLaunchTask = nil
+        }
+        guard !launchInFlight, !isCasting else { return }
+        if sessionDidMutateDexFlag,
+           let restoreSerial = serial ?? (sessionDexSerial.isEmpty ? nil : sessionDexSerial),
+           let restoreAdb = adbPath ?? (sessionDexAdbPath.isEmpty ? nil : sessionDexAdbPath) {
+            let target = sessionOriginalDexFlag ?? "0"
+            Task.detached(priority: .utility) {
+                ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: restoreAdb, serial: restoreSerial, value: target)
+            }
+        }
+        sessionOriginalDexFlag = nil
+        sessionDidMutateDexFlag = false
+        sessionDexAdbPath = ""
+        sessionDexSerial = ""
+        if isolationEngagedForCast {
+            applyIsolation(active: false, dexMode: false, isWireless: false)
         }
     }
 
     func stopCast(synchronousTeardown: Bool = false) {
         launchGeneration &+= 1
         launchInFlight = false
+        let launchTask = activeLaunchTask
+        activeLaunchTask = nil
+        launchTask?.cancel()
+        if !isCasting {
+            if sessionDidMutateDexFlag && !sessionDexSerial.isEmpty && !sessionDexAdbPath.isEmpty {
+                let adbSnap = sessionDexAdbPath
+                let serialSnap = sessionDexSerial
+                let target = sessionOriginalDexFlag ?? "0"
+                if synchronousTeardown {
+                    ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: adbSnap, serial: serialSnap, value: target)
+                } else {
+                    Task.detached(priority: .utility) {
+                        ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: adbSnap, serial: serialSnap, value: target)
+                    }
+                }
+            }
+            sessionOriginalDexFlag = nil
+            sessionDidMutateDexFlag = false
+            sessionDexAdbPath = ""
+            sessionDexSerial = ""
+            if isolationEngagedForCast {
+                AwdlGuard.shared.restoreIfSuppressed(synchronous: synchronousTeardown)
+                applyIsolation(active: false, dexMode: false, isWireless: false)
+            }
+            return
+        }
+        terminateRunningCastProcess(synchronousTeardown: synchronousTeardown)
+    }
+
+    private func terminateRunningCastProcess(synchronousTeardown: Bool) {
         userRequestedStop = true
         if let proc = activeProcess, proc.isRunning {
             proc.terminate()
@@ -1206,16 +1332,23 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             // 1. Restore awdl0 immediately if suppressed
             AwdlGuard.shared.restoreIfSuppressed(synchronous: synchronous)
 
-            // 2. Reset Samsung DeX global desktop-mode flag cleanly
-            if wasDex && !serialSnap.isEmpty && !adbSnap.isEmpty {
+            // 2. Restore prior Samsung DeX global desktop-mode flag cleanly
+            let restoreSerial = serialSnap.isEmpty ? sessionDexSerial : serialSnap
+            let restoreAdb = adbSnap.isEmpty ? sessionDexAdbPath : adbSnap
+            if (wasDex || sessionDidMutateDexFlag) && !restoreSerial.isEmpty && !restoreAdb.isEmpty {
+                let restoreValue = sessionOriginalDexFlag ?? "0"
                 if synchronous {
-                    ScrcpyEnvironment.resetDexGlobalFlag(adbPath: adbSnap, serial: serialSnap)
+                    ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: restoreAdb, serial: restoreSerial, value: restoreValue)
                 } else {
                     Task.detached(priority: .utility) {
-                        ScrcpyEnvironment.resetDexGlobalFlag(adbPath: adbSnap, serial: serialSnap)
+                        ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: restoreAdb, serial: restoreSerial, value: restoreValue)
                     }
                 }
             }
+            sessionOriginalDexFlag = nil
+            sessionDidMutateDexFlag = false
+            sessionDexAdbPath = ""
+            sessionDexSerial = ""
 
             // 3. Release all Mac + Android cast isolation hooks
             applyIsolation(active: false, dexMode: false, isWireless: false)
@@ -1232,6 +1365,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     }
 
     private func applyIsolation(active: Bool, dexMode: Bool, isWireless: Bool) {
+        isolationEngagedForCast = active
         ClipboardSync.shared.setCastActive(active)
         TransferEngine.shared.setCastStreamActive(active)
         ConnectionManager.shared.notifyAndSetCastActive(active, dexMode: dexMode, isWireless: isWireless)
