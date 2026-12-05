@@ -34,7 +34,7 @@ final class AwdlGuard: @unchecked Sendable {
             suppressed = true
             watchdogTimer?.cancel()
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(500))
+            timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1), leeway: .milliseconds(150))
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
@@ -47,7 +47,6 @@ final class AwdlGuard: @unchecked Sendable {
             timer.resume()
         }
         lock.unlock()
-        guard !alreadySuppressed else { return }
 
         queue.async { [weak self] in
             guard let self else { return }
@@ -451,8 +450,8 @@ enum ScrcpyEnvironment {
     /// `--window-title`, `--push-target`, `--mouse-bind`, `-S`/`--turn-screen-off`,
     /// `--mouse=uhid`, `--keyboard=uhid`) cost 0 server bytes.
     static func estimateServerCmdlineBytes(_ args: [String]) -> Int {
-        // Base `app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info`
-        var bytes = 80
+        // Exact base: `app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info` (77 B)
+        var bytes = "app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info".utf8.count
         var idx = 0
         func expandBitrate(_ raw: String) -> String {
             let upper = raw.uppercased()
@@ -491,13 +490,26 @@ enum ScrcpyEnvironment {
             } else if a.hasPrefix("--max-size=") {
                 let v = String(a.dropFirst("--max-size=".count))
                 bytes += " max_size=\(v)".utf8.count
+            } else if a == "--new-display" {
+                bytes += " new_display=".utf8.count
             } else if a.hasPrefix("--new-display=") {
                 let v = String(a.dropFirst("--new-display=".count))
                 bytes += " new_display=\(v)".utf8.count
             } else if a == "--no-vd-destroy-content" {
                 bytes += " vd_destroy_content=false".utf8.count
+            } else if a == "--no-vd-system-decorations" {
+                bytes += " vd_system_decorations=false".utf8.count
             } else if a == "--no-audio" {
                 bytes += " audio=false".utf8.count
+            } else if a == "--audio-bit-rate" {
+                let v = expandBitrate(nextVal())
+                bytes += " audio_bit_rate=\(v)".utf8.count
+            } else if a.hasPrefix("--audio-bit-rate=") {
+                let v = expandBitrate(String(a.dropFirst("--audio-bit-rate=".count)))
+                bytes += " audio_bit_rate=\(v)".utf8.count
+            } else if a.hasPrefix("--audio-codec=") {
+                let v = String(a.dropFirst("--audio-codec=".count))
+                bytes += " audio_codec=\(v)".utf8.count
             } else if a == "--keep-active" {
                 bytes += " keep_active=true".utf8.count
             } else if a == "-w" || a == "--stay-awake" {
@@ -505,13 +517,36 @@ enum ScrcpyEnvironment {
             } else if a.hasPrefix("--video-codec=") {
                 let v = String(a.dropFirst("--video-codec=".count))
                 bytes += " video_codec=\(v)".utf8.count
+            } else if a.hasPrefix("--video-codec-options=") {
+                let v = String(a.dropFirst("--video-codec-options=".count))
+                bytes += " video_codec_options=\(v)".utf8.count
+            } else if a == "--display-id" {
+                let v = nextVal()
+                bytes += " display_id=\(v)".utf8.count
+            } else if a.hasPrefix("--display-id=") {
+                let v = String(a.dropFirst("--display-id=".count))
+                bytes += " display_id=\(v)".utf8.count
+            } else if a == "--no-power-on" {
+                bytes += " power_on=false".utf8.count
+            } else if a == "--power-off-on-close" {
+                bytes += " power_off_on_close=true".utf8.count
+            } else if a.hasPrefix("--screen-off-timeout=") {
+                let v = String(a.dropFirst("--screen-off-timeout=".count))
+                bytes += " screen_off_timeout=\(v)".utf8.count
+            } else if a == "--no-downsize-on-error" {
+                bytes += " downsize_on_error=false".utf8.count
+            } else if a == "--no-clipboard-autosync" {
+                bytes += " clipboard_autosync=false".utf8.count
+            } else if a == "--no-control" {
+                bytes += " control=false".utf8.count
             }
             idx += 1
         }
         return bytes
     }
 
-    /// Builds the transport-adaptive `scrcpy 5.0.1` argument list and enforces `estimateServerCmdlineBytes < 210`.
+    /// Builds the transport-adaptive `scrcpy 5.0.1` argument list and keeps `estimateServerCmdlineBytes < 208`
+    /// without ever dropping `--max-fps` or `--no-vd-destroy-content` or injecting video buffer lag.
     static func buildArguments(
         serial: String,
         dexMode: Bool,
@@ -538,8 +573,16 @@ enum ScrcpyEnvironment {
         args.append("--window-title=\(titlePrefix) · \(transport.displayLabel)")
         args.append("--hwdec=videotoolbox")
 
+        let effectiveTurnScreenOff = dexMode ? dexTurnScreenOff : mirrorTurnScreenOff
         if stayAwake {
-            args.append("--stay-awake")
+            if !transport.isWireless {
+                // Keep USB scrcpy path untouched
+                args.append("--stay-awake")
+            } else if !effectiveTurnScreenOff {
+                // Wireless on battery ignores --stay-awake; --keep-active prevents screen timeout / DOZE.
+                // When -S (--turn-screen-off) is requested, omit --keep-active so physical screen stays off.
+                args.append("--keep-active")
+            }
         }
 
         let cleanDrop = phoneDropFolder.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -568,79 +611,62 @@ enum ScrcpyEnvironment {
             resolvedProfile = profile
         }
 
+        let sanitizedBitrate = max(userBitrateMbps, 1)
         var bitrateMbps: Int
         var maxFps: Int
         var maxSize: Int = 0
-        var videoBufferMs: Int = 0
         var audioBufferMs: Int = 0
         var audioOutputBufferMs: Int = 10
-        var effectiveDexRes = dexResolution
-        var effectiveDexDpi = dexDpi
+        let effectiveDexRes = dexResolution
+        let effectiveDexDpi = dexDpi
 
         switch resolvedProfile {
         case "usb":
-            bitrateMbps = dexMode ? (useHidOnUsb ? 8 : max(userBitrateMbps, 12)) : userBitrateMbps
-            maxFps = dexMode ? 60 : userMaxFps
+            bitrateMbps = dexMode ? (useHidOnUsb ? 8 : max(sanitizedBitrate, 12)) : sanitizedBitrate
+            maxFps = dexMode ? (userMaxFps > 0 ? userMaxFps : 60) : userMaxFps
             maxSize = dexMode ? 0 : userMaxDimension
-            videoBufferMs = 0
             audioBufferMs = 0
             audioOutputBufferMs = 10
 
         case "low":
-            // Zero-Buffer Native (0 ms — Clean 5 GHz LAN)
-            bitrateMbps = userBitrateMbps
+            // Zero-Buffer Native (0 ms — Full user settings)
+            bitrateMbps = sanitizedBitrate
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : userMaxDimension
-            videoBufferMs = 0
             audioBufferMs = 0
             audioOutputBufferMs = 10
 
         case "hotspot_fast":
-            // Auto on 5 GHz Mobile Hotspot (no dual-radio): 0 ms video buffer avoids 150 ms lag & TCP burst stalls
-            bitrateMbps = min(max(userBitrateMbps, 4), 6)
+            // Auto on 5 GHz Mobile Hotspot: cap bitrate/resolution to curb TCP Send-Q backlog & heat
+            bitrateMbps = min(sanitizedBitrate, 4)
             maxFps = userMaxFps
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1920) : 1920)
-            videoBufferMs = 0
+            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
             audioBufferMs = 35
             audioOutputBufferMs = 15
 
         case "balanced":
-            // 5 GHz Wi-Fi LAN
-            bitrateMbps = min(max(userBitrateMbps, 4), 6)
-            maxFps = 60
+            // 5 GHz Wi-Fi Balanced: 0 ms video buffer, <= 35 ms audio, preserve user FPS & DeX res/DPI
+            bitrateMbps = min(sanitizedBitrate, 6)
+            maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1920) : 1920)
-            videoBufferMs = 35
-            audioBufferMs = 65
+            audioBufferMs = 35
             audioOutputBufferMs = 15
-            if dexMode {
-                effectiveDexRes = "1920x1080"
-            }
 
         case "auto_resilient":
-            // Auto on 2.4 GHz or Dual-Radio: low-jitter resilient fallback without 150 ms sluggishness
-            bitrateMbps = 4
+            // Auto on 2.4 GHz or Dual-Radio: 0 ms video buffer, 50 ms audio, <=4 Mbps / <=1280 px
+            bitrateMbps = min(sanitizedBitrate, 4)
             maxFps = userMaxFps
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
-            videoBufferMs = 50
-            audioBufferMs = 80
+            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1280) : 1280)
+            audioBufferMs = 50
             audioOutputBufferMs = 15
-            if dexMode {
-                effectiveDexRes = "1920x1080"
-                effectiveDexDpi = 160
-            }
 
         default:
-            // "hotspot" — Explicit Hotspot / 2.4 GHz Resilient (4 Mbps, 150 ms / 150 ms / 15 ms)
-            bitrateMbps = 4
-            maxFps = 60
+            // "hotspot" — Hotspot / 2.4 GHz Resilient: 0 ms video buffer, 50 ms audio, <=4 Mbps / <=1600 px
+            bitrateMbps = min(sanitizedBitrate, 4)
+            maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
-            videoBufferMs = 150
-            audioBufferMs = 150
+            audioBufferMs = 50
             audioOutputBufferMs = 15
-            if dexMode {
-                effectiveDexRes = "1920x1080"
-                effectiveDexDpi = 160
-            }
         }
 
         // Video bitrate (omit default 8M to save server cmdline bytes)
@@ -680,10 +706,7 @@ enum ScrcpyEnvironment {
             }
         }
 
-        // Client-only jitter & audio buffers (0 server bytes)
-        if videoBufferMs > 0 {
-            args.append("--video-buffer=\(videoBufferMs)")
-        }
+        // Client-only audio buffers (0 server bytes; video buffer is always 0 ms across all profiles)
         if audioForwarding {
             if audioBufferMs > 0 {
                 args.append("--audio-buffer=\(audioBufferMs)")
@@ -693,19 +716,19 @@ enum ScrcpyEnvironment {
             }
         }
 
-        // Deterministic Samsung < 210 B server cmdline shedding
+        // Keep server cmdline < 208 B without ever dropping --max-fps or --no-vd-destroy-content
         var serverBytes = estimateServerCmdlineBytes(args)
-        if serverBytes > 208 {
-            // 1. Shed --max-fps=60 (native refresh default)
-            if let idx = args.firstIndex(of: "--max-fps=60") {
+        if serverBytes >= 208 {
+            if let idx = args.firstIndex(of: "--stay-awake") {
                 args.remove(at: idx)
                 serverBytes = estimateServerCmdlineBytes(args)
             }
         }
-        if serverBytes > 208 {
-            // 2. Shed --no-vd-destroy-content as last resort
-            args.removeAll { $0 == "--no-vd-destroy-content" }
-            serverBytes = estimateServerCmdlineBytes(args)
+        if serverBytes >= 208 {
+            if let idx = args.firstIndex(of: "--keep-active") {
+                args.remove(at: idx)
+                serverBytes = estimateServerCmdlineBytes(args)
+            }
         }
 
         return (args, serverBytes)
@@ -748,6 +771,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
     private(set) var isStreaming: Bool = false
     var isCastActive: Bool { isCasting }
+    var isWirelessCastActive: Bool { isCasting && activeIsWireless }
 
     private var activeProcess: Process?
     private var adoptedPID: pid_t = 0
@@ -1191,9 +1215,11 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 await MainActor.run {
                     guard let self, !self.isCasting, !self.launchInFlight, self.activeProcess == nil, self.adoptedPID == 0 else { return }
                     guard Darwin.kill(pid, 0) == 0 else { return }
+                    let adoptedWireless = Self.isAdoptedProcessWireless(pid: pid)
                     self.adoptedPID = pid
+                    self.activeIsWireless = adoptedWireless
                     self.isCasting = true
-                    self.activeTransportLabel = "External scrcpy"
+                    self.activeTransportLabel = adoptedWireless ? "External scrcpy (Wireless)" : "External scrcpy (USB)"
                     self.adoptedExitSource?.cancel()
                     let src = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
                     src.setEventHandler { [weak self] in
@@ -1203,7 +1229,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                     }
                     self.adoptedExitSource = src
                     src.resume()
-                    self.applyIsolation(active: true, dexMode: false, isWireless: true)
+                    self.applyIsolation(active: true, dexMode: false, isWireless: adoptedWireless)
                 }
             } catch {
                 return
@@ -1402,9 +1428,32 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
         if active && isWireless && BridgeSettingsStore.shared.suppressAwdlDuringWirelessCast {
             AwdlGuard.shared.suppressIfConfigured()
-        } else if !active {
+        } else {
             AwdlGuard.shared.restoreIfSuppressed(synchronous: false)
         }
+    }
+
+    nonisolated private static func isAdoptedProcessWireless(pid: pid_t) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-p", "\(pid)", "-o", "args="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let args = String(data: data, encoding: .utf8) ?? ""
+            if args.contains("._adb-tls-") || args.contains(":5555") {
+                return true
+            }
+            if let range = args.range(of: "-s ") {
+                let tail = args[range.upperBound...].split(separator: " ").first ?? ""
+                return tail.contains(":")
+            }
+        } catch {}
+        return true
     }
 
     private func focusScrcpyWindow() {

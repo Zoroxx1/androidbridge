@@ -242,12 +242,14 @@ struct BridgeSettingsView: View {
                     .pickerStyle(.segmented)
 
                     Picker("Video bit rate", selection: $settings.castBitrateMbps) {
-                        Text("4 Mbps (Low bandwidth)").tag(4)
-                        Text("8 Mbps (Balanced)").tag(8)
+                        Text("2 Mbps (Busy hotspot)").tag(2)
+                        Text("4 Mbps (Hotspot smooth)").tag(4)
+                        Text("6 Mbps (5 GHz balanced)").tag(6)
+                        Text("8 Mbps (Default)").tag(8)
                         Text("12 Mbps (High)").tag(12)
                         Text("16 Mbps (Sharpest)").tag(16)
                     }
-                    Text("Higher bit rates look sharper over USB or 5 GHz Wi-Fi; lower values reduce stutter on busy networks.")
+                    Text("Higher bit rates look sharper over USB or 5 GHz Wi-Fi; lower values reduce thermal load and TCP queue buildup on mobile hotspots.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -261,15 +263,16 @@ struct BridgeSettingsView: View {
                         Text("1920 px").tag(1920)
                         Text("1600 px").tag(1600)
                         Text("1280 px").tag(1280)
+                        Text("960 px (Low bandwidth)").tag(960)
                     }
 
                     Picker("Wireless stream profile", selection: $settings.wirelessStreamProfile) {
                         Text("Auto (Recommended — Adapts to USB / 5 GHz / Hotspot)").tag("auto")
-                        Text("Hotspot / 2.4 GHz Resilient (4 Mbps, 150 ms / 150 ms / 15 ms)").tag("hotspot")
-                        Text("5 GHz Wi-Fi Balanced (6 Mbps, 35 ms / 65 ms / 15 ms)").tag("balanced")
-                        Text("Zero-Buffer Native (0 ms — Clean 5 GHz LAN)").tag("low")
+                        Text("Hotspot / 2.4 GHz Resilient (≤4 Mbps, ≤1600 px, 0 ms video / 50 ms audio)").tag("hotspot")
+                        Text("5 GHz Wi-Fi Balanced (≤6 Mbps, ≤1920 px, 0 ms video / 35 ms audio)").tag("balanced")
+                        Text("Zero-Buffer Native (0 ms — Full user settings)").tag("low")
                     }
-                    Text("Auto picks USB (0 ms) whenever plugged in, 6 Mbps + 35/65 ms on 5 GHz Wi-Fi, and 4 Mbps + 150/150 ms on Mobile Hotspot / 2.4 GHz / Dual-Radio.")
+                    Text("Auto picks USB (0 ms) on cable, Zero-Buffer Native on clean 5 GHz LAN, ≤4 Mbps + ≤1600 px (0/35/15 ms) on 5 GHz Hotspot, and ≤4 Mbps + ≤1280 px (0/50/15 ms) on 2.4 GHz / Dual-Radio. Your chosen FPS and DeX resolution/DPI are always preserved.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

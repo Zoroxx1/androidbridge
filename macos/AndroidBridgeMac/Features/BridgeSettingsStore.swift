@@ -122,7 +122,12 @@ final class BridgeSettingsStore: ObservableObject {
     @Published var suppressAwdlDuringWirelessCast: Bool {
         didSet {
             UserDefaults.standard.set(suppressAwdlDuringWirelessCast, forKey: "settings_suppress_awdl_wireless")
-            if !suppressAwdlDuringWirelessCast {
+            guard !isBootstrapping else { return }
+            if suppressAwdlDuringWirelessCast {
+                if ScreenMirrorWindow.shared.isWirelessCastActive {
+                    AwdlGuard.shared.suppressIfConfigured()
+                }
+            } else {
                 AwdlGuard.shared.stop()
             }
         }

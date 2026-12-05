@@ -13,10 +13,12 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import com.androidbridge.R
 import com.androidbridge.features.BatteryHandler
@@ -110,6 +112,8 @@ class BridgeService : Service() {
     private var pendingLinkSyncAfterCast: Boolean = false
 
     private val castStateLock = Any()
+    private var externalCastWakeLock: PowerManager.WakeLock? = null
+    private var externalCastWifiLock: WifiManager.WifiLock? = null
 
     @Volatile
     private var lastTrafficAt: Long = System.currentTimeMillis()
@@ -289,9 +293,11 @@ class BridgeService : Service() {
             }
             if (!prev) {
                 webRtc.stop()
+                acquireExternalCastLocks()
                 Log.i(TAG, "external cast isolation ENABLED ($source)")
             }
         } else if (prev) {
+            releaseExternalCastLocks()
             Log.i(TAG, "external cast isolation RELEASED ($source)")
             val hadPendingLinkSync = pendingLinkSyncAfterCast
             val hadAgentPendingSync = BridgeAgentService.instance?.consumePendingNotificationSync() == true
@@ -310,6 +316,48 @@ class BridgeService : Service() {
                     mainHandler.postDelayed(contactsResyncTask, 60_000L)
                 }
             }
+        }
+    }
+
+    private fun acquireExternalCastLocks() {
+        try {
+            if (externalCastWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidBridge:ExternalCast")
+                wl?.setReferenceCounted(false)
+                externalCastWakeLock = wl
+            }
+            externalCastWakeLock?.takeIf { !it.isHeld }?.acquire(6L * 60L * 60L * 1000L)
+        } catch (t: Throwable) {
+            Log.w(TAG, "acquireExternalCastLocks wakeLock failed: ${t.message}")
+        }
+        try {
+            if (externalCastWifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val wifiLock = wm?.createWifiLock(mode, "AndroidBridge:ExternalCastWifi")
+                wifiLock?.setReferenceCounted(false)
+                externalCastWifiLock = wifiLock
+            }
+            externalCastWifiLock?.takeIf { !it.isHeld }?.acquire()
+        } catch (t: Throwable) {
+            Log.w(TAG, "acquireExternalCastLocks wifiLock failed: ${t.message}")
+        }
+    }
+
+    private fun releaseExternalCastLocks() {
+        try {
+            externalCastWakeLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Throwable) {
+        }
+        try {
+            externalCastWifiLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Throwable) {
         }
     }
 
@@ -492,6 +540,7 @@ class BridgeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        releaseExternalCastLocks()
         unregisterScrcpyDisplayWatcher()
         mainHandler.removeCallbacks(castWsDisconnectGraceTask)
         mainHandler.removeCallbacks(contactsResyncTask)
