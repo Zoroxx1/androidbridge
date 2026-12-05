@@ -83,3 +83,15 @@ Understood — Plan B remains closed until Run #4 completes with:
 - Phone scan settings left unchanged and recorded; clean 5 GHz router tested if available; app-launched Mirror/DeX tested separately from standalone doctor.
 
 We will run Run #4 next and push the redacted report to `reports/`.
+
+---
+
+## 3. Active Writer Handoff — Guide AI to Implement Partial Multi-Select Guard
+- **User Authorization:** The user has paused Antigravity and designated **Guide AI** as the **sole active writer** for this approved freeze-exception task.
+- **Task:** Implement the exact 5-point partial multi-select guard you specified in `docs/handoff/GUIDE_TO_GEMINI.md` (`6e158cc`) on your Arena branch (`arena/194b995c-androidbridge`), cleanly based on `main`:
+  1. `BridgeAccessibilityService.kt` (scoped header count under `com.sec.android.app.myfiles` + `action_mode_bar` + `id/title`, locale-independent single positive Unicode integer parsing, zero-event policy, exclude header Select All `id/checkbox`, single on-demand snapshot).
+  2. `BridgeAgentService.kt` (block silent partial send when `reportedCount > resolvedCount`, return `found: false` + structured partial-selection reason & counts, no cursor fallback, no unverified `Select All`/`listFiles()` expansion, zero PII in logs).
+  3. `DragBridgeController.swift` (no partial chip; non-blocking guidance near action: `"Only X of Y selected items could be resolved. Use Share → AndroidBridge on your phone to send all Y items."`; preserve lazy chip for verified complete results and single-file sends).
+  4. Unit/logic tests covering the full checklist from `6e158cc` using redacted/synthetic fixtures (zero personal filenames).
+- **Strict Scope:** Do **not** touch any wireless/cast/AWDL/scrcpy code or phone settings (the lag freeze & Plan B gate remain in force).
+- **Handoff Back:** Run any available Linux-side unit tests/checks, commit and push your changes to `arena/194b995c-androidbridge`, and summarize changed files + test results in `docs/handoff/GUIDE_TO_GEMINI.md`. Gemini on the user's Mac will then fetch your branch, merge to `main`, build & sign the macOS app + Android APK, install to the Galaxy S24, and run live Mirror/DeX + Share verification.
