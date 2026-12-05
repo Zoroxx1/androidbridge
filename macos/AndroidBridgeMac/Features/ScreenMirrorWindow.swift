@@ -641,16 +641,16 @@ enum ScrcpyEnvironment {
             bitrateMbps = min(sanitizedBitrate, 4)
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
-            audioBufferMs = 35
-            audioOutputBufferMs = 15
+            audioBufferMs = 50
+            audioOutputBufferMs = 20
 
         case "balanced":
-            // 5 GHz Wi-Fi Balanced: 0 ms video buffer, <= 35 ms audio, preserve user FPS & DeX res/DPI
+            // 5 GHz Wi-Fi Balanced: 0 ms video buffer, <= 50 ms audio jitter cushion, preserve user FPS & DeX res/DPI
             bitrateMbps = min(sanitizedBitrate, 6)
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1920) : 1920)
-            audioBufferMs = 35
-            audioOutputBufferMs = 15
+            audioBufferMs = 50
+            audioOutputBufferMs = 20
 
         case "auto_resilient":
             // Auto on 2.4 GHz or Dual-Radio: 0 ms video buffer, 50 ms audio, <=4 Mbps / <=1280 px
@@ -658,7 +658,7 @@ enum ScrcpyEnvironment {
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1280) : 1280)
             audioBufferMs = 50
-            audioOutputBufferMs = 15
+            audioOutputBufferMs = 20
 
         default:
             // "hotspot" — Hotspot / 2.4 GHz Resilient: 0 ms video buffer, 50 ms audio, <=4 Mbps / <=1600 px
@@ -666,7 +666,7 @@ enum ScrcpyEnvironment {
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
             audioBufferMs = 50
-            audioOutputBufferMs = 15
+            audioOutputBufferMs = 20
         }
 
         // Video bitrate (omit default 8M to save server cmdline bytes)
@@ -716,6 +716,12 @@ enum ScrcpyEnvironment {
             }
         }
 
+        // Hint hardware encoder for real-time low-latency frame pacing when cmdline has safe <204B headroom
+        let codecOptsFlag = "--video-codec-options=low-latency=1,priority=0"
+        if transport.isWireless, estimateServerCmdlineBytes(args + [codecOptsFlag]) < 204 {
+            args.append(codecOptsFlag)
+        }
+
         // Keep server cmdline < 208 B without ever dropping --max-fps or --no-vd-destroy-content
         var serverBytes = estimateServerCmdlineBytes(args)
         if serverBytes >= 208 {
@@ -752,6 +758,159 @@ enum ScrcpyEnvironment {
         guard p1.count == 4, p2.count == 4 else { return false }
         return p1[0] == p2[0] && p1[1] == p2[1] && p1[2] == p2[2]
     }
+
+    struct WirelessAdbSetupResult: Sendable {
+        let success: Bool
+        let message: String
+        let connectedEndpoint: String?
+    }
+
+    /// One-click USB -> Wireless ADB bootstrapper (`adb tcpip 5555` + IP detect + `adb connect`).
+    /// Never restarts or kills the host ADB daemon.
+    static func enableWirelessAdbViaUsb(
+        adbPath: String,
+        port: Int = 5555,
+        onProgress: @Sendable (String) -> Void
+    ) -> WirelessAdbSetupResult {
+        ensureDaemonRunning(adbPath: adbPath)
+
+        let devicesOut = runAdb(adbPath: adbPath, args: ["devices", "-l"], timeoutSeconds: 4.0)
+        var usbSerials: [String] = []
+        var wirelessSerials: [String] = []
+        var hasUnauthorized = false
+
+        for rawLine in devicesOut.split(separator: "\n").dropFirst() {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard tokens.count >= 2 else { continue }
+            if tokens[1] == "unauthorized" {
+                hasUnauthorized = true
+                continue
+            }
+            guard tokens[1] == "device" else { continue }
+            let serial = tokens[0]
+            let hasUsbToken = tokens.dropFirst(2).contains { $0.hasPrefix("usb:") }
+            if hasUsbToken || (!serial.contains(":") && !serial.contains("._adb-tls-")) {
+                usbSerials.append(serial)
+            } else {
+                wirelessSerials.append(serial)
+            }
+        }
+
+        guard let usbSerial = usbSerials.first else {
+            if let existing = wirelessSerials.first {
+                return WirelessAdbSetupResult(
+                    success: true,
+                    message: "Already connected wirelessly (\(existing))",
+                    connectedEndpoint: existing
+                )
+            }
+            if hasUnauthorized {
+                return WirelessAdbSetupResult(
+                    success: false,
+                    message: "Unlock phone & tap Allow USB Debugging",
+                    connectedEndpoint: nil
+                )
+            }
+            return WirelessAdbSetupResult(
+                success: false,
+                message: "Plug in your phone via USB first",
+                connectedEndpoint: nil
+            )
+        }
+
+        onProgress("Detecting phone IP…")
+        let ipCmd = """
+        S=$(ip -4 -o addr show swlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
+        if [ -z "$S" ]; then S=$(ip -4 -o addr show ap0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); fi; \
+        W=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
+        echo "SWLAN=$S"; echo "WLAN=$W"
+        """
+        let ipOut = runAdb(adbPath: adbPath, args: ["-s", usbSerial, "shell", ipCmd], timeoutSeconds: 4.0)
+        let kv = parseKV(ipOut)
+        var rawIps: [String] = []
+        for key in ["SWLAN", "WLAN"] {
+            if let ip = kv[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !ip.isEmpty, ip.split(separator: ".").count == 4, !rawIps.contains(ip) {
+                rawIps.append(ip)
+            }
+        }
+
+        guard !rawIps.isEmpty else {
+            return WirelessAdbSetupResult(
+                success: false,
+                message: "Connect Mac & phone to Wi-Fi or Hotspot first",
+                connectedEndpoint: nil
+            )
+        }
+
+        let macIps = macLocalIPv4Addresses()
+        let matchingSubnet = rawIps.filter { cand in macIps.contains { sharesSlash24($0, cand) } }
+        let otherIps = rawIps.filter { !matchingSubnet.contains($0) }
+        let orderedIps = matchingSubnet + otherIps
+
+        onProgress("Enabling TCP/IP \(port)…")
+        _ = runAdb(adbPath: adbPath, args: ["-s", usbSerial, "tcpip", "\(port)"], timeoutSeconds: 6.0)
+        Thread.sleep(forTimeInterval: 1.5)
+
+        for ip in orderedIps {
+            let endpoint = "\(ip):\(port)"
+            onProgress("Connecting \(endpoint)…")
+            for attempt in 0..<2 {
+                let connOut = runAdb(adbPath: adbPath, args: ["connect", endpoint], timeoutSeconds: 5.0)
+                let lower = connOut.lowercased()
+                if lower.contains("connected to") {
+                    let verify = runAdb(adbPath: adbPath, args: ["devices"], timeoutSeconds: 3.0)
+                    let online = verify.split(separator: "\n").contains { line in
+                        let t = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                        return t.count >= 2 && t[0] == endpoint && t[1] == "device"
+                    }
+                    if online {
+                        return WirelessAdbSetupResult(
+                            success: true,
+                            message: "Wireless ready (\(endpoint)) — safe to unplug",
+                            connectedEndpoint: endpoint
+                        )
+                    }
+                }
+                if attempt == 0 {
+                    Thread.sleep(forTimeInterval: 0.8)
+                }
+            }
+        }
+
+        return WirelessAdbSetupResult(
+            success: false,
+            message: "Could not reach \(orderedIps.joined(separator: " / ")):\(port) — check Wi-Fi/Hotspot",
+            connectedEndpoint: nil
+        )
+    }
+
+    private static func macLocalIPv4Addresses() -> [String] {
+        var addrs: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return addrs }
+        defer { freeifaddrs(first) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp, !isLoopback, let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let len = host.firstIndex(of: 0) ?? host.count
+                    let ip = String(decoding: host.prefix(len).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                    if !ip.isEmpty, ip != "127.0.0.1", !addrs.contains(ip) {
+                        addrs.append(ip)
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return addrs
+    }
 }
 
 // MARK: - Ground-Up Screen Mirror & Samsung DeX Controller
@@ -768,6 +927,9 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     @Published private(set) var dualRadioWarning: Bool = false
     @Published private(set) var lastDiagnosticsSummary: String = ""
     @Published private(set) var isControlBarVisible: Bool = false
+    @Published private(set) var isEnablingWirelessAdb: Bool = false
+    @Published private(set) var wirelessAdbStatus: String = ""
+    @Published private(set) var wirelessAdbStatusIsError: Bool = false
 
     private(set) var isStreaming: Bool = false
     var isCastActive: Bool { isCasting }
@@ -785,6 +947,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     private var launchInFlight: Bool = false
     private var launchGeneration: UInt64 = 0
     private var activeLaunchTask: Task<Void, Never>?
+    private var wirelessAdbClearTask: Task<Void, Never>?
     private var sessionOriginalDexFlag: String?
     private var sessionDidMutateDexFlag: Bool = false
     private var sessionDexAdbPath: String = ""
@@ -801,6 +964,53 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     }
 
     // MARK: - Public Controls
+
+    /// One-click USB -> Wireless ADB setup: enables `tcpip 5555`, detects phone Wi-Fi/Hotspot IP, and connects.
+    func enableWirelessAdb() {
+        guard !isEnablingWirelessAdb else { return }
+        wirelessAdbClearTask?.cancel()
+        wirelessAdbClearTask = nil
+        isEnablingWirelessAdb = true
+        wirelessAdbStatus = "Checking USB device…"
+        wirelessAdbStatusIsError = false
+
+        Task.detached(priority: .userInitiated) {
+            guard let adbPath = ScrcpyEnvironment.resolveAdbPath() else {
+                await MainActor.run {
+                    ScreenMirrorWindow.shared.finishWirelessAdbSetup(success: false, message: "ADB not found — install android-platform-tools", endpoint: nil)
+                }
+                return
+            }
+
+            let result = ScrcpyEnvironment.enableWirelessAdbViaUsb(adbPath: adbPath) { progress in
+                Task { @MainActor in
+                    let controller = ScreenMirrorWindow.shared
+                    guard controller.isEnablingWirelessAdb else { return }
+                    controller.wirelessAdbStatus = progress
+                }
+            }
+
+            await MainActor.run {
+                ScreenMirrorWindow.shared.finishWirelessAdbSetup(success: result.success, message: result.message, endpoint: result.connectedEndpoint)
+            }
+        }
+    }
+
+    private func finishWirelessAdbSetup(success: Bool, message: String, endpoint: String?) {
+        isEnablingWirelessAdb = false
+        wirelessAdbStatus = message
+        wirelessAdbStatusIsError = !success
+        if success, let endpoint {
+            ConnectionManager.shared.recordActivity("Wireless ADB ready (\(endpoint))")
+        }
+        wirelessAdbClearTask?.cancel()
+        wirelessAdbClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled, !self.isEnablingWirelessAdb else { return }
+            self.wirelessAdbStatus = ""
+            self.wirelessAdbStatusIsError = false
+        }
+    }
 
     func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool? = nil, forceRestart: Bool = false) {
         if !launchInFlight && isCasting {

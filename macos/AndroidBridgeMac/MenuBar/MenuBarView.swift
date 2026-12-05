@@ -46,6 +46,8 @@ struct MenuBarView: View {
 
             quickActionsGrid
 
+            wirelessAdbBar
+
             if !handoff.lastURL.isEmpty {
                 handoffBar
             }
@@ -452,6 +454,64 @@ struct MenuBarView: View {
             .abLiquidGlass(cornerRadius: 10, tint: color.opacity(0.75), interactive: false)
         }
         .buttonStyle(.plain)
+    }
+
+    // ------------------------------------------------------------ WIRELESS ADB (1-CLICK)
+
+    private var wirelessAdbBar: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Button {
+                mirror.enableWirelessAdb()
+            } label: {
+                HStack(spacing: 8) {
+                    if mirror.isEnablingWirelessAdb {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.85)
+                    } else {
+                        Image(systemName: "wifi")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    Text(mirror.isEnablingWirelessAdb ? "Connecting Wireless ADB…" : "Connect Wireless ADB")
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Text("USB → Wi-Fi")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(.white.opacity(0.16)))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .abLiquidGlass(cornerRadius: 8, tint: Color(red: 0.0, green: 0.48, blue: 0.52).opacity(0.78), interactive: false)
+            }
+            .buttonStyle(.plain)
+            .disabled(mirror.isEnablingWirelessAdb)
+            .help("Plug phone in via USB and click to enable wireless ADB (tcpip 5555) and auto-connect")
+
+            if !mirror.wirelessAdbStatus.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: mirror.isEnablingWirelessAdb
+                          ? "antenna.radiowaves.left.and.right"
+                          : (mirror.wirelessAdbStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(mirror.wirelessAdbStatus)
+                        .font(.system(size: 10, weight: .medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(
+                    mirror.isEnablingWirelessAdb
+                        ? Color.secondary
+                        : (mirror.wirelessAdbStatusIsError ? Color.orange : Color.green)
+                )
+                .padding(.horizontal, 4)
+            }
+        }
     }
 
     // ------------------------------------------------------------ HANDOFF BAR

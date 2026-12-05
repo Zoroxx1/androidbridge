@@ -898,10 +898,15 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func handleDisconnect(for conn: NWConnection? = nil) {
-        if let conn, self.connection !== conn { return }
+        if let conn, self.connection !== conn {
+            conn.cancel()
+            return
+        }
+        let closingConn = conn ?? self.connection
+        self.connection = nil
+        closingConn?.cancel()
         let wasAuthenticated = isAuthenticated
         let wasConnected = isConnected
-        connection = nil
         isConnected = false
         isConnecting = false
         isAuthenticated = false
