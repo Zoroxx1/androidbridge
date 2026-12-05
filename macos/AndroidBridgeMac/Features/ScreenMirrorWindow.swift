@@ -296,7 +296,7 @@ enum ScrcpyEnvironment {
             // Fast path: USB Mirror only clears stale DeX global flag if needed in one tiny shell call.
             let prevDex = runAdb(
                 adbPath: adbPath,
-                args: ["-s", serial, "shell", "D=$(settings get global force_desktop_mode_on_external_displays 2>/dev/null); if [ \"$D\" = \"1\" ]; then settings put global force_desktop_mode_on_external_displays 0; fi; echo \"DEX=$D\""],
+                args: ["-s", serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true; D=$(settings get global force_desktop_mode_on_external_displays 2>/dev/null); if [ \"$D\" = \"1\" ]; then settings put global force_desktop_mode_on_external_displays 0; fi; echo \"DEX=$D\""],
                 timeoutSeconds: 3.0
             )
             let dexVal = parseKV(prevDex)["DEX"] ?? "0"
@@ -323,6 +323,7 @@ enum ScrcpyEnvironment {
         }
 
         let probeCmd = """
+        pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true; \
         W=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         S=$(ip -4 -o addr show swlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         if [ -z "$S" ]; then S=$(ip -4 -o addr show ap0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); fi; \
@@ -719,12 +720,15 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
     private var activeProcess: Process?
     private var adoptedPID: pid_t = 0
+    private var adoptedExitSource: DispatchSourceProcess?
     private var activeSerial: String = ""
     private var activeAdbPath: String = ""
     private var activeIsWireless: Bool = false
+    private var activeHidMode: Bool = false
     private var activeStartedAt: Date?
     private var userRequestedStop: Bool = false
     private var launchInFlight: Bool = false
+    private var launchGeneration: UInt64 = 0
 
     private init() {
         super.init(window: nil)
@@ -737,18 +741,28 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
     // MARK: - Public Controls
 
-    func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool? = nil) {
+    func requestStartAndShow(dexMode: Bool = false, hidInputMode: Bool? = nil, forceRestart: Bool = false) {
         guard !launchInFlight else { return }
 
+        var previousPID: pid_t = 0
+        var hadPreviousCast = false
         if isCasting {
-            // If already casting in the same mode, bring scrcpy to front; if switching mode, restart cleanly.
-            if activeDexMode == dexMode {
+            // If already casting in the same mode & HID state, bring scrcpy to front; otherwise restart cleanly.
+            if !forceRestart && activeDexMode == dexMode && (hidInputMode == nil || hidInputMode == activeHidMode) {
                 focusScrcpyWindow()
                 return
+            }
+            hadPreviousCast = true
+            if let proc = activeProcess, proc.isRunning {
+                previousPID = proc.processIdentifier
+            } else if adoptedPID > 0 {
+                previousPID = adoptedPID
             }
             stopCast(synchronousTeardown: false)
         }
 
+        launchGeneration &+= 1
+        let myGeneration = launchGeneration
         launchInFlight = true
         let settings = BridgeSettingsStore.shared
         let profile = settings.wirelessStreamProfile
@@ -765,10 +779,31 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         let dropFolder = settings.phoneDropFolder
 
         Task.detached(priority: .userInitiated) { [weak self] in
+            if previousPID > 0 {
+                let deadline = Date().addingTimeInterval(0.8)
+                while Darwin.kill(previousPID, 0) == 0 && Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 25_000_000)
+                }
+                if Darwin.kill(previousPID, 0) == 0 {
+                    Darwin.kill(previousPID, SIGKILL)
+                    let killDeadline = Date().addingTimeInterval(0.2)
+                    while Darwin.kill(previousPID, 0) == 0 && Date() < killDeadline {
+                        try? await Task.sleep(nanoseconds: 25_000_000)
+                    }
+                }
+            }
+
+            let stillCurrent = await MainActor.run { self?.launchGeneration == myGeneration }
+            guard stillCurrent else { return }
+
             guard let scrcpyPath = ScrcpyEnvironment.resolveScrcpyPath() else {
                 await MainActor.run {
-                    self?.launchInFlight = false
-                    self?.presentAlert(
+                    guard let self, self.launchGeneration == myGeneration else { return }
+                    self.launchInFlight = false
+                    if hadPreviousCast {
+                        self.applyIsolation(active: false, dexMode: false, isWireless: false)
+                    }
+                    self.presentAlert(
                         title: "scrcpy Not Installed",
                         message: "Install scrcpy 5.0.1 and Android Platform Tools via Homebrew in Terminal:\n\nbrew install scrcpy android-platform-tools"
                     )
@@ -777,8 +812,12 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             }
             guard let adbPath = ScrcpyEnvironment.resolveAdbPath() else {
                 await MainActor.run {
-                    self?.launchInFlight = false
-                    self?.presentAlert(
+                    guard let self, self.launchGeneration == myGeneration else { return }
+                    self.launchInFlight = false
+                    if hadPreviousCast {
+                        self.applyIsolation(active: false, dexMode: false, isWireless: false)
+                    }
+                    self.presentAlert(
                         title: "ADB Not Found",
                         message: "Install Android Platform Tools via Homebrew in Terminal:\n\nbrew install android-platform-tools"
                     )
@@ -790,8 +829,12 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
             guard let selection = ScrcpyEnvironment.selectBestSerial(adbPath: adbPath) else {
                 await MainActor.run {
-                    self?.launchInFlight = false
-                    self?.presentAlert(
+                    guard let self, self.launchGeneration == myGeneration else { return }
+                    self.launchInFlight = false
+                    if hadPreviousCast {
+                        self.applyIsolation(active: false, dexMode: false, isWireless: false)
+                    }
+                    self.presentAlert(
                         title: "No Android Device Found",
                         message: "Connect your phone with a USB cable (USB Debugging enabled) or pair via Wireless Debugging QR in AndroidBridge."
                     )
@@ -837,26 +880,53 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             )
 
             await MainActor.run {
-                self?.launchInFlight = false
-                self?.spawnScrcpy(plan: plan)
+                guard let self, self.launchGeneration == myGeneration else { return }
+                self.launchInFlight = false
+                self.spawnScrcpy(plan: plan, useHid: useHid)
             }
         }
     }
 
     func stopCast(synchronousTeardown: Bool = false) {
+        launchGeneration &+= 1
+        launchInFlight = false
         userRequestedStop = true
         if let proc = activeProcess, proc.isRunning {
             proc.terminate()
+            if synchronousTeardown {
+                let deadline = Date().addingTimeInterval(1.0)
+                while proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.025)
+                }
+                if proc.isRunning {
+                    Darwin.kill(proc.processIdentifier, SIGKILL)
+                    let killDeadline = Date().addingTimeInterval(0.2)
+                    while proc.isRunning && Date() < killDeadline {
+                        Thread.sleep(forTimeInterval: 0.025)
+                    }
+                }
+            }
         } else if adoptedPID > 0 {
-            Darwin.kill(adoptedPID, SIGTERM)
+            let pid = adoptedPID
+            Darwin.kill(pid, SIGTERM)
+            if synchronousTeardown {
+                let deadline = Date().addingTimeInterval(1.0)
+                while Darwin.kill(pid, 0) == 0 && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.025)
+                }
+                if Darwin.kill(pid, 0) == 0 {
+                    Darwin.kill(pid, SIGKILL)
+                    let killDeadline = Date().addingTimeInterval(0.2)
+                    while Darwin.kill(pid, 0) == 0 && Date() < killDeadline {
+                        Thread.sleep(forTimeInterval: 0.025)
+                    }
+                }
+            }
             adoptedPID = 0
             finalizeCastTeardown(synchronous: synchronousTeardown, exitStatus: 0, lastStderrLine: nil)
             return
         }
         if synchronousTeardown {
-            if let proc = activeProcess, proc.isRunning {
-                proc.waitUntilExit()
-            }
             finalizeCastTeardown(synchronous: true, exitStatus: 0, lastStderrLine: nil)
         }
     }
@@ -865,19 +935,12 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         guard isCasting else { return }
         let mode = activeDexMode
         BridgeSettingsStore.shared.castSettingsDirty = false
-        stopCast(synchronousTeardown: false)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.requestStartAndShow(dexMode: mode)
-        }
+        requestStartAndShow(dexMode: mode, forceRestart: true)
     }
 
     func switchCastMode() {
         guard isCasting else { return }
-        let nextMode = !activeDexMode
-        stopCast(synchronousTeardown: false)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.requestStartAndShow(dexMode: nextMode)
-        }
+        requestStartAndShow(dexMode: !activeDexMode, forceRestart: true)
     }
 
     func toggleControlBar() {
@@ -889,7 +952,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             CastControlBar.shared.show(
                 serial: activeSerial,
                 dexMode: activeDexMode,
-                hidInputMode: BridgeSettingsStore.shared.castDefaultHidInput,
+                hidInputMode: activeHidMode,
                 scrcpyPID: pid
             )
             isControlBarVisible = true
@@ -936,7 +999,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             return
         }
         if TransferEngine.shared.hasActiveDevice {
-            TransferEngine.shared.requestPickFileOnPhone(displayId: dex ? 2 : 0)
+            let dexDid = Int(CastControlBar.shared.cachedDexDisplayId ?? "") ?? 0
+            TransferEngine.shared.requestPickFileOnPhone(displayId: dex ? dexDid : 0)
             return
         }
         let serialSnap = activeSerial
@@ -953,7 +1017,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
     /// Lightweight adoption via `pgrep -x scrcpy` (no window-list polling).
     func adoptExistingScrcpyIfNeeded() {
-        guard !isCasting, activeProcess == nil else { return }
+        guard !isCasting, !launchInFlight, activeProcess == nil, adoptedPID == 0 else { return }
         Task.detached(priority: .utility) { [weak self] in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
@@ -972,10 +1036,20 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                     return
                 }
                 await MainActor.run {
-                    guard let self, !self.isCasting, self.activeProcess == nil else { return }
+                    guard let self, !self.isCasting, !self.launchInFlight, self.activeProcess == nil, self.adoptedPID == 0 else { return }
+                    guard Darwin.kill(pid, 0) == 0 else { return }
                     self.adoptedPID = pid
                     self.isCasting = true
                     self.activeTransportLabel = "External scrcpy"
+                    self.adoptedExitSource?.cancel()
+                    let src = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+                    src.setEventHandler { [weak self] in
+                        Task { @MainActor in
+                            self?.clearAdoptedScrcpyIfMatches(pid: pid)
+                        }
+                    }
+                    self.adoptedExitSource = src
+                    src.resume()
                     self.applyIsolation(active: true, dexMode: false, isWireless: true)
                 }
             } catch {
@@ -985,6 +1059,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     }
 
     func clearAdoptedScrcpyIfMatches(pid: pid_t) {
+        adoptedExitSource?.cancel()
+        adoptedExitSource = nil
         guard adoptedPID == pid, pid > 0 else { return }
         adoptedPID = 0
         finalizeCastTeardown(synchronous: false, exitStatus: 0, lastStderrLine: nil)
@@ -1002,7 +1078,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
     // MARK: - Spawn & Teardown
 
-    private func spawnScrcpy(plan: CastLaunchPlan) {
+    private func spawnScrcpy(plan: CastLaunchPlan, useHid: Bool) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: plan.scrcpyPath)
         proc.arguments = plan.args
@@ -1083,11 +1159,12 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         do {
             try proc.run()
             let pid = proc.processIdentifier
-            let useHid = !plan.transport.isWireless && BridgeSettingsStore.shared.castDefaultHidInput
+            let resolvedHid = !plan.transport.isWireless && useHid
+            activeHidMode = resolvedHid
             CastControlBar.shared.show(
                 serial: plan.serial,
                 dexMode: plan.dexMode,
-                hidInputMode: useHid,
+                hidInputMode: resolvedHid,
                 scrcpyPID: pid
             )
             isControlBarVisible = true
@@ -1108,9 +1185,12 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
         activeProcess = nil
         adoptedPID = 0
+        adoptedExitSource?.cancel()
+        adoptedExitSource = nil
         activeSerial = ""
         activeAdbPath = ""
         activeIsWireless = false
+        activeHidMode = false
         activeStartedAt = nil
         userRequestedStop = false
 
@@ -1122,22 +1202,24 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         CastControlBar.shared.hide()
         BridgeSettingsStore.shared.castSettingsDirty = false
 
-        // 1. Restore awdl0 immediately if suppressed
-        AwdlGuard.shared.restoreIfSuppressed(synchronous: synchronous)
+        if !launchInFlight {
+            // 1. Restore awdl0 immediately if suppressed
+            AwdlGuard.shared.restoreIfSuppressed(synchronous: synchronous)
 
-        // 2. Reset Samsung DeX global desktop-mode flag cleanly
-        if wasDex && !serialSnap.isEmpty && !adbSnap.isEmpty {
-            if synchronous {
-                ScrcpyEnvironment.resetDexGlobalFlag(adbPath: adbSnap, serial: serialSnap)
-            } else {
-                Task.detached(priority: .utility) {
+            // 2. Reset Samsung DeX global desktop-mode flag cleanly
+            if wasDex && !serialSnap.isEmpty && !adbSnap.isEmpty {
+                if synchronous {
                     ScrcpyEnvironment.resetDexGlobalFlag(adbPath: adbSnap, serial: serialSnap)
+                } else {
+                    Task.detached(priority: .utility) {
+                        ScrcpyEnvironment.resetDexGlobalFlag(adbPath: adbSnap, serial: serialSnap)
+                    }
                 }
             }
-        }
 
-        // 3. Release all Mac + Android cast isolation hooks
-        applyIsolation(active: false, dexMode: false, isWireless: false)
+            // 3. Release all Mac + Android cast isolation hooks
+            applyIsolation(active: false, dexMode: false, isWireless: false)
+        }
 
         // 4. Show concise alert ONLY on unexpected fast crash (< 4s, non-zero exit, not user-stopped)
         if !synchronous, !wasUserStop, exitStatus != 0, let startedAt, Date().timeIntervalSince(startedAt) < 4.0 {

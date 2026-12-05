@@ -1502,7 +1502,7 @@ def main() -> int:
             # --- TEST 1: T-USB ---
             if usb_serial:
                 run_cmd(["pkill", "-x", "scrcpy"], timeout=3.0)
-                run_cmd([adb_bin, "-s", usb_serial, "shell", "pkill -f com.genymobile.scrcpy.Server || true"], timeout=4.0)
+                run_cmd([adb_bin, "-s", usb_serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' || true"], timeout=4.0)
                 t_usb = CastTestRunner(
                     "T-USB",
                     f"USB cable ({mask_serial(usb_serial)}) · 8M 60fps",
@@ -1523,7 +1523,7 @@ def main() -> int:
             run_cmd(["pkill", "-x", "AndroidBridgeMac"], timeout=3.0)
             run_cmd(["pkill", "-x", "scrcpy"], timeout=3.0)
             if admin_serial:
-                run_cmd([adb_bin, "-s", admin_serial, "shell", "pkill -f com.genymobile.scrcpy.Server || true"], timeout=4.0)
+                run_cmd([adb_bin, "-s", admin_serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' || true"], timeout=4.0)
             time.sleep(1.5)
 
             # --- TEST 2: T-WIFI (Phone App Disabled) ---
@@ -1566,7 +1566,7 @@ def main() -> int:
                 except Exception:
                     pass
                 run_cmd(["pkill", "-x", "scrcpy"], timeout=3.0)
-                run_cmd([adb_bin, "-s", wifi_serial, "shell", "pkill -f com.genymobile.scrcpy.Server || true"], timeout=4.0)
+                run_cmd([adb_bin, "-s", wifi_serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' || true"], timeout=4.0)
                 time.sleep(2.0)
 
                 t_wifi_app = CastTestRunner(
@@ -1584,7 +1584,7 @@ def main() -> int:
                 if os.path.isdir(mac_app_bundle):
                     log("Launching AndroidBridgeMac for separating test T-WIFI-BRIDGE (live connected Mac+Phone stack)...")
                     run_cmd(["pkill", "-x", "scrcpy"], timeout=3.0)
-                    run_cmd([adb_bin, "-s", wifi_serial, "shell", "pkill -f com.genymobile.scrcpy.Server || true"], timeout=4.0)
+                    run_cmd([adb_bin, "-s", wifi_serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' || true"], timeout=4.0)
                     run_cmd(["open", "-g", mac_app_bundle], timeout=6.0)
                     time.sleep(5.0)
                     t_wifi_bridge = CastTestRunner(
