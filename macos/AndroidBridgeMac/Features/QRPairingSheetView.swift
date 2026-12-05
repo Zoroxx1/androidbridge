@@ -188,6 +188,7 @@ final class WirelessAdbAutoConnector {
     }
 
     func attemptAutoConnectFromMdns() {
+        guard !isCastActive else { return }
         guard BridgeSettingsStore.shared.autoConnectAdb else { return }
         if TransferEngine.shared.hasActiveDevice {
             reconcileBrowserState()
@@ -195,6 +196,7 @@ final class WirelessAdbAutoConnector {
         }
 
         Task { @MainActor [weak self] in
+            guard let self, !self.isCastActive else { return }
             let result: (alreadyOnline: Bool, endpoints: [String]) = await Task.detached(priority: .utility) {
                 // RC-CRASH-2: Skip adb connect whenever ANY transport is already online as 'device'
                 // to prevent duplicate entries in `adb devices`.
@@ -206,7 +208,7 @@ final class WirelessAdbAutoConnector {
                 if hasOnline { return (true, []) }
                 return (false, Self.queryAdbMdnsEndpoints(serviceType: "_adb-tls-connect._tcp"))
             }.value
-            guard let self else { return }
+            guard !self.isCastActive else { return }
             if result.alreadyOnline {
                 self.reconcileBrowserState()
                 return
@@ -217,7 +219,9 @@ final class WirelessAdbAutoConnector {
                 return
             }
             self.lastConnectAttempt[firstEp] = now
-            Task.detached(priority: .utility) {
+            Task.detached(priority: .utility) { [weak self] in
+                let castActive = await MainActor.run { self?.isCastActive ?? true }
+                guard !castActive else { return }
                 let out = Self.runAdb(["connect", firstEp])
                 NSLog("AndroidBridge/WirelessAdbAutoConnector: adb connect \(firstEp) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
             }

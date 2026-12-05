@@ -4,7 +4,7 @@ import Combine
 import Darwin
 import Foundation
 
-// MARK: - Single-Shot AWDL Anti-Stall Guard (Zero Polling Timers)
+// MARK: - AWDL Anti-Stall Guard
 
 /// Suppresses macOS `awdl0` (AirDrop / Handoff channel hops) ONLY while a wireless cast is running,
 /// provided the user installed `/etc/sudoers.d/androidbridge-awdl` via `./tools/setup_awdl_guard.sh`.
@@ -15,6 +15,7 @@ final class AwdlGuard: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.androidbridge.awdl.guard", qos: .utility)
     private var suppressed = false
+    private var watchdogTimer: DispatchSourceTimer?
 
     static var isConfigured: Bool {
         FileManager.default.fileExists(atPath: sudoersPath)
@@ -26,12 +27,32 @@ final class AwdlGuard: @unchecked Sendable {
         guard Self.isConfigured else { return }
         lock.lock()
         let alreadySuppressed = suppressed
-        if !alreadySuppressed { suppressed = true }
+        if !alreadySuppressed {
+            suppressed = true
+            watchdogTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(500))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let active = self.suppressed
+                self.lock.unlock()
+                guard active, Self.isAwdlUp() else { return }
+                _ = Self.runIfconfig(action: "down")
+            }
+            watchdogTimer = timer
+            timer.resume()
+        }
         lock.unlock()
         guard !alreadySuppressed else { return }
 
-        queue.async {
-            Self.runIfconfig(action: "down")
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let active = self.suppressed
+            self.lock.unlock()
+            guard active, Self.isAwdlUp() else { return }
+            _ = Self.runIfconfig(action: "down")
         }
     }
 
@@ -39,14 +60,17 @@ final class AwdlGuard: @unchecked Sendable {
         lock.lock()
         let wasSuppressed = suppressed
         suppressed = false
+        let timer = watchdogTimer
+        watchdogTimer = nil
+        timer?.cancel()
         lock.unlock()
         guard wasSuppressed, Self.isConfigured else { return }
 
         if synchronous {
-            Self.runIfconfig(action: "up")
+            _ = Self.runIfconfig(action: "up", quietFailure: true)
         } else {
             queue.async {
-                Self.runIfconfig(action: "up")
+                _ = Self.runIfconfig(action: "up", quietFailure: true)
             }
         }
     }
@@ -54,7 +78,22 @@ final class AwdlGuard: @unchecked Sendable {
     func start() { suppressIfConfigured() }
     func stop() { restoreIfSuppressed(synchronous: false) }
 
-    private static func runIfconfig(action: String) {
+    private static func isAwdlUp() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(first) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            if let namePtr = cur.pointee.ifa_name, strcmp(namePtr, "awdl0") == 0 {
+                return (cur.pointee.ifa_flags & UInt32(IFF_UP)) != 0
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return false
+    }
+
+    @discardableResult
+    private static func runIfconfig(action: String, quietFailure: Bool = false) -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         p.arguments = ["-n", "/sbin/ifconfig", "awdl0", action]
@@ -64,8 +103,15 @@ final class AwdlGuard: @unchecked Sendable {
         do {
             try p.run()
             p.waitUntilExit()
+            if p.terminationStatus != 0 && !quietFailure {
+                NSLog("AndroidBridge/AwdlGuard: ifconfig awdl0 \(action) exited with status \(p.terminationStatus)")
+            }
+            return p.terminationStatus
         } catch {
-            NSLog("AndroidBridge/AwdlGuard: ifconfig awdl0 \(action) failed: \(error.localizedDescription)")
+            if !quietFailure {
+                NSLog("AndroidBridge/AwdlGuard: ifconfig awdl0 \(action) failed: \(error.localizedDescription)")
+            }
+            return -1
         }
     }
 }

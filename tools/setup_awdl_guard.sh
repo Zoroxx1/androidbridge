@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-time scoped sudoers installer for AndroidBridge's macOS awdl0 wireless anti-stall guard.
-# Grants passwordless permission for ONLY `/sbin/ifconfig awdl0 down` (nothing else).
+# Grants passwordless permission for ONLY `/sbin/ifconfig awdl0 down` and `/sbin/ifconfig awdl0 up` (nothing else).
 # Usage:
 #   ./tools/setup_awdl_guard.sh           # install
 #   ./tools/setup_awdl_guard.sh --remove  # uninstall
@@ -19,14 +19,14 @@ if [ "${1:-}" = "--remove" ]; then
   exit 0
 fi
 
-echo "[setup_awdl_guard] Installing scoped rule for user '$CURRENT_USER' -> /sbin/ifconfig awdl0 down"
+echo "[setup_awdl_guard] Installing scoped rule for user '$CURRENT_USER' -> /sbin/ifconfig awdl0 down, /sbin/ifconfig awdl0 up"
 TMP_RULE="$(mktemp /tmp/androidbridge_awdl_rule.XXXXXX)"
 trap 'rm -f "$TMP_RULE"' EXIT
 
 cat > "$TMP_RULE" <<EOF
 # Managed by AndroidBridge (tools/setup_awdl_guard.sh)
 # Allows AndroidBridgeMac to suppress macOS awdl0 channel-hop stalls ONLY during active wireless casts.
-${CURRENT_USER} ALL=(root) NOPASSWD: /sbin/ifconfig awdl0 down
+${CURRENT_USER} ALL=(root) NOPASSWD: /sbin/ifconfig awdl0 down, /sbin/ifconfig awdl0 up
 EOF
 
 # Validate syntax BEFORE installing into /etc/sudoers.d
@@ -43,6 +43,7 @@ if ! sudo visudo -cf "$SUDOERS_FILE" >/dev/null 2>&1; then
 fi
 
 if sudo -n /sbin/ifconfig awdl0 down 2>/dev/null; then
+  sudo -n /sbin/ifconfig awdl0 up 2>/dev/null || true
   echo "[setup_awdl_guard] SUCCESS — passwordless awdl0 suppression is active and verified."
   echo "[setup_awdl_guard] To undo at any time: ./tools/setup_awdl_guard.sh --remove"
 else
