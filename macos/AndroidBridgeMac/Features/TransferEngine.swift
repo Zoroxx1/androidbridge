@@ -1106,8 +1106,8 @@ final class TransferEngine: @unchecked Sendable {
             for frame in queued {
                 connection?.send(content: frame, completion: .idempotent)
             }
-            sendJSON(["type": "sync_notifications"])
             if !isScrcpyActive {
+                sendJSON(["type": "sync_notifications"])
                 sendJSON(["type": "ensure_overlays"])
             }
             let serialSnap = establishedLane == .usbAdb ? activeSerial : activeWifiHost

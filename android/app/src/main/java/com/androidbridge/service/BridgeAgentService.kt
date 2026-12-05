@@ -1449,10 +1449,12 @@ class BridgeAgentService : Service() {
                     )
                 }
                 "sync_notifications" -> {
-                    com.androidbridge.features.NotificationHandler.ensureBoundAndSync(
-                        this@BridgeAgentService,
-                        initialSync = true,
-                    )
+                    if (BridgeService.instance?.isExternalCastActive() != true) {
+                        com.androidbridge.features.NotificationHandler.ensureBoundAndSync(
+                            this@BridgeAgentService,
+                            initialSync = true,
+                        )
+                    }
                 }
                 "notif_action" -> {
                     val notifId = json.get("id")?.asString ?: ""
