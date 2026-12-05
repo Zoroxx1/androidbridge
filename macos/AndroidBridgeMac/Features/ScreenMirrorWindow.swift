@@ -641,16 +641,16 @@ enum ScrcpyEnvironment {
             bitrateMbps = min(sanitizedBitrate, 4)
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
-            audioBufferMs = 50
-            audioOutputBufferMs = 20
+            audioBufferMs = 35
+            audioOutputBufferMs = 15
 
         case "balanced":
-            // 5 GHz Wi-Fi Balanced: 0 ms video buffer, <= 50 ms audio jitter cushion, preserve user FPS & DeX res/DPI
+            // 5 GHz Wi-Fi Balanced: 0 ms video buffer, <= 35 ms audio, preserve user FPS & DeX res/DPI
             bitrateMbps = min(sanitizedBitrate, 6)
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1920) : 1920)
-            audioBufferMs = 50
-            audioOutputBufferMs = 20
+            audioBufferMs = 35
+            audioOutputBufferMs = 15
 
         case "auto_resilient":
             // Auto on 2.4 GHz or Dual-Radio: 0 ms video buffer, 50 ms audio, <=4 Mbps / <=1280 px
@@ -658,7 +658,7 @@ enum ScrcpyEnvironment {
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1280) : 1280)
             audioBufferMs = 50
-            audioOutputBufferMs = 20
+            audioOutputBufferMs = 15
 
         default:
             // "hotspot" — Hotspot / 2.4 GHz Resilient: 0 ms video buffer, 50 ms audio, <=4 Mbps / <=1600 px
@@ -666,7 +666,7 @@ enum ScrcpyEnvironment {
             maxFps = userMaxFps
             maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
             audioBufferMs = 50
-            audioOutputBufferMs = 20
+            audioOutputBufferMs = 15
         }
 
         // Video bitrate (omit default 8M to save server cmdline bytes)
@@ -714,12 +714,6 @@ enum ScrcpyEnvironment {
             if audioOutputBufferMs > 0 {
                 args.append("--audio-output-buffer=\(audioOutputBufferMs)")
             }
-        }
-
-        // Hint hardware encoder for real-time low-latency frame pacing when cmdline has safe <204B headroom
-        let codecOptsFlag = "--video-codec-options=low-latency=1,priority=0"
-        if transport.isWireless, estimateServerCmdlineBytes(args + [codecOptsFlag]) < 204 {
-            args.append(codecOptsFlag)
         }
 
         // Keep server cmdline < 208 B without ever dropping --max-fps or --no-vd-destroy-content

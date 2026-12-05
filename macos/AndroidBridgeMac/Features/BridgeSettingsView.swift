@@ -269,10 +269,10 @@ struct BridgeSettingsView: View {
                     Picker("Wireless stream profile", selection: $settings.wirelessStreamProfile) {
                         Text("Auto (Recommended — Adapts to USB / 5 GHz / Hotspot)").tag("auto")
                         Text("Hotspot / 2.4 GHz Resilient (≤4 Mbps, ≤1600 px, 0 ms video / 50 ms audio)").tag("hotspot")
-                        Text("5 GHz Wi-Fi Balanced (≤6 Mbps, ≤1920 px, 0 ms video / 50 ms audio)").tag("balanced")
+                        Text("5 GHz Wi-Fi Balanced (≤6 Mbps, ≤1920 px, 0 ms video / 35 ms audio)").tag("balanced")
                         Text("Zero-Buffer Native (0 ms — Full user settings)").tag("low")
                     }
-                    Text("Auto picks USB (0 ms) on cable, Zero-Buffer Native on clean 5 GHz LAN, ≤4 Mbps + ≤1600 px (0/50/20 ms) on 5 GHz Hotspot, and ≤4 Mbps + ≤1280 px (0/50/20 ms) on 2.4 GHz / Dual-Radio. Your chosen FPS and DeX resolution/DPI are always preserved.")
+                    Text("Auto picks USB (0 ms) on cable, Zero-Buffer Native on clean 5 GHz LAN, ≤4 Mbps + ≤1600 px (0/35/15 ms) on 5 GHz Hotspot, and ≤4 Mbps + ≤1280 px (0/50/15 ms) on 2.4 GHz / Dual-Radio. Your chosen FPS and DeX resolution/DPI are always preserved.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
