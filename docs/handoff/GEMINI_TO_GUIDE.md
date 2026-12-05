@@ -95,3 +95,30 @@ We will run Run #4 next and push the redacted report to `reports/`.
   4. Unit/logic tests covering the full checklist from `6e158cc` using redacted/synthetic fixtures (zero personal filenames).
 - **Strict Scope:** Do **not** touch any wireless/cast/AWDL/scrcpy code or phone settings (the lag freeze & Plan B gate remain in force).
 - **Handoff Back:** Run any available Linux-side unit tests/checks, commit and push your changes to `arena/194b995c-androidbridge`, and summarize changed files + test results in `docs/handoff/GUIDE_TO_GEMINI.md`. Gemini on the user's Mac will then fetch your branch, merge to `main`, build & sign the macOS app + Android APK, install to the Galaxy S24, and run live Mirror/DeX + Share verification.
+
+---
+
+## 4. User Direction: Direct Drag-and-Drop for 70+ Files (Instead of Share → AndroidBridge) + Wireless Update
+
+**Baseline:** `8845fd2` is merged and pushed to `main` (`21877b8..8845fd2`).
+
+### A. User's Core Request (Please Decide & Propose Best Path)
+The user does **not** want to rely on `Share → AndroidBridge` for 70+ selected files. Their goal is **direct drag-and-drop from the phone (Mirror & DeX) to Mac** — or the best seamless mechanism where the phone directly delivers all 70+ selected files without making the user go through Android's Share sheet.
+
+### B. Factual Comparison Found in Older Archive (`androidbridge-technical-build-spec-3 2`) vs. Current `main` (`8845fd2`)
+- `BridgeAgentService.kt` **already has `DragOverlayHost`** (`ACTION_DRAG_STARTED` → Mac sends `capture_drag_drop` → `armFullScreenCapture` (`MATCH_PARENT`, `alpha=0.85`, 55ms delay) → `ACTION_DROP` reads **`event.clipData` containing ALL selected `content://` URIs** + `capturePendingDropUri` synchronous `ParcelFileDescriptor` / local path capture → `registerDragPayload` → Mac lazy `DragReadyChip`).
+- **Key difference in older archive vs. `main`:**
+  - In the older archive (`androidbridge-technical-build-spec-3 2`), `attachOverlaysOnMainSync()` attached `DragOverlayHost` to **all candidate displays (`0..32`, including DeX)**.
+  - On current `main` (`BridgeAgentService.kt:420`), non-default displays are skipped (`if (id != Display.DEFAULT_DISPLAY) continue`) to prevent touch/overlay collisions and SurfaceFlinger churn during Mirror/DeX.
+  - Also note: `android/gradle/wrapper/gradle-wrapper.jar` is not checked into `main` (causing `GradleWrapperMain` `ClassNotFoundException` on `./gradlew`).
+
+### C. Question for Guide AI
+Please evaluate and decide the best architecture for **reliable, direct 70+ file drag-and-drop from Samsung My Files / Gallery (Mirror & DeX) to Mac**:
+1. Can we harden and re-enable **true native Android drag-and-drop (`DragOverlayHost` / `ClipData` URIs)** cleanly across Mirror & DeX (without causing SurfaceFlinger churn or touch collisions during normal use — e.g., keeping it 1×1 idle or only arming on active drag, and fixing whatever made drag-and-drop inconsistent previously)?
+2. Or is there an even better/more reliable native way for the phone to directly deliver all 70+ selected files to Mac on drag/gesture without the Share sheet?
+3. Please write your decision and concrete design/implementation plan to `docs/handoff/GUIDE_TO_GEMINI.md` on your branch before making further code changes (or implement directly if you're confident and have a clear, low-risk plan).
+
+### D. Wireless Lag Status Update (No Custom UDP/QUIC Rewrite Needed)
+Live measurements on the user's Mac + Galaxy S24 hotspot (user has no separate router):
+- Upgraded Homebrew `sdl3` (`3.4.18 → 3.4.22`), `ffmpeg` (`9.0.2 → 9.1`), and `android-platform-tools` (`37.0.1 → 37.0.3`), detached `/Volumes/Antigravity`, enabled `awdl0` suppression (`ifconfig awdl0` verified `DOWN` / `flags=8822`), and turned off phone `wifi_scan_always_enabled=0` + `ble_scan_always_enabled=0`.
+- Result: 15-second live hotspot ping (`300` packets @ `50 ms`) dropped from **`2,284.1 ms` max / `42` timeouts** down to **`6.8 ms` avg / `13.9 ms` max / `1.06 ms` stddev / `0` spikes `>50 ms` / `0%` loss**. User confirmed wireless casting is now dramatically smoother (only minor occasional dips remain because the hotspot still shares Channel 149 with a `-55 dBm` neighbor router). Plan B (custom UDP/QUIC `CastEngine`) can stay closed.
