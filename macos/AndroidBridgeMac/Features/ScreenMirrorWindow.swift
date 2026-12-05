@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Combine
+import CoreWLAN
 import Darwin
 import Foundation
 
@@ -15,6 +16,7 @@ final class AwdlGuard: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.androidbridge.awdl.guard", qos: .utility)
     private var suppressed = false
+    private var priorAwdlWasUp = true
     private var watchdogTimer: DispatchSourceTimer?
 
     static var isConfigured: Bool {
@@ -28,6 +30,7 @@ final class AwdlGuard: @unchecked Sendable {
         lock.lock()
         let alreadySuppressed = suppressed
         if !alreadySuppressed {
+            priorAwdlWasUp = Self.isAwdlUp()
             suppressed = true
             watchdogTimer?.cancel()
             let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -59,12 +62,14 @@ final class AwdlGuard: @unchecked Sendable {
     func restoreIfSuppressed(synchronous: Bool = false) {
         lock.lock()
         let wasSuppressed = suppressed
+        let shouldRestoreUp = priorAwdlWasUp
         suppressed = false
+        priorAwdlWasUp = true
         let timer = watchdogTimer
         watchdogTimer = nil
         timer?.cancel()
         lock.unlock()
-        guard wasSuppressed, Self.isConfigured else { return }
+        guard wasSuppressed, shouldRestoreUp, Self.isConfigured else { return }
 
         if synchronous {
             _ = Self.runIfconfig(action: "up", quietFailure: true)
@@ -152,6 +157,7 @@ struct CastLaunchPlan: Sendable {
     let dexMode: Bool
     let transport: CastTransport
     let dualRadioWarning: Bool
+    let wifiFreqMhz: Int
     let args: [String]
     let serverCmdlineBytes: Int
 }
@@ -362,14 +368,21 @@ enum ScrcpyEnvironment {
         let dualRadio = !wlan.isEmpty && !swlan.isEmpty
         let serialHost = serial.split(separator: ":").first.map(String.init) ?? ""
         let sharesSwlanSubnet = !swlan.isEmpty && !serialHost.isEmpty && sharesSlash24(serialHost, swlan)
+        let macBandMhz = macWifiChannelBandMhz()
 
         let transport: CastTransport
+        let effectiveFreqMhz: Int
         if !swlan.isEmpty && (wlan.isEmpty || sharesSwlanSubnet) {
             transport = .mobileHotspot
-        } else if freq > 0 && freq < 5000 {
+            // Hotspot SoftAP runs independently of any phone STA frequency in dumpsys wifi:
+            // trust macOS CoreWLAN channel band when available; treat 0/unknown conservatively (not 5 GHz).
+            effectiveFreqMhz = macBandMhz > 0 ? macBandMhz : 0
+        } else if (macBandMhz > 0 && macBandMhz < 5000) || (macBandMhz == 0 && freq > 0 && freq < 5000) {
             transport = .wifi24GHz
+            effectiveFreqMhz = macBandMhz > 0 ? macBandMhz : freq
         } else {
             transport = .wifi5GHz
+            effectiveFreqMhz = macBandMhz > 0 ? macBandMhz : freq
         }
 
         return CastPreflightResult(
@@ -378,8 +391,19 @@ enum ScrcpyEnvironment {
             dualRadioWarning: dualRadio,
             previousDexFlag: prevDex,
             didMutateDexFlag: didMutateDex,
-            wifiFreqMhz: freq
+            wifiFreqMhz: effectiveFreqMhz
         )
+    }
+
+    private static func macWifiChannelBandMhz() -> Int {
+        guard let ch = CWWiFiClient.shared().interface()?.wlanChannel() else { return 0 }
+        switch ch.channelBand {
+        case .band2GHz: return 2400
+        case .band5GHz: return 5000
+        case .band6GHz: return 6000
+        case .bandUnknown: return 0
+        @unknown default: return 0
+        }
     }
 
     static func restoreDexGlobalFlag(adbPath: String, serial: String, value: String = "0") {
@@ -493,6 +517,7 @@ enum ScrcpyEnvironment {
         dexMode: Bool,
         transport: CastTransport,
         dualRadioWarning: Bool,
+        wifiFreqMhz: Int = 0,
         profile: String,
         userBitrateMbps: Int,
         userMaxFps: Int,
@@ -532,7 +557,7 @@ enum ScrcpyEnvironment {
         if !transport.isWireless {
             resolvedProfile = "usb"
         } else if profile == "auto" {
-            if dualRadioWarning || transport == .wifi24GHz {
+            if dualRadioWarning || transport == .wifi24GHz || (transport == .mobileHotspot && wifiFreqMhz < 5000) {
                 resolvedProfile = "auto_resilient"
             } else if transport == .mobileHotspot {
                 resolvedProfile = "hotspot_fast"
@@ -912,6 +937,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 dexMode: dexMode,
                 transport: preflight.transport,
                 dualRadioWarning: preflight.dualRadioWarning,
+                wifiFreqMhz: preflight.wifiFreqMhz,
                 profile: profile,
                 userBitrateMbps: userBitrate,
                 userMaxFps: userMaxFps,
@@ -933,6 +959,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 dexMode: dexMode,
                 transport: preflight.transport,
                 dualRadioWarning: preflight.dualRadioWarning,
+                wifiFreqMhz: preflight.wifiFreqMhz,
                 args: built.args,
                 serverCmdlineBytes: built.serverBytes
             )
