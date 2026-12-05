@@ -115,6 +115,7 @@ class BridgeAccessibilityService : AccessibilityService() {
     }
 
     private fun tryReadAndForwardClipboard(cm: ClipboardManager) {
+        if (BridgeService.instance?.isExternalCastActive() == true) return
         if (BridgeService.instance?.isConnected() != true) return
         if (!BridgePrefs.featureEnabled(this, Feature.CLIPBOARD)) return
         try {

@@ -605,7 +605,7 @@ class BridgeService : Service() {
             }
 
             Packet.CLIPBOARD -> {
-                if (feature(Feature.CLIPBOARD)) {
+                if (feature(Feature.CLIPBOARD) && !externalCastActive) {
                     clipboard.handlePacket(json)
                     recordActivity("Clipboard synced")
                 }

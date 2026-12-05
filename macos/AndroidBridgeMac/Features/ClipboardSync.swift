@@ -263,7 +263,7 @@ final class ClipboardSync {
 
     /// Applies a clipboard frame that arrived from the phone.
     func receive(json: [String: Any]) {
-        guard isClipboardEnabled else { return }
+        guard isClipboardEnabled, !isCastActive else { return }
         let content = Packet.string(json, "content")
         guard !content.isEmpty else { return }
 
