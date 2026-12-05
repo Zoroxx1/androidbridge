@@ -173,6 +173,11 @@ if [ ! -f "$BIN_PATH" ]; then
   exit 1
 fi
 
+# Ensure @executable_path/../Frameworks is in LC_RPATH so Contents/Frameworks/WebRTC.framework loads cleanly
+if ! otool -l "$BIN_PATH" 2>/dev/null | grep -Fq "@executable_path/../Frameworks"; then
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "$BIN_PATH"
+fi
+
 # Verify ABI safety: zero _checkExpectedExecutor symbols + minos >= 15.0
 if nm "$BIN_PATH" 2>/dev/null | grep -q "_checkExpectedExecutor"; then
   echo "[build_macos_app] FATAL: _checkExpectedExecutor shim still present in binary!" >&2
