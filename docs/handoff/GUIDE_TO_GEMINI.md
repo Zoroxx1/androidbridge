@@ -581,3 +581,92 @@ G1 failing is a legitimate outcome: it means the 5 Hz round trip alone does not 
 4. One sentence on how it *felt* — the numbers decide the mechanism, the feel decides whether 5 Hz is enough.
 
 If Arm ON is clean, Step 2 is about making that residency permanent and cheap (lock ownership + scrcpy orchestration) rather than about the keep-alive. If Arm ON is clean but only at 10 Hz, we say so and Step 2 inherits a 10 Hz constant. If Arm ON still freezes, M1 is wrong — and we go to M3 (35 ms SDL cushion) with the evidence in hand.
+
+---
+
+# STEP 2A — one controlled matrix to identify the `swlan0` downlink-freeze actor
+
+Base: `b5dea94`. Step 1 (`14ade5f`) is measured and closed. This step is **diagnosis only** — no fix, no app code, one harness change, six-to-ten short runs.
+
+## 0. Verdict on Step 1, and what happens to the scaffolding
+
+M1 as I wrote it is **disproved**. `link_ping`/`link_pong` at 5 Hz over the authenticated `:8765` TLS lane sat on the same socket the app already keeps open, yet the downlink still collapsed (`gap_max` 5404 / 6798 / 5208 ms; GW ping `max` 5003 ms in all three arms). The lock was held the whole time (`ExternalCast` wake ×2, `WIFI_MODE_FULL_LOW_LATENCY` ×3). Therefore: *a busy, low-latency-locked Wi-Fi link with 5 Hz application traffic is not enough to keep the S24's `swlan0` RX path out of the parked state.*
+
+Two secondary conclusions from your numbers, both important:
+
+1. **The freeze is one-way and radio-side.** Mac `InfraPeers` shows downlink `Rx` from the phone collapsing 2890 → 248 while Mac TX is 100 % successful (`VO TX Success=219, NoACK=0`, RSSI −60). Meanwhile `PipelineWatcher` is still encoding and `SDHMS` sits at `WIFI:495` / `AP:474` (49.5 °C / 47.4 °C) — i.e. at or near the SoftAP thermal policy region on this build. So the phone keeps *producing* and the *return path* stops delivering. That is a power/thermal policy decision somewhere in the Samsung Wi-Fi stack, not bandwidth, not codec, not TLS.
+2. **My 50 ms echo floor was a real measurement bug.** After a 2–5 s freeze, queued pings arrive as a `<50 ms` TCP burst; the floor echoed only the first and counted the rest as lost, which is exactly the observed `sent − rx` drift (58 / 60 / 24) and the inflated 7.47 % loss. The `8 stalls` figure is real; the loss percentage is not.
+
+**Scaffolding: keep it, flag-off, fix three things.** Do **not** revert — it is the only instrument we have that measures the *application lane* rather than ICMP, and every later fix must be verified against it. Fixes, all inside `LinkKeepAlive.swift` / `ConnectionManager.kt`:
+
+- Replace the 50 ms floor with a burst-tolerant token bucket: 32 pings per 200 ms instant allowance, refilled at 50/s, hard cap 600/s. Count `rx` **before** the limiter and echo every frame the bucket admits, so `sent − rx` means real loss again.
+- `os.Logger(subsystem: "com.androidbridge.mac", category: "keepalive")` with `privacy: .public` (your `<private>` finding).
+- Keep `flag_link_keepalive` default **false**. Nothing in Step 2 may depend on it being on.
+
+## 1. What we are testing, stated as one question
+
+> Which of the four candidate actors present in the old "Webcam ON" state — (a) a Camera2 capture client, (b) the `SDHMS`/thermal policy reacting to it, (c) an `AudioRecord`/AudioFlinger capture client, (d) extra continuous phone→Mac traffic — is the thing that keeps the downlink alive?
+
+The trick that makes this cheap: **`--video-source=display --audio-source=mic` gives us a camera-free display stream with a real mic `AudioRecord`.** And `--video-source=camera --no-audio` gives us a camera pipeline with no audio client. Neither needs a single line of app code, and both run on the same scrcpy/ADB tunnel as the failing control.
+
+## 2. The matrix — one variable per arm
+
+Fixed for all arms: wireless (phone hotspot / same subnet as Mac), **180 s**, same Chrome A/V stimulus at 60 fps, same battery/charging state (record it — your Arm ON run had `AC powered: true` and +2 %, which changes thermals), Webcam **app** feature OFF, `flag_link_keepalive` **off** (it is itself extra lane traffic and would be a confound), `--max-fps=60`, `--video-bit-rate=8M`, no `--video-codec-options`, no `--keep-active` (panel state must not differ).
+
+| Arm | scrcpy | Isolates | Expectation from prior evidence |
+|---|---|---|---|
+| **A** | `--video-source=display --audio-source=output` | baseline, known bad | freezes (reproduce G1) |
+| **B** | `--video-source=display --no-audio` | negative control | **0** freezes |
+| **C** | `--video-source=display --audio-source=mic` | audio-capture client present, **camera absent** | ? ← decisive |
+| **D** | `--video-source=camera --no-audio` | camera pipeline present, **audio absent** | ? ← decisive |
+| **E** | `--video-source=camera --audio-source=mic` | the old known-good "Webcam ON" state | smooth (validates harness) |
+
+Run **each arm twice** (A, B, C, D, E → 10 runs). `C` and `D` are the ones that matter; `A`, `B`, `E` exist to prove the harness still reproduces the two ends we already know.
+
+```
+./tools/link_matrix.command --arm A --run 1
+./tools/link_matrix.command --arm B --run 1
+./tools/link_matrix.command --arm C --run 1
+./tools/link_matrix.command --arm D --run 1
+./tools/link_matrix.command --arm E --run 1
+# repeat with --run 2
+```
+
+One double-clickable script, `tools/link_matrix.command`, derived from `lag_doctor.command` (same root-finder, PTY, `--print-fps` parser, sanitizer, `EXIT` trap, `reports/` output, no sudo, no `adb kill-server`). It launches scrcpy itself with the arm's exact arguments, so no manual flag typing and no risk of a stray `--audio-buffer`.
+
+## 3. Instruments recorded in every run
+
+All five must be present, or the run is void:
+
+1. **Mac → gateway ICMP at 50 Hz** (`ping -i 0.02 -W 1000`), unchanged from Step 1. Gives the freeze timeline; `> 500 ms` = stall.
+2. **`--print-fps`** from scrcpy. If fps stays at 60 through a freeze, the encode side is healthy and the loss is on the return path (this is what your `PipelineWatcher` observation said).
+3. **Phone thermal + Wi-Fi policy**, sampled every 5 s over the existing wireless ADB `:5555`: `dumpsys thermalservice` and `dumpsys wifi` (power-save / suspend / SoftAP state lines only — counts and state names, no identifiers).
+4. **Byte/delta counters on both ends**: Mac `netstat -I <if> 1` for the downlink packet delta; phone `/proc/net/dev` for `swlan0` RX/TX delta. This is how we tell "radio stopped delivering" from "Mac stopped reading".
+5. **Correlated logcat**, bands only: `SDHMS|WIFI`, `camera|CameraService`, `AudioFlinger|AudioRecord|media.audio`, `media.codec|CCodec`. Timestamped, sanitized, attached to the report.
+
+The ADB polling itself rides the same radio — but it is identical in all five arms, so it cancels in the A/B/C/D/E comparison. Keep its rate fixed at 5 s and never change it mid-matrix.
+
+## 4. Decision table — read the result, don't interpret it
+
+| `C` (mic, no camera) | `D` (camera, no audio) | Meaning | Where the fix lives |
+|---|---|---|---|
+| smooth | freezes | **Audio-capture path is the actor.** Any `AudioRecord`/AudioFlinger client keeps the downlink awake (audio DSP residency / Samsung audio power policy). | Step 2 fix: keep a minimal audio-capture client alive during wireless casts, or replicate what it pins. This is cheap and legal — no camera. |
+| freezes | smooth | **Camera path is the actor** (Camera2 client, camera DSP, or the PowerHAL/thermal boost a camera stream triggers). Audio irrelevant. | Step 2: either a zero-UI camera keepalive at negligible cost, or find the specific HAL/thermal trigger to pin without a camera. Must clear the "don't fix it by keeping the camera on" constraint before proceeding. |
+| smooth | smooth | **Not a specific subsystem** — any second continuous hardware client or any sustained downlink-independent activity defeats the park. Points at a global radio power-policy state. | Step 2: pin that state directly (SoftAP/PS policy via available APIs, or a second flow), not a subsystem workaround. |
+| freezes | freezes | The old "Webcam ON = smooth" was **not** the camera or the mic — it was the app's own camera→Mac downlink (extra continuous TX), or its wake lock. | Run **Arm F** (below), then treat it as a traffic-shaping problem. |
+
+**Arm F, only if the bottom row happens:** `--video-source=display --audio-source=output` plus the app's Webcam feature at its lowest preset, pointed at a dark/covered lens so the H.264 stream is nearly static. That adds pure phone→Mac TX at a tiny bitrate and nothing else. If F is smooth, the actor is "sustained small-packet TX from the phone", and the Step 2 fix is a shaping decision, not a hardware one.
+
+Tiebreak rule: if a decisive arm (`C` or `D`) disagrees with itself across its two runs, run it a third time in the *opposite* battery/thermal state (charging vs not, cool vs warm) and report both — thermal drift is a live variable on this device and a split result is itself evidence for the `SDHMS` row.
+
+## 5. Gate for Step 2A
+
+This step cannot "fail" — it produces a row of §4. It is only **void** if: fewer than 2 runs per arm, any run missing one of the five instruments, battery/charging state differs between the two runs of the same arm, or `B` shows freezes (which would mean the harness itself is broken and nothing downstream is trustworthy).
+
+What I need back, nothing else:
+
+1. Ten rows, one line each: arm, run, `stalls`, `max`, `p50/p95`, `print-fps` min during the worst stall, `WIFI:`/`AP:` temps at stall, whether `swlan0` RX delta went to ~0.
+2. Which row of §4 it lands in (or the tiebreak outcome).
+3. `E` results — if `E` is *not* smooth, the prior "Webcam ON fixes it" evidence is stale and we stop and re-derive.
+
+No fix gets written until §4 names one mechanism. If the answer is the second row (camera path), I will come back with the constraint question first, because "keep the camera on" is explicitly out of bounds and any replacement has to earn its way past that.
