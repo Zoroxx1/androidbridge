@@ -1081,3 +1081,54 @@ If 4B-1 freezes, the answer is settled and I will not iterate on chunk sizes or 
 3. Then, and only then, 4B-1 and 4B-2 with `MirrorAudioPlayer` stats and the `cast_audio_status` line.
 
 No further matrices. If 4A-1 is not clean, stop and send me the row — that would mean `--no-audio` stopped being sufficient, and the entire diagnosis needs one more look before anything is built.
+
+---
+
+# STEP 4A — the 4A-1 row is void, not a failure. Re-run it unlocked. Do not start 4B.
+
+Base: `b5dea94`. Step 4 (`2bbde77`) build is in place. This is a gate-validity correction, not a new design.
+
+## 1. Direct answer
+
+**No, 214 timeouts on that run does not change the 4A verdict — because that run cannot be used to reach one.** 4A-1 is **INVALID**, my stop rule misfired, and the harness let a known-invalid precondition into a gate run. Re-run it unlocked, twice, and then the verdict is real either way.
+
+## 2. Why it is invalid, in order of severity
+
+1. **The no-audio path was never exercised.** `AF@t30=[out_standby=yes(0t), in_standby=none(0t,0f)]` — zero playback tracks, zero input tracks, zero frames. That is not "--no-audio is clean" and it is not "--no-audio freezes"; it is a run in which the variable under test did not exist. Every audio hypothesis we spent three steps on would look "clean" under this instrument too.
+2. **The link died.** `exit=2`, `Demuxer video: end of frames`, tagged LINKLOSS. A run that ends with the transport going away is a transport-death sample, not a stall sample. Counting its 214 timeouts as "stalls" mixes two failure modes we separated on purpose in Step 3 (§5.5).
+3. **The device was locked, and it was locked *before* the run started.** `isKeyguardShowing=true`, `FaceWidgetDashBoard`, Chrome paused, 11 fps median. This is the identical precondition that made `B 3` (Step 2B) read at 11 fps and 57 timeouts.
+4. **It contradicts four earlier runs with the same flags.** Step 2B `B 1/B 2/B 4`: `--no-audio`, same profiles, same link, **0.09 %–0.16 % timeouts, 0 freezes, `exit=0`**. One locked run does not overturn three valid clean ones; it flags the run, not the build.
+
+So: `4A-1` is the *fourth* time a precondition I did not encode in the harness produced a misread row (AC state in 2A, cool-start in 2B, `utun4` endpoint in 2B, keyguard here). The pattern is mine, not the phone's, and I am fixing it in the harness rather than adding another paragraph of caveats.
+
+**Bookkeeping correction, for honesty:** `B 3` (Step 2B) is retagged **INVALID** for the same keyguard reason. Step 2B's `--no-audio` evidence becomes **three valid runs, all clean** (`B 1/B 2/B 4`), not four. The conclusion is unchanged.
+
+## 3. Harness changes before the re-run (all in `tools/link_matrix.command` / the 4A gate path)
+
+Encode the preconditions as **refusals**, not observations. The run must not be allowed to start unless all of these are true, checked in preflight and re-checked at t=0:
+
+1. **Awake and unlocked:** `dumpsys window | grep -E 'mDreamingLockscreen|isKeyguardShowing'` shows not showing, **and** `dumpsys power | grep 'Display Power'` shows `ON`. If locked: `adb shell input keyevent KEYCODE_WAKEUP`, `adb shell wm dismiss-keyguard`, wait ≤3 s, re-check, and **abort the run** if it is still locked. Never "note it and continue".
+2. **Panel stays on for the whole run:** `adb shell svc power stayon true` for the duration, restored in the `EXIT` trap. This is the harness holding the screen, not the app — it is exactly `--stay-awake` semantics and it is *not* a fix, it is a precondition. **Not used with `-S`**: for `4A-2` dismiss the keyguard, then let `-S` turn the panel off, and check the keyguard is gone but not re-locked.
+3. **Stimulus actually running:** the Chrome process is alive, foreground, and playing; `print-fps` median over the first 20 s must be **≥ 55**. If not, abort before the sample window opens.
+4. **Warm-up discard:** ignore the first **15 s** of every run (link, decoder and AudioFlinger settle). The sample window is `t=15…180`.
+5. **Audio precondition instrument, per run:** record `AF` at t0/t30/t90/t180 and require **`in_standby=none(0t,0f)` explicitly logged as `no_audio_expected=1`** so the row states *why* the capture thread is absent. A row that cannot say this is void.
+6. **LINKLOSS is a separate verdict:** `exit != 0` or `Device disconnected` ⇒ the row is `LINKLOSS` and it neither passes nor fails the stall gate. It gets its own counter, and two LINKLOSS rows in one arm is itself a finding (transport instability), reported separately.
+
+## 4. The re-run
+
+```
+4A-1a   Wireless Mirror, unlocked, panel on, 180 s (sample 15–180), audio_forwarding=1
+4A-1b   same, second run
+```
+
+Two runs because one clean run at a locked/unknown precondition is what got us here, and the cost is 6 minutes.
+
+**Reading:**
+
+| 4A-1a | 4A-1b | Verdict |
+|---|---|---|
+| clean (≤0.2 % timeouts, `p95 ≤ 25 ms`, 0 `0 fps` drops, `exit=0`, `--no-audio` in argv) | clean or LINKLOSS | **4A passes.** Ship it. Then run 4A-2 (`-S`) and 4A-3 (DeX) unlocked; 4A-4 USB when a cable is to hand. |
+| clean | fails with stalls | sample is non-deterministic: **do not ship**, and tell me — a flag that fixes 1-in-2 runs is not a fix |
+| fails with stalls (AF confirmed `no_audio_expected=1`) | fails with stalls | I stop. `--no-audio` is no longer sufficient, three steps of elimination were confounded by invalid runs, and the whole diagnosis needs one more pass before any build |
+
+**Nothing else moves until this is answered.** 4B is not started, `CastLinkKeeper` is not started, the flag stays `false`. And `4A-5` / `4A-6` are already good and do not need repeating — but note they passed for a build whose audio behaviour has not yet been demonstrated, so they are necessary, not sufficient.
