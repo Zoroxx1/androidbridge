@@ -17,6 +17,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
+import android.provider.CallLog
 import android.provider.ContactsContract
 import android.telecom.TelecomManager
 import android.telephony.PhoneStateListener
@@ -33,8 +34,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Call control & low-latency bidirectional call audio relay — Android side.
@@ -75,7 +80,19 @@ class CallHandler(
     private var lastRingNumber: String? = null
 
     @Volatile
+    private var lastCallEndedAt = 0L
+
+    @Volatile
     private var callActiveOrRinging = false
+
+    @Volatile
+    private var emittedActiveForCurrentCall = false
+
+    @Volatile
+    private var emittedActiveNumber: String? = null
+
+    private val callGeneration = AtomicLong(0L)
+    private val stateMutex = Mutex()
 
     @Volatile
     var isAudioActive: Boolean = false
@@ -93,8 +110,27 @@ class CallHandler(
     private var modernCallback: TelephonyCallback? = null
     private var numberReceiver: BroadcastReceiver? = null
 
+    private fun clearCallIdentifiers() {
+        lastNumber = null
+        lastRingNumber = null
+        lastRingAt = 0L
+        emittedActiveForCurrentCall = false
+        emittedActiveNumber = null
+        lastCallEndedAt = System.currentTimeMillis()
+    }
+
+    private fun nextOrCurrentCallGeneration(): Long {
+        if (!callActiveOrRinging) {
+            emittedActiveForCurrentCall = false
+            emittedActiveNumber = null
+            return callGeneration.incrementAndGet()
+        }
+        return callGeneration.get()
+    }
+
     private val onRing: (String?) -> Unit = { number ->
         if (enabled()) {
+            val gen = nextOrCurrentCallGeneration()
             callActiveOrRinging = true
             val resolved = number?.takeIf { it.isNotEmpty() } ?: lastNumber
             val now = System.currentTimeMillis()
@@ -102,35 +138,101 @@ class CallHandler(
                 (resolved.isNullOrEmpty() || resolved == lastRingNumber)
             if (!isDuplicate) {
                 lastRingAt = now
-                lastRingNumber = resolved
-                emitIncomingCall(resolved)
+                if (!resolved.isNullOrEmpty()) {
+                    lastRingNumber = resolved
+                }
+                emitIncomingCall(resolved, gen)
             }
         }
     }
 
     private fun onCallOffhook() {
         if (!enabled()) return
+        val gen = nextOrCurrentCallGeneration()
         callActiveOrRinging = true
-        val num = lastNumber ?: lastRingNumber ?: ""
-        sink.sendPacket(
-            Packet.build(
-                Packet.TYPE to Packet.CALL_STATE,
-                "state" to "active",
-                "from" to num,
-                "contact_name" to contactName(num),
-            ),
-        )
+        val directNum = lastNumber?.takeIf { it.isNotEmpty() }
+            ?: lastRingNumber?.takeIf { it.isNotEmpty() }
+        ioScope.launch {
+            emitActiveCallState(gen, directNum, retryOutgoingLookup = directNum == null)
+        }
+    }
+
+    private suspend fun emitActiveCallState(
+        gen: Long,
+        directNum: String?,
+        retryOutgoingLookup: Boolean,
+    ) {
+        var needsDelayedOutgoingRetry = false
+        stateMutex.withLock {
+            if (callGeneration.get() != gen || !callActiveOrRinging) return
+            val resolvedNum = directNum
+                ?: lastNumber?.takeIf { it.isNotEmpty() }
+                ?: lastRingNumber?.takeIf { it.isNotEmpty() }
+                ?: resolveRecentOutgoingNumber()
+            val num = resolvedNum ?: ""
+            if (num.isNotEmpty()) {
+                lastNumber = num
+            }
+            if (emittedActiveForCurrentCall && num == emittedActiveNumber) {
+                return
+            }
+            if (num.isEmpty() && retryOutgoingLookup) {
+                needsDelayedOutgoingRetry = true
+            }
+            emittedActiveForCurrentCall = true
+            emittedActiveNumber = num
+            sink.sendPacket(
+                Packet.build(
+                    Packet.TYPE to Packet.CALL_STATE,
+                    "state" to "active",
+                    "from" to num,
+                    "contact_name" to contactName(num),
+                    "contact_photo" to contactPhoto(num),
+                ),
+            )
+        }
+        if (needsDelayedOutgoingRetry) {
+            kotlinx.coroutines.delay(450L)
+            if (callGeneration.get() != gen || !callActiveOrRinging) return
+            val lateNum = lastNumber?.takeIf { it.isNotEmpty() }
+                ?: resolveRecentOutgoingNumber()
+            if (!lateNum.isNullOrEmpty()) {
+                stateMutex.withLock {
+                    if (callGeneration.get() != gen || !callActiveOrRinging) return
+                    lastNumber = lateNum
+                    if (emittedActiveNumber != lateNum) {
+                        emittedActiveForCurrentCall = true
+                        emittedActiveNumber = lateNum
+                        sink.sendPacket(
+                            Packet.build(
+                                Packet.TYPE to Packet.CALL_STATE,
+                                "state" to "active",
+                                "from" to lateNum,
+                                "contact_name" to contactName(lateNum),
+                                "contact_photo" to contactPhoto(lateNum),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun onCallIdle() {
         val wasActive = callActiveOrRinging || isAudioActive
         callActiveOrRinging = false
+        clearCallIdentifiers()
+        callGeneration.incrementAndGet()
         stopAudioRelay()
         scheduleAudioModeRecovery()
         if (wasActive) {
-            sink.sendPacket(Packet.build(Packet.TYPE to Packet.CALL_ENDED))
-            Log.d("CallHandler", "Call ended — notified Mac")
-            onCallEnded()
+            ioScope.launch {
+                stateMutex.withLock {
+                    sink.sendPacket(Packet.build(Packet.TYPE to Packet.CALL_ENDED))
+                    Log.d("CallHandler", "Call ended — notified Mac")
+                    onCallEnded()
+                }
+            }
         }
     }
 
@@ -241,17 +343,22 @@ class CallHandler(
         legacyListener = null
     }
 
-    private fun emitIncomingCall(number: String?) {
+    private fun emitIncomingCall(number: String?, gen: Long) {
         val from = number ?: "unknown"
         Log.d("CallHandler", "Ringing from $from")
-        sink.sendPacket(
-            Packet.build(
-                Packet.TYPE to Packet.INCOMING_CALL,
-                "from" to from,
-                "contact_name" to contactName(from),
-                "contact_photo" to contactPhoto(from),
-            ),
-        )
+        ioScope.launch {
+            stateMutex.withLock {
+                if (callGeneration.get() != gen || !callActiveOrRinging) return@withLock
+                sink.sendPacket(
+                    Packet.build(
+                        Packet.TYPE to Packet.INCOMING_CALL,
+                        "from" to from,
+                        "contact_name" to contactName(from),
+                        "contact_photo" to contactPhoto(from),
+                    ),
+                )
+            }
+        }
     }
 
     fun handlePacket(json: JsonObject) {
@@ -292,17 +399,24 @@ class CallHandler(
             return
         }
         try {
+            clearCallIdentifiers()
+            val gen = callGeneration.incrementAndGet()
             lastNumber = cleaned
             callActiveOrRinging = true
-            sink.sendPacket(
-                Packet.build(
-                    Packet.TYPE to Packet.CALL_STATE,
-                    "state" to "dialing",
-                    "from" to cleaned,
-                    "contact_name" to contactName(cleaned),
-                    "contact_photo" to contactPhoto(cleaned),
-                ),
-            )
+            ioScope.launch {
+                stateMutex.withLock {
+                    if (callGeneration.get() != gen || !callActiveOrRinging) return@withLock
+                    sink.sendPacket(
+                        Packet.build(
+                            Packet.TYPE to Packet.CALL_STATE,
+                            "state" to "dialing",
+                            "from" to cleaned,
+                            "contact_name" to contactName(cleaned),
+                            "contact_photo" to contactPhoto(cleaned),
+                        ),
+                    )
+                }
+            }
             val uri = Uri.parse("tel:${Uri.encode(cleaned)}")
             try {
                 // TelecomManager.placeCall is exempt from Android 10+ Background Activity Launch (BAL) blocks.
@@ -324,15 +438,24 @@ class CallHandler(
             @Suppress("DEPRECATION")
             telecom.acceptRingingCall()
             Log.i(TAG, "accepted from Mac")
+            val gen = nextOrCurrentCallGeneration()
             val num = lastRingNumber ?: lastNumber ?: ""
-            sink.sendPacket(
-                Packet.build(
-                    Packet.TYPE to Packet.CALL_STATE,
-                    "state" to "active",
-                    "from" to num,
-                    "contact_name" to contactName(num),
-                ),
-            )
+            ioScope.launch {
+                stateMutex.withLock {
+                    if (callGeneration.get() != gen) return@withLock
+                    emittedActiveForCurrentCall = true
+                    emittedActiveNumber = num
+                    sink.sendPacket(
+                        Packet.build(
+                            Packet.TYPE to Packet.CALL_STATE,
+                            "state" to "active",
+                            "from" to num,
+                            "contact_name" to contactName(num),
+                            "contact_photo" to contactPhoto(num),
+                        ),
+                    )
+                }
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "accept failed: ${t.message}")
         }
@@ -340,14 +463,20 @@ class CallHandler(
 
     private fun endOrDeclineCall() {
         callActiveOrRinging = false
+        clearCallIdentifiers()
+        callGeneration.incrementAndGet()
         stopAudioRelay()
         scheduleAudioModeRecovery()
         try {
             @Suppress("DEPRECATION")
             telecom.endCall()
             Log.i(TAG, "ended/declined call from Mac")
-            sink.sendPacket(Packet.build(Packet.TYPE to Packet.CALL_ENDED))
-            onCallEnded()
+            ioScope.launch {
+                stateMutex.withLock {
+                    sink.sendPacket(Packet.build(Packet.TYPE to Packet.CALL_ENDED))
+                    onCallEnded()
+                }
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "endCall failed: ${t.message}")
         }
@@ -547,42 +676,107 @@ class CallHandler(
         return ""
     }
 
-    private fun contactPhoto(number: String): String {
+    private fun resolveRecentOutgoingNumber(): String? {
+        if (!hasPermission(Manifest.permission.READ_CALL_LOG)) return null
+        val minDate = maxOf(lastCallEndedAt + 1L, System.currentTimeMillis() - 10_000L)
+        return try {
+            appContext.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.DATE),
+                "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ?",
+                arrayOf(CallLog.Calls.OUTGOING_TYPE.toString(), minDate.toString()),
+                "${CallLog.Calls.DATE} DESC",
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val raw = cursor.getString(0) ?: ""
+                    normalized(raw).takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    internal fun contactPhoto(number: String): String {
         if (!hasPermission(Manifest.permission.READ_CONTACTS)) return ""
         if (normalized(number).isEmpty()) return ""
 
-        var contactId: Long? = null
-        appContext.contentResolver.query(
-            lookupUri(number),
-            arrayOf(ContactsContract.PhoneLookup._ID),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) contactId = cursor.getLong(0)
-        }
-        val id = contactId ?: return ""
-        val photoUri = ContactsContract.Contacts.CONTENT_URI.buildUpon()
-            .appendPath(id.toString())
-            .build()
+        val projection = arrayOf(
+            ContactsContract.PhoneLookup.CONTACT_ID,
+            ContactsContract.PhoneLookup.PHOTO_URI,
+            ContactsContract.PhoneLookup.PHOTO_THUMBNAIL_URI,
+        )
+        try {
+            appContext.contentResolver.query(
+                lookupUri(number),
+                projection,
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.CONTACT_ID)
+                val photoIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.PHOTO_URI)
+                val thumbIdx = cursor.getColumnIndex(ContactsContract.PhoneLookup.PHOTO_THUMBNAIL_URI)
 
-        val stream = try {
-            ContactsContract.Contacts.openContactPhotoInputStream(
-                appContext.contentResolver,
-                photoUri,
-            )
+                while (cursor.moveToNext()) {
+                    val contactId = if (idIdx >= 0 && !cursor.isNull(idIdx)) cursor.getLong(idIdx) else -1L
+                    val photoUriStr = if (photoIdx >= 0) cursor.getString(photoIdx) else null
+                    val thumbUriStr = if (thumbIdx >= 0) cursor.getString(thumbIdx) else null
+
+                    if (contactId > 0L) {
+                        val contactUri = ContactsContract.Contacts.CONTENT_URI.buildUpon()
+                            .appendPath(contactId.toString())
+                            .build()
+                        val encoded = decodeAndEncodePhoto128 {
+                            ContactsContract.Contacts.openContactPhotoInputStream(
+                                appContext.contentResolver,
+                                contactUri,
+                                true,
+                            )
+                        }
+                        if (encoded.isNotEmpty()) return encoded
+                    }
+                    if (!photoUriStr.isNullOrBlank()) {
+                        val encoded = decodeAndEncodePhoto128 {
+                            appContext.contentResolver.openInputStream(Uri.parse(photoUriStr))
+                        }
+                        if (encoded.isNotEmpty()) return encoded
+                    }
+                    if (!thumbUriStr.isNullOrBlank()) {
+                        val encoded = decodeAndEncodePhoto128 {
+                            appContext.contentResolver.openInputStream(Uri.parse(thumbUriStr))
+                        }
+                        if (encoded.isNotEmpty()) return encoded
+                    }
+                }
+            }
         } catch (t: Throwable) {
+            Log.w(TAG, "contactPhoto failed: ${t.message}")
+        }
+        return ""
+    }
+
+    private fun decodeAndEncodePhoto128(openStream: () -> InputStream?): String {
+        val stream = try {
+            openStream()
+        } catch (_: Throwable) {
             null
         } ?: return ""
 
-        stream.use { input ->
-            val bitmap = android.graphics.BitmapFactory.decodeStream(input) ?: return ""
-            val scaled = Bitmap.createScaledBitmap(bitmap, 128, 128, true)
-            val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
-            if (scaled !== bitmap) bitmap.recycle()
-            scaled.recycle()
-            return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        return try {
+            stream.use { input ->
+                val bitmap = android.graphics.BitmapFactory.decodeStream(input) ?: return ""
+                val scaled = Bitmap.createScaledBitmap(bitmap, 128, 128, true)
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+                if (scaled !== bitmap) bitmap.recycle()
+                scaled.recycle()
+                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            }
+        } catch (_: Throwable) {
+            ""
         }
     }
 

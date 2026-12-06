@@ -95,10 +95,11 @@ final class ContactsStore: ObservableObject {
         NotificationCenter.default.post(name: .contactsUpdated, object: nil)
     }
 
-    /// Resolves a phone number to a synced contact display name, tolerating country-code formatting.
-    func contactName(for number: String) -> String? {
+    /// Resolves a phone number to a synced contact entry, tolerating country-code formatting.
+    private func contact(for number: String) -> ContactEntry? {
+        guard !number.isEmpty else { return nil }
         if let exact = contacts.first(where: { $0.number == number }) {
-            return exact.name
+            return exact
         }
         let targetDigits = number.filter(\.isNumber)
         guard targetDigits.count >= 7 else { return nil }
@@ -106,6 +107,16 @@ final class ContactsStore: ObservableObject {
         return contacts.first {
             let digits = $0.number.filter(\.isNumber)
             return digits == targetDigits || (digits.count >= 7 && digits.hasSuffix(suffix))
-        }?.name
+        }
+    }
+
+    /// Resolves a phone number to a synced contact display name, tolerating country-code formatting.
+    func contactName(for number: String) -> String? {
+        contact(for: number)?.name
+    }
+
+    /// Resolves a phone number to a synced contact thumbnail photo, tolerating country-code formatting.
+    func contactPhoto(for number: String) -> NSImage? {
+        contact(for: number)?.photo
     }
 }

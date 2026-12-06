@@ -37,9 +37,37 @@ final class CallState: ObservableObject {
     private init() {}
 
     func beginPhase(_ newPhase: Phase, name: String? = nil, number: String? = nil, photo: NSImage? = nil) {
-        if let name, !name.isEmpty { callerName = name }
-        if let number, !number.isEmpty { callerNumber = number }
-        if let photo { callerPhoto = photo }
+        if newPhase == .idle {
+            stopTimer()
+            elapsedSeconds = 0
+            isMuted = false
+            callerName = ""
+            callerNumber = ""
+            callerPhoto = nil
+            phase = .idle
+            ActiveCallHUD.shared.hide()
+            return
+        }
+
+        let incomingNumber = number?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let incomingName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let numberProvided = (number != nil)
+        let numberChanged = (!incomingNumber.isEmpty && !callerNumber.isEmpty && !Self.numbersMatch(incomingNumber, callerNumber))
+            || (numberProvided && incomingNumber.isEmpty && !callerNumber.isEmpty)
+        let isNewCallStart = (phase == .idle)
+            || (newPhase == .dialing && phase != .dialing)
+            || (newPhase == .ringing && phase != .ringing)
+
+        if isNewCallStart || numberChanged {
+            callerName = ""
+            callerNumber = ""
+            callerPhoto = photo
+        } else if let photo {
+            callerPhoto = photo
+        }
+
+        if !incomingName.isEmpty { callerName = incomingName }
+        if !incomingNumber.isEmpty { callerNumber = incomingNumber }
         phase = newPhase
 
         switch newPhase {
@@ -64,12 +92,20 @@ final class CallState: ObservableObject {
             isMuted = false
             ActiveCallHUD.shared.show()
         case .idle:
-            stopTimer()
-            elapsedSeconds = 0
-            isMuted = false
-            callerPhoto = nil
-            ActiveCallHUD.shared.hide()
+            break
         }
+    }
+
+    private static func numbersMatch(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        let da = a.filter(\.isNumber)
+        let db = b.filter(\.isNumber)
+        if da.isEmpty || db.isEmpty { return false }
+        if da == db { return true }
+        if da.count >= 7 && db.count >= 7 {
+            return da.suffix(10) == db.suffix(10)
+        }
+        return false
     }
 
     private func stopTimer() {
@@ -134,7 +170,7 @@ private struct ActiveCallHUDView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(call.callerName.isEmpty ? call.callerNumber : call.callerName)
+                    Text(call.callerName.isEmpty ? (call.callerNumber.isEmpty ? "Call" : call.callerNumber) : call.callerName)
                         .font(.system(size: 13, weight: .bold))
                         .lineLimit(1)
                     Text(statusLine)
@@ -239,7 +275,8 @@ enum CallHandler {
         let cleaned = number.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         let resolvedName = ContactsStore.shared.contactName(for: cleaned) ?? cleaned
-        CallState.shared.beginPhase(.dialing, name: resolvedName, number: cleaned)
+        let resolvedPhoto = ContactsStore.shared.contactPhoto(for: cleaned)
+        CallState.shared.beginPhase(.dialing, name: resolvedName, number: cleaned, photo: resolvedPhoto)
         ConnectionManager.shared.send(
             type: .dialOut,
             fields: ["number": cleaned]
@@ -274,7 +311,8 @@ enum CallHandler {
         let resolvedName = name.isEmpty
             ? (ContactsStore.shared.contactName(for: from) ?? (from.isEmpty ? CallState.shared.callerName : from))
             : name
-        let photo: NSImage? = (!photoBase64.isEmpty ? Data(base64Encoded: photoBase64).flatMap { NSImage(data: $0) } : nil)
+        let decodedPhoto: NSImage? = (!photoBase64.isEmpty ? Data(base64Encoded: photoBase64).flatMap { NSImage(data: $0) } : nil)
+        let photo = decodedPhoto ?? (!from.isEmpty ? ContactsStore.shared.contactPhoto(for: from) : nil)
 
         switch stateStr {
         case "dialing":
@@ -295,7 +333,8 @@ enum CallHandler {
         let name = Packet.string(json, "contact_name")
         let photoBase64 = Packet.string(json, "contact_photo")
         let title = name.isEmpty ? (ContactsStore.shared.contactName(for: from) ?? (from.isEmpty ? "Unknown" : from)) : name
-        let photo: NSImage? = (!photoBase64.isEmpty ? Data(base64Encoded: photoBase64).flatMap { NSImage(data: $0) } : nil)
+        let decodedPhoto: NSImage? = (!photoBase64.isEmpty ? Data(base64Encoded: photoBase64).flatMap { NSImage(data: $0) } : nil)
+        let photo = decodedPhoto ?? (!from.isEmpty ? ContactsStore.shared.contactPhoto(for: from) : nil)
 
         CallState.shared.beginPhase(.ringing, name: title, number: from, photo: photo)
         onIncomingCall?()

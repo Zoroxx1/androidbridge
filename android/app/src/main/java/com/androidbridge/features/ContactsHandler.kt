@@ -61,6 +61,8 @@ class ContactsHandler(
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER,
             ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI,
+            ContactsContract.CommonDataKinds.Phone.PHOTO_URI,
+            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
         )
 
         val seenNumbers = HashSet<String>()
@@ -76,7 +78,9 @@ class ContactsHandler(
             )?.use { cursor ->
                 val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                 val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
+                val thumbIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
+                val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_URI)
+                val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
 
                 while (cursor.moveToNext() && count < MAX_CONTACTS) {
                     val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim() ?: "" else ""
@@ -84,8 +88,10 @@ class ContactsHandler(
                     val number = normalizeNumber(rawNumber)
                     if (number.isEmpty() || !seenNumbers.add(number)) continue
 
+                    val thumbUriStr = if (thumbIdx >= 0) cursor.getString(thumbIdx) else null
                     val photoUriStr = if (photoIdx >= 0) cursor.getString(photoIdx) else null
-                    val photoBase64 = encodePhoto48(photoUriStr)
+                    val contactId = if (idIdx >= 0 && !cursor.isNull(idIdx)) cursor.getLong(idIdx) else -1L
+                    val photoBase64 = encodePhoto48(thumbUriStr, photoUriStr, contactId)
 
                     sink.sendPacket(
                         Packet.build(
@@ -169,10 +175,31 @@ class ContactsHandler(
         }
     }
 
-    private fun encodePhoto48(uriString: String?): String {
-        if (uriString.isNullOrEmpty()) return ""
+    private fun encodePhoto48(
+        thumbUriStr: String?,
+        photoUriStr: String?,
+        contactId: Long,
+    ): String {
+        for (uriStr in listOfNotNull(thumbUriStr, photoUriStr)) {
+            if (uriStr.isBlank()) continue
+            val encoded = encodePhotoStream { appContext.contentResolver.openInputStream(Uri.parse(uriStr)) }
+            if (encoded.isNotEmpty()) return encoded
+        }
+        if (contactId > 0L) {
+            val contactUri = ContactsContract.Contacts.CONTENT_URI.buildUpon()
+                .appendPath(contactId.toString())
+                .build()
+            val encoded = encodePhotoStream {
+                ContactsContract.Contacts.openContactPhotoInputStream(appContext.contentResolver, contactUri, false)
+            }
+            if (encoded.isNotEmpty()) return encoded
+        }
+        return ""
+    }
+
+    private fun encodePhotoStream(openStream: () -> java.io.InputStream?): String {
         return try {
-            appContext.contentResolver.openInputStream(Uri.parse(uriString))?.use { stream ->
+            openStream()?.use { stream ->
                 val bitmap = BitmapFactory.decodeStream(stream) ?: return ""
                 val scaled = Bitmap.createScaledBitmap(bitmap, PHOTO_SIZE, PHOTO_SIZE, true)
                 val out = ByteArrayOutputStream()
