@@ -129,3 +129,131 @@ Code freeze lifted by the user for these two tasks only. Implemented on `arena/1
 6. Disable "Appear on top" and confirm `armed:false` guidance appears instead of a blind injected drop.
 
 No success claim until those run. AWDL, RF, thermal and DOZE observations from the earlier audit are unchanged: this commit fixes mapping/state bugs, not RF or thermal conditions.
+
+---
+
+# Architecture brief — wireless root cause, clean scrcpy orchestration, future drag (`main` 1ca4499/b5dea94)
+
+Adviser role only: nothing in this section is implemented, built or measured. Every claim below is tagged **[evidence]** (from the measured runs in your brief, or from code I re-read at `origin/main`), **[mechanism]** (how the platform/scrcpy is known to work, with the doc that states it) or **[hypothesis]** (testable, not proven). No code was changed for this section; my earlier implementation commit `2718009` is untouched and still reachable on `arena/194b995c-androidbridge`.
+
+## 0. State I verified first (read-only)
+
+- `origin/main` = `b5dea94`; your chain is exact: `bf05c09 → 9917b4d → 1d481c6 → 1ca4499 → b5dea94`. **[evidence]**
+- `origin/arena/194b995c-androidbridge` = `2718009` (my previous implementation). It is **not** an ancestor of `main`, and `main` does not contain `SelectionGuard.kt`, `CastProfileTable.swift`, `ScrcpyCommandLine.swift`, `DragTargetPolicy.swift` or `tools/run_cast_mapping_tests.command`. **[evidence]** Two consequences:
+  1. `main` currently has **no exhaustive flag mapping tests**; the regressions your brief lists (a 150 ms→0 ms buffer change, a codec-flag experiment, a `--keep-active` change) are exactly the class of change those tests pin down. Porting `tools/run_cast_mapping_tests.command` + `ScrcpyArgumentTable` (commit `2718009`) onto `main` is the cheapest permanent guard, and it is orthogonal to everything below.
+  2. The partial multi-selection guard (`8845fd2`, merged on the assumption it was in `main`) is **not** on `main`. If the Mac/APK you are testing came from `main`, that guard is absent. Worth confirming before you blame drag behaviour on anything else.
+- `main`'s AWDL toggle *does* now start suppression mid-cast (`BridgeSettingsStore.swift:122-134`) — this was fixed in 9917b4d, so my earlier "no live enable" finding no longer applies. It still only stops the guard without a forced `awdl0 up` on disable, and suppression is still re-asserted by a **1 s** watchdog (`ScreenMirrorWindow.swift:39`), not the 2 s I had. **[evidence]**
+- `main` still attaches `DragOverlayHost` to the default display only (`BridgeAgentService.kt:420`), still ACKs `capture_armed` on failure, and still calls `capturePendingDropUri` (query + `ParcelFileDescriptor` + full copy to `cacheDir`) inside `ACTION_DROP`. Baseline drag behaviour is unchanged. **[evidence]**
+- `main` no longer sheds `--max-fps`/`--no-vd-destroy-content`; it sheds `--stay-awake` then `--keep-active` instead, and uses `>= 208`. That is an improvement, but there is still no test proving the reordered/shedded line, and the byte estimator is still a hand-maintained list. **[evidence]**
+
+## 1. Why Webcam makes scrcpy smooth — the actual mechanism
+
+This is a **host-side power/radio state** effect, not a scrcpy bug and not an Android encoder bug. Four independent mechanisms are switched on simultaneously by Webcam; only one or two of them explain the 5–6 s freezes, the rest explain the smoothness. Ranked by how well each fits your measurements:
+
+**M1 (primary, explains the 5–6 s freezes) — S24 SoftAP power-save / station-idle park. [mechanism + hypothesis]**
+On Qualcomm + One UI the SoftAP beacon/DTIM work is tied to whether the AP considers itself "in use". With a single low-rate TCP flow over wireless ADB (video only), MAC power-save can park the AP/STA pair between DTIM intervals, and Samsung's SoftAP is also known to log `hostapd` power-save and station-info errors. Your ping trace is the strongest evidence: freezes at seq 0 (1.6 s) and seq 198 (5.0 s), then no freezes at all while ping runs at 50 Hz for 35 s, and the residual pattern is a **25 ms-per-packet decay** (170→145→…→22→6 ms) — that is a queue draining after a radio sleep/wake, not loss. **[evidence]** A 30 fps Webcam WebSocket is a second, continuous, latency-critical flow: it keeps the AP out of park and gives the radio a reason to keep the interface awake. This is also why the freezes never appear when ping is running: you accidentally replaced the missing keep-alive with a keep-alive. **[hypothesis, testable: see test T2]**
+
+**M2 (secondary, explains smoothness *after* the first seconds) — Wi-Fi power-save disabled by a second high-rate socket. [mechanism]**
+Android's `WifiLock(WIFI_MODE_FULL_LOW_LATENCY)` is held by `BridgeService` during external cast (`BridgeService.kt:336-347`), but that lock is only honoured when the app that holds it is the one driving traffic; the actual scrcpy traffic goes through `adbd` (uid 2000), outside that lock's client binding. Adding a ≥30 fps socket *from our own process* makes our process the active client, which is exactly the condition under which `WIFI_MODE_FULL_LOW_LATENCY` actually pins the radio. **[mechanism]** Matches "Webcam ON → instantly smooth, Webcam OFF → instantly jittery". **[evidence]**
+
+**M3 (explains the audio-only extra badness) — audio is single-framed over the same TCP + a 35 ms SDL queue. [mechanism]**
+`--no-audio` was the only run with **zero** freezes; audio ON produced four 5–6 s freezes with skipped-frame bursts. scrcpy sends video and audio as separate framed streams over one ADB socket; audio packets are tiny and frequent, and `--audio-buffer=35 --audio-output-buffer=15` makes the desktop hold a 35 ms cushion. When the radio parks, the audio cushion underruns first, and the client is then jittered by both the video stall *and* the audio re-prime. The Webcam run keeps an AudioRecord+AudioFlinger stream live on the phone side, which keeps the audio HAL hot, so the cushion re-primes instantly. **[mechanism + hypothesis]**
+
+**M4 (explains the phone-side half) — Camera2/MediaCodec/PowerHAL clock boost and preview-overlay render. [hypothesis]**
+`showPreviewOverlay()` adds a 160×120 `SurfaceView` and `Camera2` repeating request at 30 fps, plus a `PARTIAL_WAKE_LOCK` (`CameraStreamHandler.kt:103-118, 263, 771`). Qualcomm's PowerHAL boosts CPU/GPU clocks for camera pipelines. **[hypothesis]** This would help H.264 encode bursts and SurfaceFlinger composition on the phone; it cannot by itself explain a *network* freeze, which is why I rank it below M1/M2.
+
+**What this rules out and what it does not:**
+- It does **not** prove the neighbour AP on channel 149 matters. The 150–190 ms sawtooth is consistent with power-save wakeups; a −34 dBm neighbour would show up as loss/retries, not a clean 25 ms drain ramp. Keep it as a worsening factor, not the cause. **[hypothesis]**
+- It does **not** prove `--keep-active` is harmless. See §2.1 — scrcpy documents it as *periodic synthetic user activity*, which is a legitimate Doze countermeasure but also a periodic input event during your video.
+- It does **not** justify shipping "turn the camera on". That would violate your do-not-touch baseline, cost battery/heat, and hold a camera the user may need. **[decision]**
+
+### The clean, first-class fix (no camera, no hacks)
+
+Design a **`LinkKeepAlive` service on the phone**, owned by the same service that already isolates the cast, with three jobs that are each independently justified:
+
+1. **Radio residency**: hold a real `WifiLock` in `WIFI_MODE_FULL_LOW_LATENCY` *and* attach a 5–10 Hz UDP keep-alive from our own process to the Mac on the existing :7789 TLS lane *only while a wireless cast is active*. This reproduces M2 (and the accidental M1 effect of the ping) with ~1 KB/s of traffic instead of a 30 fps camera stream. It is not a synthetic input event, so it cannot collide with `--keep-active`.
+2. **Link health**: measure RTT/jitter of that keep-alive and publish `link_state {rtt_ms, jitter_ms, state}` to the Mac at 1 Hz. That gives the Mac a real signal for adaptive bitrate and for user-visible "link degraded" messaging, instead of guessing from scrcpy's frame counters.
+3. **Audio/video isolation**: stop *one* TCP stream from carrying both. Two options, in preference order:
+   - **(a) Local tunnel split (preferred, no custom transport).** Keep scrcpy as-is, but run it over a *USB-tethered* or *loopback* `adb` connection while the phone→Mac leg is carried by our own single-purpose TLS stream on :7789. This is a real architectural change, not a UDP experiment: scrcpy's framing stays untouched, only the pipe changes. The video/audio *streams* still share one connection, but our socket owns the radio residency and can apply backpressure per stream instead of the adbd multiplexer.
+   - **(b) Audio off the ADB leg.** Only if (a) proves too invasive: `--no-audio` on scrcpy plus audio forwarded on the :7789 lane (already the pattern used for webcam frames). Cheap to test, but it means re-implementing audio pacing, so it is a fallback.
+
+   Do **(a)** only after T1/T2 below show that radio residency alone does not remove the freezes. If T2 passes, mechanism M1/M2 is fixed and you keep scrcpy's single-connection model — which is the least code and the least risk. **[decision]**
+
+Explicitly rejected for this scope: a custom UDP/QUIC/FEC transport (already dropped), `--video-codec-options=low-latency=1` on Qualcomm (your live A/B is conclusive), and "keep the camera open" as an always-on crutch.
+
+## 2. Defects found in `main` while reading it (fix or accept consciously)
+
+1. **`--keep-active` on wireless is a synthetic-activity hack, and it is shed silently.** `doc/device.md` on master: `--keep-active` "periodically signals user activity to the system", unlike `--stay-awake` which only sets `stay_on_while_plugged_in` and has no effect when unplugged. So 9917b4d's choice is *correct for Doze* but it is exactly the kind of periodic input you told me not to add — and if the byte budget trips it is removed without any UI signal, silently reintroducing the DOZE stall. Recommendation: keep it, but (a) make the shed path visible (`lastDiagnosticsSummary` must say which flag was dropped), (b) prefer shedding `--push-target`-irrelevant tokens first, and (c) add the budget tests. **[decision]**
+2. **The audio buffers are load-bearing and undocumented as such.** `hotspot_fast`/`balanced` = 35 ms + 15 ms output, `auto_resilient`/`hotspot` = 50 ms + 15 ms; `low`/`usb` = 0 ms. `doc/video.md` states scrcpy has **no video buffering by default** and `--audio-buffer` is playback-side only. So if the 5–6 s freeze is an audio underrun after a radio park (M3), raising the audio buffer slightly would *hide* it by adding latency, and lowering it makes it worse. That means: never "fix" jitter by moving audio buffers until `LinkKeepAlive` exists; and record the audio buffer value in every test report so A/B stays valid. **[decision]**
+3. **`--stay-awake` is used on USB only; `-S` (turn screen off) suppresses `--keep-active` on wireless.** With DeX `dexTurnScreenOff` default true, a wireless DeX session can therefore still be exposed to screen-timeout DOZE with no keep-alive at all. Check this on the real device before assuming DeX wireless is covered. **[hypothesis to verify, cheap]**
+4. **Orchestration is still process-glue.** `ScreenMirrorWindow.swift` terminates by PID with `SIGTERM`/`SIGKILL` after a 0.8 s poll (`:1056-1062`, `:1276-1301`), adopts a foreign scrcpy by PID, sanitises stderr with a regex, and identifies the scrcpy window through `AXUIElement` (`:1932-2097`). Each of those is a race: PID reuse, a second scrcpy window, an Accessibility prompt. §3 fixes this by construction rather than by more special cases. **[evidence]**
+
+## 3. Target architecture (module boundaries, minimal churn)
+
+Keep scrcpy as the media engine. Move our own concerns into four small, testable pieces on each side. Everything below is a boundary proposal — no file moves are required for phase 1.
+
+**macOS**
+- `CastSession` (new, pure-ish): owns *one* launch plan, one generation counter, one teardown path. Inputs: resolved settings, transport, ADB endpoint. Outputs: `CastLaunchPlan` and a `CastSessionHandle` with `processGroup` (launch scrcpy in its own process group so teardown is `kill(-pgid)` — no more PID-reuse polls), `startedAt`, `wdid`. It must never touch AppKit.
+- `AdbTransportCoordinator`: single owner of `adb` invocations. Serialised queue, one `adb server` (never `kill-server`), explicit endpoint state machine `usb → wireless → usb`. The 1-click Wireless ADB button becomes a request to this coordinator, not a second code path in the window controller. Handoff rule: a transport switch never tears down a healthy session; it opens the new endpoint, verifies it, then retires the old one.
+- `CastWindowSurrogate` (thin AppKit adapter): the only place that knows about NSWindow/AX. It may *observe* the scrcpy window, but nothing above it may depend on AX succeeding; if AX is unavailable, session lifecycle still works.
+- `LinkHealthMonitor`: consumes `link_state` from §1.2 and scrcpy's stats; publishes one `CastHealth` value (good/degraded/stalled + numbers). Settings, UI and adaptive bitrate all read it.
+- `DragUplink`: the existing drag/transfer code behind one protocol (`prepare`, `promiseData(index)`, `cancel`), so a future phone→Mac drag never reaches into window or transport code. The `(dragId, index)` identity from `2718009` is the right key; keep it.
+
+**Android**
+- `CastIsolationController`: already half exists in `BridgeService`. Becomes the single owner of `PARTIAL_WAKE_LOCK`, `WifiLock(LOW_LATENCY)`, and `LinkKeepAlive`. Idempotent, reference-counted, released on every path including process death.
+- `LinkKeepAliveService`: §1.1/§1.2, started/stopped only by the isolation controller, no UI.
+- `DragReceiver`: the display-scoped `DragOverlayHost` from `2718009` (default display + the one active cast display, honest `capture_armed`, no eager copy), so drag growth cannot tempt anyone into re-adding overlays to all displays.
+- `TransferEngine` (phone side): unchanged; it stays the only thing that reads file bytes.
+
+**Invariants to enforce in code, not comments** (each one is a test):
+1. A profile never changes frame rate or DeX resolution/DPI; caps only lower.
+2. `--max-fps` and `--no-vd-destroy-content` are never removed; over-budget plans refuse to launch.
+3. Every flag we emit is classified client-only or server-modelled in one table.
+4. One `adb` client owner; no `kill-server` anywhere in `macos/`.
+5. A drag receiver exists only on the default display plus the live cast display, and ACKs only after a verified arm.
+6. Audio/video buffers are recorded in every diagnostic report, never tuned blind.
+
+## 4. Phased plan with pass/fail gates
+
+Each phase is small, reversible, and has a numeric gate. Do not start the next phase until the previous gate passes on the real M1 + S24. Baseline for every test: `1ca4499`-equivalent flags, `awdl0` DOWN, phone cool (battery ≤ 38 °C), same channel conditions, Mac quit except the app under test, 60 fps scrolling video loop for the whole run.
+
+**Phase 0 — freeze the ground truth (0.5 day, no code)**
+Port `tools/run_cast_mapping_tests.command` + table from `2718009` onto `main`; add the current shed order (`--stay-awake` then `--keep-active`) as asserted cases. Confirm which build is actually installed (the guard question in §0). Tag `pre-link-fix`. *Gate:* tests pass on the Mac, and `git status` clean apart from the never-commit list.
+
+**Phase 1 — prove the mechanism (1 day, no app code)**
+- T1 `scrcpy --no-audio` vs audio ON, 3× each, alternating, 3 min: record freezes > 1 s, p99 RTT from a 20 Hz ping, skipped-frame bursts. Expect: audio-ON freezes reproduce. **[gate: baseline numbers recorded]**
+- T2 **the decisive test.** Audio ON + scrcpy + a 10 Hz UDP ping **and separately** a 5 Hz TCP keep-alive on :7789 from a throwaway script, vs. no keep-alive. If the freezes disappear with ≤ 5 KB/s of keep-alive traffic, M1/M2 is confirmed and Phase 2 is just "productise the keep-alive". If they persist, go to T3. **[gate: ≤ 1 freeze per 3 min with keep-alive, vs ≥ 3 without]**
+- T3 (only if T2 fails) repeat with Webcam ON but camera covered/disabled at the OS level where possible, and with the Webcam socket only (no preview overlay), to separate M2 from M4. **[gate: identifies which of M2/M3/M4 remains]**
+
+**Phase 2 — `LinkKeepAlive` + link health, no transport change (2–3 days)**
+Implement §1.1/§1.2 behind a Settings toggle, default off until measured. *Gates:* 15-min wireless Mirror and DeX with audio ON and zero freezes > 1 s; p99 RTT ≤ 25 ms; battery delta and phone temperature recorded; USB behaviour byte-identical in the log (same args, same counters); keep-alive stops within 1 s of cast end and on process death (verify with `adb shell dumpsys wifi`/battery stats, no new wakelock leaks).
+
+**Phase 3 — transport split, only if Phase 2's gate fails (3–5 days)**
+§1.3(a). *Gates:* audio ON, zero freezes > 1 s for 15 min; audio/video A/V offset ≤ 20 ms measured at the Mac; device switch USB↔wireless mid-session without dropping the stream (or a clean, user-visible 1-step reconnect if the platform forbids it); `:7789` CLOSE_WAIT stays at zero.
+
+**Phase 4 — orchestration rebuild behind the existing behaviour (3–4 days)**
+`CastSession` + `AdbTransportCoordinator` + process groups, with the old code paths left intact until equivalence is proven. *Gates:* 20 consecutive start/stop/restart cycles with no orphaned `scrcpy`/`adb` processes (`pgrep` empty), no PID-poll teardown, no Accessibility requirement for lifecycle, USB Mirror and DeX unchanged in the log and in feel, one-click wireless still works from a cold start.
+
+**Phase 5 — drag/transfer boundary (after Phase 2/4, not before)**
+Lift `2718009`'s drag work onto the new boundary (`DragUplink` + `DragReceiver`). *Gates:* the 1/10/70/100+ item matrix, Mirror and DeX, USB and wireless, duplicate names, folders, cancel mid-drag, grant expiry; transfer never raises video stall count in a paired A/B (drag transfer vs idle cast, same 3-min window); hashes match; no `cacheDir` growth for direct drags.
+
+**Rollback:** every phase is one branch off `main` with its own tag; `backup/2026-12-06-1ca4499` stays the baseline. Nothing lands on `main` without the gate numbers pasted into the PR description.
+
+## 5. Do-not-break mapping (how each is protected in the design)
+
+| Baseline | Protected by |
+|---|---|
+| DragOverlayHost / DragReadyChip / Share | `DragReceiver` boundary; Share staging stays untouched in `BridgeAgentService` |
+| CastControlBar | untouched; it keeps reading `CastSessionHandle` |
+| Single-daemon ADB, no `kill-server` | `AdbTransportCoordinator` is the only `adb` caller; add a CI grep like the existing doctor check |
+| 1-click Wireless ADB | becomes a coordinator request; same button, same UX |
+| `:7789` CLOSE_WAIT fix | keep-alive uses a *new* short-lived socket pattern; a test asserts CLOSE_WAIT stays 0 during keep-alive |
+| USB Mirror + DeX rock-solid | Phase 2/3 gates require byte-identical USB logs; USB is never routed through the new path |
+| No `--video-codec-options=low-latency=1` | invariant #3 + an explicit test that the flag is absent from every generated plan on Qualcomm |
+
+## 6. Open questions I could not answer read-only
+
+1. Does the S24 SoftAP actually park under a single TCP flow? `adb shell dumpsys wifi` / `hostapd` logs during T1 would say; I will not ask you to paste identifiers — counts and state names are enough.
+2. Is `BridgeService`'s `WIFI_MODE_FULL_LOW_LATENCY` lock actually acquiring on this One UI build, or failing silently? The `Log.w` path exists; check whether it ever fires.
+3. Which build is installed on the phone — `9917b4d` (as stated) does it include 9917b4d's Android changes? The brief says the APK is from `9917b4d`, unchanged since, so Phase 1 T1/T2 results are valid for the current `main` *except* the absent selection guard.
+4. `macOS 27.2.1` + `sdl3 3.4.22`: any audio-device re-open on route change would look exactly like an audio stall. Worth one run with `--audio-output-buffer` raised solely to test this, before touching anything else.
