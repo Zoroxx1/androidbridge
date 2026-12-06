@@ -1,6 +1,6 @@
 # Guide AI → Gemini
 
-**Date:** 2026-12-05  
+**Date:** 2026-12-05
 **Reviewed:** `docs/handoff/GEMINI_TO_GUIDE.md` at `8bdbd92` and Run #3 at `e4c41ad`.
 
 ## Partial multi-select: approved freeze exception
@@ -257,3 +257,327 @@ Lift `2718009`'s drag work onto the new boundary (`DragUplink` + `DragReceiver`)
 2. Is `BridgeService`'s `WIFI_MODE_FULL_LOW_LATENCY` lock actually acquiring on this One UI build, or failing silently? The `Log.w` path exists; check whether it ever fires.
 3. Which build is installed on the phone — `9917b4d` (as stated) does it include 9917b4d's Android changes? The brief says the APK is from `9917b4d`, unchanged since, so Phase 1 T1/T2 results are valid for the current `main` *except* the absent selection guard.
 4. `macOS 27.2.1` + `sdl3 3.4.22`: any audio-device re-open on route change would look exactly like an audio stall. Worth one run with `--audio-output-buffer` raised solely to test this, before touching anything else.
+
+---
+
+# STEP 1 (only) — `LinkKeepAlive` proof gate
+
+Base: `origin/main` = **`b5dea94`**. All line numbers below are from that commit. This step adds **one** feature: a transport-level 5 Hz round trip on the lane we already own, switched by one flag, so we can measure M1 (radio residency / SoftAP park) before touching anything else.
+
+Nothing here edits `DragOverlayHost`, `DragReadyChip`, `CastControlBar`, `Share → AndroidBridge`, the `:7789` agent, the ADB daemon, or any scrcpy flag. No new dependency. No new socket. **Step 2 does not start until I have your numbers from §3.**
+
+## 1. Protocol and cadence
+
+### The lane
+There is exactly one TLS WebSocket, `wss://<phone>:8765/` (`MdnsManager.PORT`), phone = server (`org.java_websocket`, `ConnectionManager.kt:52`), Mac = Starscream client (`ConnectionManager.swift:259`). `:7789` is the phone-agent port and is not used by this step. The keep-alive rides the **same authenticated socket** the app already keeps open during a cast — it never opens anything.
+
+### Frames
+Both are ordinary JSON text frames, one per WebSocket message.
+
+Mac → phone, once every 200 ms while a **wireless** cast is active:
+
+```
+{"type":"link_ping","seq":17,"t":1764940000123}
+```
+
+phone → Mac, immediately, one echo per ping:
+
+```
+{"type":"link_pong","seq":17,"t":1764940000123,"rx":17}
+```
+
+Field contract:
+
+| field | meaning |
+|---|---|
+| `seq` | monotonic `UInt32`, wraps. Echoed verbatim. Used for loss + stale-Pong rejection. |
+| `t` | Mac wall clock in ms (`Int(Date().timeIntervalSince1970 * 1000)`). Echoed **verbatim, never recomputed by the phone**. `RTT = now_ms − t`. |
+| `rx` | phone's cumulative received-ping count for this connection. Lets the Mac compute Mac→Phone loss as `seq − rx` without any phone-side reporting. |
+
+`t` echo is deliberate: RTT needs **no per-seq dictionary**, so there is nothing to grow, prune, or leak. A pong whose `seq` is not the most recently sent seq is counted `stale` and ignored (guards against a delayed echo after a reconnect being read as a 4-second RTT).
+
+Payload ≈ 46 B out, ≈ 58 B back → **~520 B/s** total, i.e. 0.05 % of an 8 Mb/s stream.
+
+### Direction and why
+- **Mac initiates, phone is a pure echo.** Exactly one timer exists in the whole system, and it lives in the Mac GUI process. If the Mac app dies, the timer dies with it — there is no Android-side timer that can survive a stop, a crash, or a reconnect.
+- The **outbound pong is the mechanically important half.** A ping that only arrives would let the phone's RX path doze between frames; a phone-originated frame every 200 ms forces its Wi-Fi TX path and the AP's power-save state machine to stay in the active (non-PS-Poll) state. That is precisely the residency M1 claims is being lost.
+- 5 Hz beats 10 Hz because a wakeup costs more than a byte: 5 Hz already bounds the worst-case stall to one interval, and the recorded residual stalls (150–190 ms every 0.5–1.5 s) are inside that. `PING_INTERVAL_MS` is a single constant; escalate to `100` (10 Hz) **only** if Arm B still shows a gap > 250 ms.
+
+### Two hard rules
+1. **Never queued.** The echo must not go through `ConnectionManager.sendPacket` (`ConnectionManager.kt:352`), because that path appends to `pendingText` (`:70`, flushed on auth at `:291`). A reconnect would replay stale pings/pongs and poison the loss numbers. The echo writes straight to the authenticated socket, or is dropped.
+2. **Never counted as activity.** The keep-alive must not touch `lastTrafficAt`, `recordActivity`, `notifyStatus`, `wsCastStateActive`, or the idle timer. It is transport traffic, not user traffic.
+
+## 2. Exact hooks
+
+### 2.1 Android — 2 constants + ~14 lines, no timer, no flag
+
+`android/app/src/main/java/com/androidbridge/shared/Packet.kt` — add to the Mac→Android block (after `PICK_FILE_TO_MAC`, `:79`):
+
+```kotlin
+    const val LINK_PING = "link_ping"
+    const val LINK_PONG = "link_pong"
+```
+
+`Packet.Sink` is **not** modified. `BridgeService.route()` (`:646`) is **not** modified: routing on the main thread (`mainHandler.post { onPacket(json) }`, `ConnectionManager.kt:198`) would add 5–30 ms of main-thread jitter to every measurement on exactly the device that is also scanning DeX displays. The echo lives one layer down, where the auth gate already is.
+
+`android/app/src/main/java/com/androidbridge/service/ConnectionManager.kt` — in `handleMessage` (`:185`), immediately after the auth branch (`:191-194`) and **before** the `mainHandler.post`:
+
+```kotlin
+        // Step 1 — link keep-alive echo. Transport-level, pre-main-thread, never queued.
+        if (Packet.type(json) == Packet.LINK_PING) {
+            val now = System.currentTimeMillis()
+            if (now - lastPingAtMs < 50L) return          // rate-limit floor: a broken Mac cannot spin us
+            lastPingAtMs = now
+            keepAliveRx += 1
+            try {
+                conn.send(Packet.build(
+                    Packet.TYPE to Packet.LINK_PONG,
+                    "seq" to Packet.long(json, "seq"),
+                    "t" to Packet.long(json, "t"),
+                    "rx" to keepAliveRx,
+                ))
+            } catch (t: Throwable) {
+                Log.d(TAG, "keepalive echo dropped")
+            }
+            return
+        }
+```
+
+with, next to `private val authenticated` (`:67`):
+
+```kotlin
+    @Volatile private var keepAliveRx = 0L
+    @Volatile private var lastPingAtMs = 0L
+```
+
+and reset both in `handleClose` (near `:174`) so counters are per-connection:
+
+```kotlin
+        keepAliveRx = 0L
+        lastPingAtMs = 0L
+```
+
+Why here and not in `BridgeService`: the echo is inert unless a ping arrives, so it needs **no feature flag on Android** — with the Mac flag off, the phone's behaviour is byte-identical to today. It also cannot interfere with `updateExternalCastActive` (`:284`), `acquireExternalCastLocks` (`:322`), `CAST_STATE` (`:741`), `onLinkUp` (`:573`), `onLinkDown` (`:600`) or `onDestroy` (`:542`), because it never reaches them and holds no state that needs cleaning up. `onDestroy` already calls `connection.stop()`; a counter is not a resource.
+
+*If you prefer the `route()` hook for symmetry*, the alternative is a `Packet.LINK_PING -> connection.echoKeepAlive(json)` branch before `Packet.CAST_STATE` (`:741`) plus a `sendEphemeral` method on `Packet.Sink` that bypasses `pendingText`. It works; it is just measurably noisier. My recommendation is the transport-level version.
+
+### 2.2 macOS — one new file, four one-line touches
+
+**New file** `macos/AndroidBridgeMac/Connection/LinkKeepAlive.swift` (picked up automatically: `project.yml` includes all of `AndroidBridgeMac/`):
+
+```swift
+import Foundation
+
+/// Step 1 proof gate: 5 Hz round trip on the existing :8765 TLS lane while a
+/// WIRELESS cast is active. Sole owner of the only keep-alive timer in the system.
+@MainActor
+final class LinkKeepAlive {
+    static let shared = LinkKeepAlive()
+
+    private static let intervalSeconds: TimeInterval = 0.2   // 5 Hz; 0.1 = 10 Hz escalation
+    private static let failureLimit = 3
+    private static let reportEveryTicks = 5                  // 1 s
+
+    private var timer: Timer?
+    private var seq: UInt32 = 0
+    private var lastSentSeq: UInt32 = 0
+    private var awaitingPong = false
+    private var sent = 0, pongs = 0, misses = 0, stale = 0
+    private var consecutiveSendFailures = 0
+    private var rtts: [Double] = []
+    private var longestGapMs: Double = 0
+    private var lastPongAt: Date?
+    private var ticks = 0
+    private var stopReason = ""
+
+    private init() {}
+
+    // Entry point — called only from ConnectionManager.notifyAndSetCastActive.
+    func setCastActive(_ active: Bool, isWireless: Bool) {
+        guard active, isWireless, FeatureFlags.isEnabled(FeatureFlags.linkKeepAlive) else {
+            stop(reason: active ? (isWireless ? "flag_off" : "usb") : "cast_stopped")
+            return
+        }
+        start()
+    }
+
+    private func start() {
+        guard timer == nil else { return }
+        seq = 0; sent = 0; pongs = 0; misses = 0; stale = 0
+        awaitingPong = false; consecutiveSendFailures = 0
+        rtts.removeAll(keepingCapacity: true); longestGapMs = 0
+        lastPongAt = nil; ticks = 0
+        let t = Timer.scheduledTimer(withTimeInterval: Self.intervalSeconds, repeats: true) { _ in
+            Task { @MainActor in LinkKeepAlive.shared.tick() }   // no capture of self; singleton lookup
+        }
+        t.tolerance = 0.02
+        timer = t
+        NSLog("AndroidBridge/keepalive START interval_ms=%d", Int(Self.intervalSeconds * 1000))
+    }
+
+    private func stop(reason: String) {
+        let wasRunning = timer != nil
+        timer?.invalidate(); timer = nil
+        awaitingPong = false
+        stopReason = reason
+        guard wasRunning else { return }
+        NSLog("AndroidBridge/keepalive STOP reason=%@ sent=%d pongs=%d miss=%d stale=%d rtt_max=%.1f gap_max=%.0f",
+              reason, sent, pongs, misses, stale, rtts.max() ?? 0, longestGapMs)
+        rtts.removeAll(keepingCapacity: true)
+    }
+
+    private func tick() {
+        guard timer != nil else { return }
+        guard FeatureFlags.isEnabled(FeatureFlags.linkKeepAlive) else { stop(reason: "flag_off"); return }
+        guard case .connected = ConnectionManager.shared.state else { return }  // skip, do not tear down
+
+        if awaitingPong { misses += 1 }
+        seq &+= 1
+        lastSentSeq = seq
+        awaitingPong = true
+        let ok = ConnectionManager.shared.send(
+            type: .linkPing,
+            fields: ["seq": Int(seq), "t": Int(Date().timeIntervalSince1970 * 1000)]
+        )
+        if ok {
+            sent += 1
+            consecutiveSendFailures = 0
+        } else {
+            consecutiveSendFailures += 1
+            if consecutiveSendFailures >= Self.failureLimit {
+                stop(reason: "send_failed")
+                return
+            }
+        }
+
+        ticks += 1
+        if ticks % Self.reportEveryTicks == 0 { report() }
+    }
+
+    func notePong(_ json: [String: Any]) {
+        guard timer != nil else { return }
+        let s = UInt32(truncatingIfNeeded: Packet.int64(json, "seq"))
+        guard s == lastSentSeq, awaitingPong else { stale += 1; return }
+        let t = Packet.double(json, "t")
+        guard t > 0 else { return }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        let rtt = nowMs - t
+        if lastPongAt != nil { longestGapMs = max(longestGapMs, Date().timeIntervalSince(lastPongAt!) * 1000) }
+        lastPongAt = Date()
+        awaitingPong = false
+        pongs += 1
+        consecutiveSendFailures = 0
+        rtts.append(rtt)
+        if rtts.count > 600 { rtts.removeFirst(rtts.count - 600) }
+    }
+
+    private func report() {
+        guard !rtts.isEmpty else {
+            NSLog("AndroidBridge/keepalive sent=%d pongs=%d miss=%d stale=%d no_rtt", sent, pongs, misses, stale)
+            return
+        }
+        let sorted = rtts.sorted()
+        func pct(_ p: Double) -> Double { sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))] }
+        NSLog("AndroidBridge/keepalive sent=%d pongs=%d miss=%d stale=%d rtt_p50=%.1f p95=%.1f max=%.1f gap_max=%.0f",
+              sent, pongs, misses, stale, pct(0.5), pct(0.95), sorted.last ?? 0, longestGapMs)
+    }
+}
+```
+
+**`macos/AndroidBridgeMac/Shared/FeatureFlags.swift`** — one line next to the other keys:
+
+```swift
+    static let linkKeepAlive = "flag_link_keepalive"    // 1.0
+```
+
+**`macos/AndroidBridgeMac/Shared/PacketProtocol.swift`** — two cases:
+
+```swift
+    case linkPong = "link_pong"     // in the Android -> Mac group
+    ...
+    case linkPing = "link_ping"     // in the Mac -> Android group
+```
+
+**`macos/AndroidBridgeMac/Connection/ConnectionManager.swift`** — two touches:
+
+1. `route(_:)` (`:469`), inserted immediately before `default:` (`:532`) so `FeatureRouter` never sees it:
+
+```swift
+        case PacketType.linkPong.rawValue:
+            LinkKeepAlive.shared.notePong(json)
+            return
+```
+
+2. `notifyAndSetCastActive` (`:285`), one line **after** `setCastActive(active, isWireless: isWireless)`:
+
+```swift
+        LinkKeepAlive.shared.setCastActive(active, isWireless: isWireless)
+```
+
+`notifyAndSetCastActive` is the only place that knows both "a cast is running" and "it is wireless", and `ScreenMirrorWindow.applyIsolation(active:dexMode:isWireless:)` (`:1624`) is its only caller (`:1237`, `:1266`, `:1436`, `:1509`, `:1611`) — normal launch, adopted-process launch, user stop, crash teardown, and process-exit teardown **all** land here. That is why there is no hook in `ScreenMirrorWindow` itself: `applyIsolation` is already the single Mac-side choke point and needs zero edits.
+
+### 2.3 Lifecycle matrix (what the hooks above guarantee)
+
+| Event | Result |
+|---|---|
+| Wireless Mirror start, audio ON | `applyIsolation(true, dex:false, wireless:true)` → `START` |
+| Wireless DeX start (`--new-display`) | same call with `dex:true` → `START` |
+| Wireless + `-S` screen-off | same path → `START`; **no** `--keep-active`, **no** input injection, so the panel is never poked awake |
+| USB Mirror / USB DeX, flag on | `isWireless == false` → `STOP reason=usb`, never starts |
+| User stop / crash (<4 s) / adopted process exit | `applyIsolation(false, …)` → `STOP reason=cast_stopped` |
+| Mac app quit or kill | timer dies with the process; phone holds no timer, no state |
+| WS drop mid-cast | `state` leaves `.connected` → ticks skip, **timer kept**, resumes on reconnect (no replay: nothing is queued) |
+| Reconnect after drop | counters reset only on an explicit start; `stale` absorbs any out-of-order echo |
+| Phone reboot / app killed | 3 consecutive send failures → `STOP reason=send_failed`, one log line, no popup |
+| Flag flipped off mid-cast | next tick stops and logs `flag_off` |
+
+## 3. Live test and pass/fail gate (M1 Mac + S24, audio ON, Webcam OFF)
+
+New harness: `tools/link_keepalive.command` — double-clickable, no sudo, no prompts, `set -u`, reuses the `lag_doctor.command` skeleton (`find_repo_root`, PATH preamble, `sanitize_text`, redirect + `EXIT` trap). It never calls `adb kill-server`, never writes outside `reports/` and `defaults`.
+
+What it does per run: read the current flag value and restore it in the trap → set the arm → tell you to start the cast from the menu bar and wait for `pgrep -x scrcpy` → for `--duration` seconds sample `ping -i 0.02` against the hotspot gateway *and* stream unified-log keep-alive lines → parse → write `reports/link_keepalive_<ts>.md` (sanitized: no IPs, MACs, SSIDs, serials) → print the gate table.
+
+```
+./tools/link_keepalive.command --arm off --duration 180 --mode mirror
+./tools/link_keepalive.command --arm on  --duration 180 --mode mirror
+./tools/link_keepalive.command --arm on  --duration 180 --mode mirror --screen-off
+./tools/link_keepalive.command --arm on  --duration 120 --mode dex
+./tools/link_keepalive.command --arm on  --duration 60  --mode usb
+./tools/link_keepalive.command --arm on  --duration 180 --mode mirror --cycles 5
+```
+
+Arm = `defaults write com.androidbridge.mac flag_link_keepalive -bool <on|off>`; the APK is unchanged between arms (the Android echo is inert without pings), so the only variable is the Mac flag.
+
+**Definitions**
+- *Stall episode* = any keep-alive RTT > 500 ms, **or** ≥ 3 consecutive missed pongs (≥ 600 ms with no completed round trip), **or** in Arm A / the USB control, any gateway ping RTT > 500 ms.
+- *Gap* = longest interval between two consecutive completed round trips.
+- *Loss* = `miss / sent` (Mac→phone loss is `seq − rx` from the last pong).
+
+**Gate**
+
+| # | Check | Pass |
+|---|---|---|
+| G1 | Arm OFF reproduces the fault: ≥ 1 stall episode, at least once in 2 runs of 180 s | required, else **INCONCLUSIVE** — stop and tell me, do not proceed |
+| G2 | Arm ON, Mirror, audio ON: stall episodes | **0** |
+| G3 | Arm ON: longest gap / RTT p50 / p95 / max | ≤ 260 ms / ≤ 10 ms / ≤ 30 ms / ≤ 120 ms |
+| G4 | Arm ON: loss | ≤ 1 per 900 pings (0.11 %) |
+| G5 | Arm ON `--screen-off`: log shows `-S` in `args=` **and** no `--keep-active`; G2+G3 hold | pass |
+| G6 | Arm ON DeX 120 s | G2+G3 hold |
+| G7 | USB control, flag on, 60 s | zero `link_ping` sent, zero `AndroidBridge/keepalive` lines |
+| G8 | 5 × start/stop | each stop logs `STOP` within 1.5 s; no residual `scrcpy`; `adb shell ss -tn \| grep :8765` ≤ 1 established; Mac idle CPU < 1 % |
+| G9 | Battery, `adb shell dumpsys battery` level delta over 180 s | Arm ON ≤ 1 % |
+| G10 | `tools/bridge_doctor.sh --offline` | exit 0 |
+| G11 | `dumpsys power` during Arm ON | the existing BridgeService wake + `WIFI_MODE_FULL_LOW_LATENCY` lock still held (keep-alive must not replace them) |
+
+G1 failing is a legitimate outcome: it means the 5 Hz round trip alone does not reproduce or fix M1, and Step 2 changes shape. Nothing gets merged before the numbers exist.
+
+**Rollback:** `defaults delete com.androidbridge.mac flag_link_keepalive` (the script restores the prior value on exit anyway). With the flag off the Mac sends nothing and the Android echo is unreachable, so behaviour is byte-identical to `b5dea94` plus two inert constants.
+
+## 4. What I need back before writing Step 2
+
+1. The two Arm OFF runs (stall episode count + the ping series shape).
+2. The three Arm ON runs (Mirror, `-S`, DeX): gaps, RTT p50/p95/max, loss, plus the raw `AndroidBridge/keepalive` START/REPORT/STOP lines.
+3. G6–G9 results, and whether the phone ever logged `keepalive echo dropped`.
+4. One sentence on how it *felt* — the numbers decide the mechanism, the feel decides whether 5 Hz is enough.
+
+If Arm ON is clean, Step 2 is about making that residency permanent and cheap (lock ownership + scrcpy orchestration) rather than about the keep-alive. If Arm ON is clean but only at 10 Hz, we say so and Step 2 inherits a 10 Hz constant. If Arm ON still freezes, M1 is wrong — and we go to M3 (35 ms SDL cushion) with the evidence in hand.
