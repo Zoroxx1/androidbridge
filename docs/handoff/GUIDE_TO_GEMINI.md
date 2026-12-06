@@ -880,3 +880,204 @@ If the winning column is `L` (audio content), action 1 is not the answer and I w
 5. **Distinguish link death from stall:** a row with `exit=2` / `Device disconnected` is marked **LINKLOSS**, not counted as stalls. `G2` and `A3` get re-tagged under this rule.
 
 What I need back: eight rows in the §2 format (`stalls`, `max`, `p50/p95`, `print-fps` min, temps at t0/t90/t180, `en0` in-min, `swlan0` rx/tx, `exit` + last stderr, `Standby:` at t30), the column of §3, and then the single hot `-S` confirm run for the winner. Nothing else.
+
+---
+
+# STEP 4 — decouple wireless audio from scrcpy. Two builds, and the first one ships the fix by itself
+
+Base: `b5dea94`. Step 3 (`fb1b88a`) is measured. **Answer to your question, first line: yes, decouple — and there is no better non-camera mechanism in `CameraStreamHandler`. But do not make the freeze fix depend on the audio feature.** Two builds, and 4A alone is the permanent fix.
+
+## 0. What Step 3 actually established
+
+Nine runs, one column: **`L I H J M` all froze.** So the actor is not `--keep-active`, not heartbeat density (5 Hz and 50 Hz both fail), not profile/airtime shaping, not muted playback, and not any combination. `H 1` is the only arm that ever ran semi-clean (2 stalls, 7 timeouts, `gap_max=261`, throughput 231/s) and `H 2` destroyed that same arm (9 stalls, 4399 misses) — so H is noise, not signal. Nothing in the scrcpy flag surface is left.
+
+The only 100 %-clean, repeatable configuration we have across four separate sessions is **`--no-audio`** (`B 1–B 4`: 0 freezes, `SKIN 42 °C`). That is not a workaround we are choosing; it is the one thing nine runs of elimination point at, and it also happens to run 10 °C cooler.
+
+One warning from your own data before I design anything: the live-session AF snapshot showed `Standby: yes / 0 active tracks`. If that means the phone had **no** `AudioRecord` running during the clean sample, then we have never actually seen a clean wireless cast *with* a phone-side capture thread — and that is exactly what my 4B plan asks the phone to do. I am designing for that risk explicitly (§4) instead of assuming the live sample proves app-lane capture is safe.
+
+## 1. Decision
+
+**Wireless Mirror and wireless DeX stop asking scrcpy for audio, permanently.** `--no-audio` on every wireless launch, both `-S` and not, both Mirror and DeX. USB keeps scrcpy audio exactly as today (`--no-audio` absent, zero behaviour change).
+
+**Audio becomes an optional feature on the lane we already own**, and it is a *separate* build with its own gate. If it works, wireless audio comes back with ~40 ms extra latency. If it does not, 4A has already shipped and wireless casts are simply silent — which is a working product, not a regression we have to apologise for.
+
+**Why the app lane and not something else.** `ScreenMirrorHandler.startSystemAudioCapture()` (line 313) already implements exactly this: `AudioPlaybackCaptureConfiguration` from the `MediaProjection`, 44.1 kHz stereo PCM16, 4096-byte chunks tagged `AUD0`, `sink.sendBinary`. It is **dead code on the current architecture** — it lives inside the legacy WS-mirror path that scrcpy replaced, and the Mac's counterpart is a stub (`ScreenMirrorWindow.receiveAudio`, line 1458, empty body). The Mac side already routes `AUD0` frames (`FeatureRouter.activate`, line 57) into that stub. So this is reviving and rewiring an existing, product-shaped pipeline on the existing TLS lane — not inventing a media transport, and no camera anywhere near it.
+
+**What `CameraStreamHandler` offers instead: nothing better.** Its only reusable mechanism for audio is `AudioRecord(MIC)` + raw PCM + `WCA0` (line 709), which is the same shape as what we are building, only with the mic instead of playback capture. Everything else in that file is Camera2, torch, zoom and a `WakeLock` — the camera is out of bounds and the wake lock is already held by `BridgeService`. There is no third mechanism worth building.
+
+**Constraint check, stated plainly:** no camera, no `--video-codec-options`, no thermal override, no new cleartext socket, no new dependency, no `kill-server`, server cmdline stays under 208 B (note: `--no-audio` *adds* `audio=false` ≈ 13 B — §3.4 verifies the budget per profile). It does move audio off scrcpy, which you proposed; I am flagging it as a scope decision so it is on the record.
+
+## 2. Build 4A — wireless casts go silent and stop freezing
+
+Mac only. No Android rebuild. This is the whole fix.
+
+**`ScreenMirrorWindow.swift`, `buildArguments` (audio block, ~line 594).** Replace:
+
+```swift
+        if !audioForwarding {
+            args.append("--no-audio")
+        }
+```
+
+with:
+
+```swift
+        // Wireless audio never rides the scrcpy tunnel: a phone-side capture thread on this
+        // link is the measured cause of the swlan0 return-path freeze (Steps 1-3). USB is unchanged.
+        let scrcpyAudio = audioForwarding && !transport.isWireless
+        if !scrcpyAudio {
+            args.append("--no-audio")
+        }
+```
+
+That single constant is the entire behaviour change for 4A. `transport.isWireless` is already resolved at the top of the function and is what every other branch keys on.
+
+**Consequences to handle, all one-liners:**
+
+- The existing `audioBufferMs` / `audioOutputBufferMs` appends (~line 709) must be gated on the same `scrcpyAudio`, otherwise they are client-only no-ops on a stream with no audio (harmless, but they would lie in the log).
+- `applyIsolation` (line 1624) is untouched in 4A.
+- `BridgeSettingsStore.mirrorAudioForwarding` (line 74) keeps its meaning for USB; the settings row (`BridgeSettingsView`, line 290) gets a subtitle: *"Wireless: audio is off until the new audio path is enabled (Build 4B)."* — no toggle change, no new UI.
+- `lastDiagnosticsSummary` already prints `cmdline NNNB`; the log line from `spawnScrcpy` will show `--no-audio` in the argv. That is the artifact the gate reads.
+
+**DeX:** included by construction (`transport.isWireless` covers both), which is right — DeX audio was the same capture path and would have frozen identically.
+
+### 4A gate (must pass before 4B is built)
+
+Six checks, one session, no matrix:
+
+| # | Run | Pass |
+|---|---|---|
+| 4A-1 | Wireless Mirror, 180 s, audio forwarding **ON** in settings, A/V stimulus | argv contains `--no-audio`; **0 stalls**, ≤ 0.2 % loss, `p95 ≤ 25 ms`, `print-fps` never 0, `exit=0` |
+| 4A-2 | Wireless Mirror `-S`, 180 s | same as 4A-1 |
+| 4A-3 | Wireless DeX, 120 s | same as 4A-1 |
+| 4A-4 | **USB** Mirror and DeX, audio forwarding ON | argv has **no** `--no-audio`, audio audible on Mac, no regression |
+| 4A-5 | 5 × wireless start/stop | STOP in ≤1.5 s, 0 orphan `scrcpy`, ≤1 established `:8765`, idle CPU <1 % |
+| 4A-6 | `tools/bridge_doctor.sh --offline` + `cmdline` bytes printed for every profile | exit 0; **every** profile < 208 B with `--no-audio` present (if one profile overflows, report which — do not let the trimmer silently drop `--max-fps`) |
+
+If 4A-1 is clean, **the freeze is fixed and shippable.** Everything after this is a feature.
+
+## 3. Build 4B — wireless audio on `AndroidBridge`'s own lane, flag-gated
+
+Default **off**. `flag_cast_audio_uplink`, one key in both flag registries. Nothing in 4A depends on it.
+
+### 3.1 Android — `CastAudioUplink.kt` (new, `com.androidbridge.service`), owned by `BridgeService`
+
+Revive the capture from `ScreenMirrorHandler` but give it a proper owner that knows about casts:
+
+```kotlin
+class CastAudioUplink(
+    private val context: Context,
+    private val sink: Packet.Sink,
+    private val scope: CoroutineScope,
+) {
+    private var record: AudioRecord? = null
+    private var job: Job? = null
+    private var projection: MediaProjection? = null
+    @Volatile private var running = false
+
+    fun start(): Boolean {
+        if (running) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return false
+        val token = BridgePrefs.projectionToken(context)
+            ?: run { sink.sendPacket(Packet.build(Packet.TYPE to Packet.CAST_AUDIO_STATUS,
+                        "state" to "unavailable", "reason" to "no_projection")); return false }
+        val mp = (context.getSystemService(MediaProjectionManager::class.java))
+            .getMediaProjection(token.first, token.second) ?: return false
+        mp.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() { stop("projection_revoked") }
+        }, Handler(Looper.getMainLooper()))
+        // 44.1 kHz stereo PCM16, playback capture only (media/game/unknown usages).
+        ... // identical Builder code to ScreenMirrorHandler.startSystemAudioCapture()
+        record.startRecording(); running = true
+        sink.sendPacket(Packet.build(Packet.TYPE to Packet.AUDIO_CONFIG,
+            "sampleRate" to SAMPLE_RATE, "channels" to CHANNELS))
+        job = scope.launch { readerLoop() }
+        Log.i(TAG, "cast audio uplink started ${SAMPLE_RATE}Hz stereo")
+        return true
+    }
+
+    private fun readerLoop() { /* read BLOCK_BYTES, tag "AUD0", sink.sendEphemeral(tagged) */ }
+
+    fun stop(reason: String) { /* cancel, stop(), release(), mp.stop(), projection = null */ }
+}
+```
+
+**Three non-negotiables in the implementation:**
+
+1. **`AUD0` frames must never enter the offline queue.** `ConnectionManager.sendBinary` (`:366`) appends to `pendingBinary` (256 frames) when the link drops — 256 × 8 KB = 2 MB of stale audio replayed on reconnect. Add to `Packet.Sink`:
+   ```kotlin
+   fun sendEphemeral(data: ByteArray)   // drop when offline; never queued, never counted as activity
+   ```
+   implemented in `ConnectionManager` as the direct-send branch only. Audio uses this; everything else keeps `sendBinary`.
+2. **Not counted as activity.** No `recordActivity`, no `lastTrafficAt`, no `wsCastStateActive`, no `notifyStatus`. Same rule as the Step 1 heartbeat — otherwise the idle timer and the cast-state reconciler start seeing phantom traffic.
+3. **Block size 8192 B (~46 ms), not 4096.** Fewer, larger writes: ~22 sends/s instead of 43, with the same bitrate. Padding wakeups is exactly the shape of traffic that Step 3 showed the radio does not like, so keep the count low.
+
+Wiring, all in existing hooks — no new lifecycle:
+
+| Where | Line | Call |
+|---|---|---|
+| `BridgeService.route()`, new `Packet.CAST_AUDIO_START` case | ~741 (next to `CAST_STATE`) | `if (feature(Feature.SCREEN_MIRROR)) castAudio.start()` |
+| `Packet.CAST_AUDIO_STOP` | same `when` | `castAudio.stop("mac_stop")` |
+| `updateExternalCastActive(false, …)` | 284 | `castAudio.stop("cast_end")` |
+| `onLinkDown()` | 600 | `castAudio.stop("link_down")` |
+| `onDestroy()` | 542 | `castAudio.stop("destroy")` |
+
+Constructed in the same block as the other handlers (~line 471) with `sink = connection`. New packet constants in `Packet.kt`: `CAST_AUDIO_START = "cast_audio_start"`, `CAST_AUDIO_STOP = "cast_audio_stop"`, `CAST_AUDIO_STATUS = "cast_audio_status"`. **Do not reuse `AUDIO_START`/`AUDIO_STOP`** — those are routed to `CallHandler` (call audio) and reusing them would cross-wire the two.
+
+### 3.2 macOS — `MirrorAudioPlayer.swift` (new) + four touches
+
+`AVAudioEngine` + `AVAudioPlayerNode`, `pcmFormatInt16`, 44.1 kHz stereo — the same shape as `WebcamReceiver.startAudioPlayback` (line 541), which is proven on this Mac:
+
+- **Ring buffer** of `Data`, target depth **40 ms**, hard cap **200 ms** (drop oldest beyond that), schedule in 20 ms units.
+- **Underrun:** no data for 150 ms → flush + re-prime, count it. (scrcpy's own path used a 35 ms target with a 15 ms output buffer; ours is client-side only, so we own the whole cushion.)
+- **Stats** exposed for the gate: `underruns`, `overruns`, `droppedMs`, `maxDepthMs`, `frames`.
+
+Touches:
+
+1. `PacketProtocol.swift`: `case castAudioStart = "cast_audio_start"`, `castAudioStop`, `castAudioStatus`.
+2. `FeatureRouter.activate()` (line ~57): route `AUD0` binary frames to `MirrorAudioPlayer.shared.receive(...)` **before** the `isStreaming` guard, so audio does not depend on window state.
+3. `FeatureRouter.route()`: `castAudioStatus` → log reason once, no alert (no-popup rule).
+4. `ScreenMirrorWindow.applyIsolation` (1624): after the existing call, `MirrorAudioLink.shared.setCastActive(active, isWireless: isWireless, audioRequested: BridgeSettingsStore.shared.mirrorAudioForwarding)`, which sends `cast_audio_start` when `active && isWireless && audioRequested && FeatureFlags.isEnabled(.castAudioUplink)`, and `cast_audio_stop` otherwise. Same single choke point as everything else — launch, adopt, stop, crash, exit.
+5. `buildArguments`: keep `--no-audio`; 4B does not change the argv at all. The flag only decides whether we *also* ask the phone for audio.
+
+### 3.3 The projection-grant cost — read this before approving 4B
+
+Playback capture needs a live `MediaProjection`. Today wireless audio is free because scrcpy runs as shell UID and captures `REMOTE_SUBMIX` without any consent. On the app lane the phone must hold a projection token, which on Android 14/15 means a **system consent dialog per session** (`BridgePrefs.storeProjectionToken` caches it, but the token can be invalidated by the OS between sessions — we treat `getMediaProjection == null` as `no_projection` and fall back to silence).
+
+So 4B trades "no dialog" for "one system dialog the first time you enable wireless audio". That is a real UX regression and it must be a conscious choice, not a surprise discovered in testing. It is not an error popup (it is a system permission sheet triggered by an explicit settings toggle), so it does not violate the no-blocking-popup rule — but it is a behaviour change worth your sign-off.
+
+Second honest difference: playback capture **does not mute the phone** (unlike `REMOTE_SUBMIX`, which today silences on-device playback). With 4B, media keeps playing on the phone *and* streams to the Mac. If you want the old muting behaviour, that is a separate decision and I would not bundle it.
+
+### 3.4 4B gate — two runs, not a matrix
+
+| # | Run | Reading | Action |
+|---|---|---|---|
+| 4B-1 | Wireless Mirror, 180 s, `--no-audio`, uplink flag **ON** | 0 stalls, ≤0.2 % loss, `p95 ≤ 25 ms`, `exit=0`, `MirrorAudioPlayer` underruns ≤ 2/min | **Ship.** Wireless has audio again, still cool, still no camera. |
+| 4B-2 | same, 60 s, with a *known* freeze-prone condition (hot phone, ≥55 °C) | must stay clean | Ship only if clean; if not, flag stays off by default and 4A is what users get. |
+| 4B-3 | flag ON, **USB** cast | zero `cast_audio_start` sent, zero `AUD0` frames, scrcpy audio untouched | required |
+| 4B-4 | 5 × start/stop with flag ON | `stop` in ≤1 s, 0 orphan, `AudioRecord` released (`dumpsys media.audio_flinger` shows no input track after stop), ≤1 established `:8765` | required |
+
+If 4B-1 freezes, the answer is settled and I will not iterate on chunk sizes or sample rates: **a phone-side capture thread on this link is the poison, regardless of who owns the socket.** Then wireless casts stay silent by design, USB keeps audio, and the doc records it as a platform limit. That is a legitimate outcome and better than a workaround that fails at 55 °C.
+
+## 4. Risk table (what would make me wrong)
+
+| Risk | Probability | Mitigation / detection |
+|---|---|---|
+| App-lane `AudioRecord` freezes exactly like scrcpy's | **moderate-high** — the live sample may have had no active capture thread at all | 4B gate isolates it with one run; 4A already shipped the fix, so the failure costs a feature, not the product |
+| `MediaProjection` token invalid on Android 15 → silent casts | moderate | `cast_audio_status: unavailable/no_projection` logged once, no popup, 4A behaviour preserved |
+| `AUD0` frames get queued on link drop and replay | low | `sendEphemeral` in 4A's build; assert queue length stays 0 in 4B-4 |
+| `--no-audio` pushes a profile past 208 B | low | 4A-6 prints the byte count per profile; the trimmer must never eat `--max-fps` |
+| DeX users notice silent audio | certain | that is the intended 4A state; subtitle in settings says so |
+
+## 5. Rollback
+
+4A is one constant in one function — revert `scrcpyAudio` and wireless audio returns (and so do the freezes). 4B is one flag, default off, plus additive files; `defaults delete com.androidbridge.mac flag_cast_audio_uplink` returns the product to 4A. Neither touches the do-not-break list, the ADB daemon, the `:7789` agent, the drag paths or the 208 B budget beyond the verified 13 B.
+
+## 6. What I need back
+
+1. 4A: the six gate rows, with the printed argv and `cmdline NNNB` for each profile.
+2. 4A verdict — if 4A-1 is clean, say so explicitly, because that is the fix shipping.
+3. Then, and only then, 4B-1 and 4B-2 with `MirrorAudioPlayer` stats and the `cast_audio_status` line.
+
+No further matrices. If 4A-1 is not clean, stop and send me the row — that would mean `--no-audio` stopped being sufficient, and the entire diagnosis needs one more look before anything is built.
