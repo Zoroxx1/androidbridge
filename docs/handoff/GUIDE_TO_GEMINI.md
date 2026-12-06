@@ -670,3 +670,120 @@ What I need back, nothing else:
 3. `E` results — if `E` is *not* smooth, the prior "Webcam ON fixes it" evidence is stale and we stop and re-derive.
 
 No fix gets written until §4 names one mechanism. If the answer is the second row (camera path), I will come back with the constraint question first, because "keep the camera on" is explicitly out of bounds and any replacement has to earn its way past that.
+
+---
+
+# STEP 2B — second-client envelope, and the one audio path that is actually different
+
+Base: `b5dea94`. Step 2A (`0e574fe`) is measured. **Arm F is not needed** — and the prior "Webcam ON = smooth" premise is dead in the form we held it, so nothing may be built on it.
+
+## 0. Re-derivation from the ten rows
+
+Two things the matrix settles outright, and they are the useful part:
+
+**Killed: bandwidth / traffic volume.** Arm A froze at `369–506/s` Mac-in while Arm B ran clean at `634–742/s`. The arm that pushed *more* downlink was the arm that survived. So this is not congestion, not bitrate, not the `:8765` lane, not TLS, and not QoS. Volume is anti-correlated with the fault.
+
+**Killed: the video path.** A, B, C, D, E all use the same encoder, the same `--max-fps=60 --video-bit-rate=8M`, the same 208 B command line. B freezes zero times on it. Nothing about display capture or H.264 is implicated.
+
+**Killed too: temperature as the primary variable.** Your own rows are non-monotonic on `WIFI:` at the stall:
+
+| WIFI at stall | Result |
+|---|---|
+| 43.3 °C (B R1) | smooth |
+| 46.3 °C (C R1) | froze |
+| 46.4 °C (A R2) | froze |
+| 47.8 °C (B R2) | smooth |
+| 50.5–50.7 °C (E, `AC=false`) | smooth |
+| 50.9 °C (D R1) | froze |
+| 54.9–56.6 °C (E, `AC=true`) | froze |
+
+B survives at 47.8 °C while C dies at 46.3 °C; E survives at 50.7 °C unplugged and dies at 54.9 °C plugged. So heat modulates the fault but does not cause it, and it is not a threshold we can read off one number.
+
+**What actually separates the rows.** Exactly one arm never froze: **B, the only arm with a single media client on the phone** (one video encoder, nothing else). Every freezing arm has **two** concurrent clients:
+
+| Arm | Clients on the phone |
+|---|---|
+| B (0 freezes, 2/2) | display encoder |
+| A (froze 2/2) | display encoder + `REMOTE_SUBMIX` audio capture |
+| C (froze 2/2) | display encoder + `MIC` audio capture |
+| D (froze 2/2, AC) | display encoder + camera pipeline |
+| E (smooth when cool/unplugged, froze when hot/plugged) | display encoder + camera + mic |
+
+And the E pair is the dose-response that names the shape: **two clients are survivable with headroom (cool, unplugged) and fatal without it (warm, charging)**. That is a residency/priority story — the phone stops servicing the return path when a second hardware client plus the charger is competing for the same power budget — not a story about any one subsystem being broken.
+
+So the honest ranking now:
+
+- **R1 (leading):** the freeze needs *a second concurrent media client* (audio capture **or** camera) **plus** reduced power headroom (charging, warmth). Neither alone is sufficient in every row.
+- **R2 (still live):** the *audio capture* path specifically. A and C froze 4/4 with two different sources, B froze 0/2 without audio, at overlapping temperatures. Audio is the only difference between B and C.
+- **R3 (weakened):** camera pipeline specifically — D froze, but E was smooth with a camera when cool, so a camera is not sufficient on its own.
+- **R4 (new, untested):** the specific *AudioFlinger route*. `--audio-source=output` creates a **`REMOTE_SUBMIX` virtual device and disables on-device playback**; `--audio-source=playback` (Android 13+, S24 qualifies) captures the playback path **without** the submix device and leaves device playback running. Different AudioFlinger graph, same user-visible result. Nobody has tested that distinction.
+
+R4 is the reason this step exists: it is the only untested variable that sits *inside* the audio requirement rather than next to it, and if it separates cleanly it hands Step 3 a real remedy instead of a workaround.
+
+## 1. Step 2B — one question, eight runs
+
+> With the two clients held constant (display encoder + audio capture) and the power headroom held constant (charging, cool start), does the fault follow the **audio route** — `REMOTE_SUBMIX` vs `playback` — or does it follow **any second client**?
+
+**Pinned for every run:** `AC=true` (verified `dumpsys battery` immediately before), start temperature `WIFI ≤ 44 °C` enforced by the script (it reads `dumpsys thermalservice` and *refuses to start* until the phone is cool), 180 s, `--max-fps=60 --video-bit-rate=8M`, `--no-video-buffer`, no `--video-codec-options`, `--keep-active` **omitted**, `flag_link_keepalive=false`, Webcam feature off, same Chrome stimulus, `-S` not used.
+
+| Arm | scrcpy | Question it answers |
+|---|---|---|
+| **B′** | `--video-source=display --no-audio` | control: cool + charging + one client is still clean? |
+| **A′** | `--video-source=display --audio-source=output` | control: cool + charging + submix audio still freezes? |
+| **G** | `--video-source=display --audio-source=playback` | **the discriminator** — same audio requirement, different AudioFlinger route |
+| **D′** | `--video-source=camera --no-audio` | does camera-alone freeze *when cool*? resolves the D-vs-E contradiction |
+
+Order, two passes, **interleaved** so thermal drift cancels: `B′ A′ G D′` then `D′ G A′ B′`. Eight runs, one script invocation:
+
+```
+./tools/link_matrix.command --arm B --run 3 --pin-ac --cool-start
+./tools/link_matrix.command --arm A --run 3 --pin-ac --cool-start
+./tools/link_matrix.command --arm G --run 1 --pin-ac --cool-start
+./tools/link_matrix.command --arm D --run 3 --pin-ac --cool-start
+# then reverse order, --run 4 / --run 2
+```
+
+New arm `G` in the harness, plus three flags: `--pin-ac` (abort if `AC powered` is false at t=0), `--cool-start` (block until `WIFI ≤ 44 °C`, max 12 min wait, then start), and `--abort-if-wifi` (default 60 °C, so a hot run is marked void instead of silently interpreted).
+
+**Arm G validity check, mandatory.** `--audio-source=playback` can capture silence (apps may opt out) — a silent arm that "doesn't freeze" proves nothing about audio. At t=30 s the script must record, from the phone:
+
+- `dumpsys media.audio_flinger | grep -A4 "Input thread"` → must show an **active capture client with non-zero frames**;
+- a `scrcpy` stderr/stdout line containing `audio` (encoder started, no `Audio capture failed`);
+
+If either is missing, **G is void**, not "smooth". I would rather lose a run than collect a false negative.
+
+## 2. Instruments (same five, two additions)
+
+Unchanged: 50 Hz gateway ICMP, `--print-fps`, thermalservice + `dumpsys wifi` at 5 s (1 s inside stall windows), both-ends packet deltas (`netstat -w 1` on a PTY, and phone `/proc/net/dev`), banded logcat. The two `-1` rows from Step 2A must disappear — the 5 s poll has to be replaced by the 1 s PTY sampler in *all* arms, and the sampler must timestamp-align to the stall, not to its own cadence.
+
+Added, because Step 2A left two holes:
+
+1. **scrcpy exit code + last stderr line** in every report row. `C R2` and `E R1` ended early on PTY EOF and we do not know why — if the server dies during the worst stall, that is a different fault from a link stall, and we cannot keep treating both as "stall".
+2. **`dumpsys thermalservice` full status line at t=0, t=90, t=180** (not just at stall). We need to know whether `SKIN mStatus` transitions during a run, not only that it was high when we looked.
+
+## 3. Decision table
+
+| B′ | A′ | G | D′ | Reading | Step 3 direction |
+|---|---|---|---|---|---|
+| clean | freeze | **clean** | clean | **The `REMOTE_SUBMIX` route is the actor.** Audio capture per se is fine; the virtual submix device (which also kills on-device playback) is what destabilises the return path. | Step 3: move audio to `playback` capture with `--audio-dup`, keep device audio alive. Real remedy, no camera, no flags-as-fix — it is a different capture mechanism, verified by the same gate. |
+| clean | freeze | freeze | clean | Audio capture is the actor **regardless of route**. | Step 3: audio rate/codec shape and AudioFlinger priority; the fix has to reduce audio-capture residency, not move it. |
+| clean | freeze | freeze | **freeze** | Any second client does it; the audio route is irrelevant. | Step 3: power-headroom work (charger-aware policy), not a client workaround. |
+| clean | **clean** | clean | clean | Non-reproducible at cool+charging → the fault needs more load than any single pair. | Step 3: reproduce at the real condition (clipboard/SMS/notif activity alongside), then fix. |
+| B′ freezes | — | — | — | Harness or environment broken; **void**, nothing downstream is trustworthy. | Re-run Step 2A arm B until clean. |
+
+Two honest outcomes to write down now, so we do not argue with them later:
+
+- If G is clean, I will *not* call it the fix. It gets one more run (`G` ×2 more, plus `A′` interleaved) and then Step 3 comes with the 5-minute gate attached, because "audio source changed" is exactly the kind of thing that looks like a fix and is a coincidence.
+- If nothing separates, the answer is R1 and Step 3 is about power headroom — at which point the constraint question comes *first* (what may we change about charging/thermal policy on a phone we do not own), because "override thermal safeguards" is out of bounds.
+
+## 4. Gate, and what I need back
+
+Not a pass/fail step — it produces a row of §3. Void if: any run not `AC=true` at t=0, start temp > 44 °C, G's audio-validity check missing, fewer than two runs per arm, or any report row lacking exit code / the five instruments.
+
+Back to me, per run, one line: arm, run, `stalls`, `max`, `p50/p95`, `print-fps` min, `WIFI:`/`AP:`/`SKIN mStatus` at t0/t90/t180, `en0` in-min, `swlan0` rx/tx in the stall window, `scrcpy` exit code + last stderr, and (G only) the audio-flinger frame count.
+
+Then which column of §3 it is. Nothing gets built until that column is filled.
+
+## 5. Standing note on the Step 2A reports
+
+`C R2` and `E R1` are kept in `reports/` but are marked **partial** — 125 s and ~75 s of a 180 s target, one of them with a `4× 0 fps → 77 fps` tail that is not a normal steady-state pattern. They corroborate, they do not count toward the 2/2 tally. `D R1`'s charger renegotiation at `AC=false→true` is noted and does not disqualify it (the stall window is after the transition).
