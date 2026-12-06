@@ -787,3 +787,96 @@ Then which column of §3 it is. Nothing gets built until that column is filled.
 ## 5. Standing note on the Step 2A reports
 
 `C R2` and `E R1` are kept in `reports/` but are marked **partial** — 125 s and ~75 s of a 180 s target, one of them with a `4× 0 fps → 77 fps` tail that is not a normal steady-state pattern. They corroborate, they do not count toward the 2/2 tally. `D R1`'s charger renegotiation at `AC=false→true` is noted and does not disqualify it (the stall window is after the transition).
+
+---
+
+# STEP 3 — the live session is our only clean sample; it differs in four measurable ways
+
+Base: `b5dea94`. Step 2B (`55fb778`) is measured. **No app code, no flags-as-fix, no camera, no thermal override** — this step is still diagnosis, but it is now anchored on a *known-good real-world sample* instead of an artificial arm, which changes the method.
+
+## 0. What Step 2B settled, and one correction
+
+- **R4 (`playback` route) is dead.** Your `audio_flinger` dumps show `AUDIO_SOURCE_REMOTE_SUBMIX` for arm G too. On this scrcpy build, `--audio-source=playback` does not build a different capture graph — the route is not a variable and never was. The `--audio-dup` idea in my §3 is withdrawn.
+- **G2 is not a second data point for "audio capture".** It lost the SoftAP at t≈155 s (`exit=2`, `Device disconnected`, `swlan0` off Ch 149). That is a different failure (link death, not a stall) and it is why its timeout count is 553 vs A3/A4's 139/220. Keep it out of the tally.
+- **Real 2B result, as I read it:** `B` 4/4 clean, `D` 2/2 clean at cool start, `A` 3/3 frozen. Audio capture present ⇒ freeze; absent ⇒ clean, at overlapping temperatures. Camera alone does not reproduce it when cool.
+
+## 1. The sharper comparison nobody has made yet
+
+Step 1's Arm ON and your live session are the **same app, same profile, same audio ON, same `WIFI_MODE_FULL_LOW_LATENCY` lock held, same `:8765` lane**:
+
+| | Step 1 Arm ON | Live Screencast + Webcam |
+|---|---|---|
+| audio capture | submix, **audio playing** (Chrome A/V) | submix, **`Standby: yes`, 0 active tracks** |
+| `WIFI_MODE_FULL_LOW_LATENCY` | held (`wifi=3`) | held (`1 acquired`) |
+| profile | `-b 4M -m 1600`, `--keep-active` likely (args not recorded — see §5) | `-b 4M -m 1600 --max-fps=60 --keep-active --audio-buffer=35 --audio-output-buffer=15` |
+| phone→Mac traffic | 5 Hz pings only | camera H.264 + **continuous 44.1 kHz stereo PCM** (~1.4 Mbit/s) |
+| camera | closed | open (Device 0) |
+| result | **froze, 4× 5–6 s** | **clean, 1 timeout / 2662 (0.04 %)** |
+| `WIFI:` temp | ~46–49 °C | **64.8 °C** |
+
+Three of the four deltas are already eliminated:
+
+- **Low-latency lock** — held in *both*, so it cannot be the difference. Confirmed again by Step 1.
+- **Thermal load** — the clean sample was 15 °C hotter. Heat is a modulator at most, never the cause.
+- **Profile / bitrate / buffers** — the live args are within a hair of what Step 1 was already running; `--audio-buffer` 35 vs 50 does not change the capture graph.
+
+That leaves exactly two plausible deltas, and one of them is new:
+
+**D1 — audio *content*, not the audio client.** Every clean sample we have had AudioFlinger idle (`B`, `D` cool, live `Standby: yes`); every frozen sample had audio actually flowing through the capture path (`A`, `C`, `G`, `E` hot, Step 1). The client is the same object in both cases; only the DSP engagement differs. This is a different hypothesis from "audio capture is the actor" and it has never been tested.
+
+**D2 — sustained uplink density.** The live session never let the phone's TX go idle (PCM in 4096 B chunks ≈ 43 frames/s plus camera frames, `Send-Q` non-zero throughout). Step 1's 5 Hz ping is 100× sparser — and it failed. Density, not mere presence of traffic, is the untested variable.
+
+If neither explains it, the answer is the combination, and then the app's Webcam stream is genuinely load-bearing — which is the one outcome that would force a constraint conversation.
+
+## 2. Step 3 arms — one variable each, all on the known-bad base
+
+Anchor: **A′** = `--video-source=display --audio-source=output`, `-b 8M`, native `2340`, `--max-fps=60`, no `--keep-active`, active 60 fps Chrome A/V → **frozen 3/3 in 2B**. Every arm below is A′ plus exactly one delta borrowed from the clean live sample.
+
+| Arm | A′ + one delta | Isolates |
+|---|---|---|
+| **L** | stimulus **muted** (video plays, no audio) | **D1** — capture client present, DSP idle. Sits between `B` (no client) and `A′` (client + content). |
+| **I** | `--keep-active` (only) | `PowerManager.userActivity(displayId)` every 4 s — a system call, not traffic |
+| **H** | `LinkKeepAlive` flag ON, `intervalSeconds = 0.02` (**50 Hz** both directions) | **D2** — dense, never-idle bidirectional traffic on the existing lane |
+| **J** | live reshaping: `-b 4M -m 1600 --audio-buffer=35 --audio-output-buffer=15`, audio **active**, no `--keep-active` | profile/airtime-burst size alone |
+
+Two runs each, interleaved (`L I H J` then `J H I L`), 180 s, `--pin-ac --cool-start` (≤44 °C) exactly as 2B so the comparison to `A′`/`B′` is apples-to-apples. **Order matters: if `L` is clean and `I`/`H`/`J` freeze, stop the matrix** — D1 is confirmed and the rest is wasted electricity.
+
+`H` needs one constant changed in `LinkKeepAlive.swift` (`0.02` instead of `0.2`); no Android rebuild, the phone side is unchanged and already burst-tolerant. `--video-buffer` is not passed at all in any arm (scrcpy has no video buffering by default; my 2B text said `--no-video-buffer`, which is not a real flag — my error, and it never reached a run because the harness ignores unknown args).
+
+## 3. Decision table
+
+| L | I | H | J | Reading | What Step 4 builds |
+|---|---|---|---|---|---|
+| **clean** | froze | froze | froze | **D1 — active audio content through the capture path is the actor.** The client can exist; it must not have signal in it. | Step 4: keep `--audio-source=output` but pin the capture graph's power state (see §4 action 1), or gate audio on silence. Needs one confirm run with audio audible at low volume to prove it scales with content. |
+| froze | **clean** | froze | froze | `userActivity()` is the actor — pure system call, zero bytes. | Step 4: `CastLinkKeeper` action 1 only. Cheapest possible fix, and it works with `-S` where scrcpy refuses to pass `--keep-active`. |
+| froze | froze | **clean** | froze | **D2 — uplink density.** 5 Hz was too sparse; ~50 Hz is enough. | Step 4: `CastLinkKeeper` action 2 (dense heartbeat, existing lane, 0 server bytes). Verify battery cost explicitly. |
+| froze | froze | froze | **clean** | Airtime burst shaping (4M/1600) is doing the work, not the flag. | Step 4: profile-side decision only — no new mechanism. Cheapest of all, but must be re-verified at `-S` and DeX (DeX ignores `-m`). |
+| all clean | | | | Any one of them suffices → take the cheapest (`I`), and the rest are belt-and-braces. | Step 4 with `I` + one confirm run. |
+| all froze | | | | The clean live sample was the **combination** (or the Webcam stream itself). | Run **M** (one run): `J` + `--keep-active` + `H` together = app-free replica of the live session. Clean ⇒ combination, pick the cheapest sufficient subset. Frozen ⇒ the Webcam uplink stream is load-bearing, and I stop and bring you a constraint question before building anything. |
+
+**Confirm run, mandatory for whichever column wins:** one 180 s run in the *live* conditions — hot (no cool-start gate, start ≥55 °C), `-S` on (screen off), audio audible, `flag_link_keepalive` at the winner's setting. The gate is not "clean once at 44 °C"; it is **loss ≤ 0.2 %, `p95 ≤ 25 ms`, zero `0 fps` drops, `exit=0`, while `WIFI ≥ 55 °C`** — i.e. at least as good as the passive live sample (`1/2662`, `p95=16.7 ms` at 64.8 °C). Anything short of that is not a fix.
+
+## 4. The architecture decision, pre-committed
+
+So that Step 4 is mechanical and cannot drift, the permanent mechanism is fixed now regardless of which column wins. One class, one owner, four permitted actions:
+
+**`CastLinkKeeper` (Android, `com.androidbridge.service`), owned by `BridgeService`.**
+
+- **Lifecycle:** starts inside `updateExternalCastActive(true, …)` (`:284`), stops in `updateExternalCastActive(false, …)`, `onDestroy` (`:542`), and `onLinkDown` (`:600`). No new lifecycle hook, no new service, no new timer that outlives a cast.
+- **Action 1 — display activity:** `PowerManager.userActivity(Display.DEFAULT_DISPLAY, USER_ACTIVITY_EVENT_OTHER, 0)` every 4 s. `WAKE_LOCK` is already declared; zero server bytes; works with `-S` where scrcpy deliberately omits `--keep-active`; identical call scrcpy itself makes, so it cannot be a thermal or policy override — it is the same activity signal a keystroke sends.
+- **Action 2 — dense heartbeat:** only if arm H wins, only on the existing authenticated `:8765` lane, 20 ms cadence, ephemeral writes that never touch `pendingText`, never counted as user activity, never `recordActivity`.
+- **Action 3 — nothing else.** No camera. No new socket. No `WIFI_MODE_*` change (proven insufficient twice). No `--video-codec-options`. No `keepScreenOn`. No thermal or charging policy change. 0 bytes added to the 208 B server command line.
+- **Config surface:** exactly one `FeatureFlags` key (`flag_cast_link_keeper`), default **false**, flipped per-gate; promoted to default-on only after the hot `-S` confirm run passes.
+- **Acceptance gate for Step 4:** Step 2B's `B′` and `A′` numbers reproduced in the same session; `L/I/H` winner's column re-verified; hot `-S` confirm run at ≥55 °C passing the gates above; `tools/bridge_doctor.sh --offline` exit 0; USB cast unaffected (`isWireless == false` ⇒ keeper never starts); 5× start/stop with zero orphans; battery delta ≤1 % over 180 s.
+
+If the winning column is `L` (audio content), action 1 is not the answer and I will come back with a specific capture-graph proposal rather than inventing one now — I do not have a read-only way to pin AudioFlinger's input-thread power state, and I will not guess at an audio HAL hack.
+
+## 5. Harness fixes required before the matrix (all in `tools/link_matrix.command`)
+
+1. **Exact args in every row.** Step 1's Arm ON froze and we cannot say whether `--keep-active` was in it — that single unknown is worth more than three extra runs. Print the full `scrcpy` argv per row.
+2. **1 s PTY counters in all arms** — no more `-1` rows; keep the `route -n get` fix for the `utun4` mis-detection.
+3. **`audio_flinger` sampled at t0/t30/t90/t180**, recording `Standby:` and active-track count — the live sample's `Standby: yes` is currently a single unverified instant, and D1 rests on it.
+4. **`dumpsys wifi` power-save + suspend state** at the same four points (state names only, no identifiers).
+5. **Distinguish link death from stall:** a row with `exit=2` / `Device disconnected` is marked **LINKLOSS**, not counted as stalls. `G2` and `A3` get re-tagged under this rule.
+
+What I need back: eight rows in the §2 format (`stalls`, `max`, `p50/p95`, `print-fps` min, temps at t0/t90/t180, `en0` in-min, `swlan0` rx/tx, `exit` + last stderr, `Standby:` at t30), the column of §3, and then the single hot `-S` confirm run for the winner. Nothing else.
