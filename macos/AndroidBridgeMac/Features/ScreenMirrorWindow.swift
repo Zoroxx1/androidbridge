@@ -256,8 +256,9 @@ enum ScrcpyEnvironment {
             )
         }
 
+        let wakeupPrefix = dexMode ? "input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true; " : ""
         let probeCmd = """
-        pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true; \
+        \(wakeupPrefix)pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true; \
         W=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         S=$(ip -4 -o addr show swlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         if [ -z "$S" ]; then S=$(ip -4 -o addr show ap0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); fi; \
