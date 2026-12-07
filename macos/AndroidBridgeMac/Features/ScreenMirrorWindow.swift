@@ -770,9 +770,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     var isCastActive: Bool { isCasting }
     var isWirelessCastActive: Bool { isCasting && activeIsWireless }
 
-    private var activeProcess: Process?
-    private var adoptedPID: pid_t = 0
-    private var adoptedExitSource: DispatchSourceProcess?
+    private var activeProcessGroup: ScrcpyProcessGroup?
     private var activeSerial: String = ""
     private var activeAdbPath: String = ""
     private var activeIsWireless: Bool = false
@@ -856,14 +854,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             }
         }
 
-        var previousPID: pid_t = 0
-        if isCasting {
-            if let proc = activeProcess, proc.isRunning {
-                previousPID = proc.processIdentifier
-            } else if adoptedPID > 0 {
-                previousPID = adoptedPID
-            }
-        }
+        let previousGroup = activeProcessGroup
 
         let priorLaunchTask = activeLaunchTask
         priorLaunchTask?.cancel()
@@ -892,18 +883,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 await priorLaunchTask.value
             }
 
-            if previousPID > 0 {
-                let deadline = Date().addingTimeInterval(0.8)
-                while Darwin.kill(previousPID, 0) == 0 && Date() < deadline {
-                    try? await Task.sleep(nanoseconds: 25_000_000)
-                }
-                if Darwin.kill(previousPID, 0) == 0 {
-                    Darwin.kill(previousPID, SIGKILL)
-                    let killDeadline = Date().addingTimeInterval(0.2)
-                    while Darwin.kill(previousPID, 0) == 0 && Date() < killDeadline {
-                        try? await Task.sleep(nanoseconds: 25_000_000)
-                    }
-                }
+            if let previousGroup {
+                _ = previousGroup.terminateGroup(graceSeconds: 0.8)
             }
 
             let stillCurrentBeforePreflight = await MainActor.run { [weak self] in
@@ -1113,43 +1094,36 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
     private func terminateRunningCastProcess(synchronousTeardown: Bool) {
         userRequestedStop = true
-        if let proc = activeProcess, proc.isRunning {
-            proc.terminate()
+        guard let group = activeProcessGroup else {
             if synchronousTeardown {
-                let deadline = Date().addingTimeInterval(1.0)
-                while proc.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.025)
-                }
-                if proc.isRunning {
-                    Darwin.kill(proc.processIdentifier, SIGKILL)
-                    let killDeadline = Date().addingTimeInterval(0.2)
-                    while proc.isRunning && Date() < killDeadline {
-                        Thread.sleep(forTimeInterval: 0.025)
-                    }
+                finalizeCastTeardown(synchronous: true, exitStatus: 0, lastStderrLine: nil)
+            }
+            return
+        }
+
+        if group.isAdopted {
+            if synchronousTeardown {
+                _ = group.terminateGroup(graceSeconds: 1.0)
+            } else {
+                group.sendSignalSIGTERM()
+                Task.detached(priority: .utility) {
+                    _ = group.terminateGroup(graceSeconds: 1.0)
                 }
             }
-        } else if adoptedPID > 0 {
-            let pid = adoptedPID
-            Darwin.kill(pid, SIGTERM)
-            if synchronousTeardown {
-                let deadline = Date().addingTimeInterval(1.0)
-                while Darwin.kill(pid, 0) == 0 && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.025)
-                }
-                if Darwin.kill(pid, 0) == 0 {
-                    Darwin.kill(pid, SIGKILL)
-                    let killDeadline = Date().addingTimeInterval(0.2)
-                    while Darwin.kill(pid, 0) == 0 && Date() < killDeadline {
-                        Thread.sleep(forTimeInterval: 0.025)
-                    }
-                }
-            }
-            adoptedPID = 0
+            activeProcessGroup = nil
             finalizeCastTeardown(synchronous: synchronousTeardown, exitStatus: 0, lastStderrLine: nil)
             return
         }
+
         if synchronousTeardown {
+            _ = group.terminateGroup(graceSeconds: 1.0)
+            activeProcessGroup = nil
             finalizeCastTeardown(synchronous: true, exitStatus: 0, lastStderrLine: nil)
+        } else {
+            group.sendSignalSIGTERM()
+            Task.detached(priority: .utility) {
+                _ = group.terminateGroup(graceSeconds: 1.0)
+            }
         }
     }
 
@@ -1170,7 +1144,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             CastControlBar.shared.hide()
             isControlBarVisible = false
         } else if isCasting {
-            let pid = activeProcess?.processIdentifier ?? adoptedPID
+            let pid = activeProcessGroup?.leaderPID ?? 0
             CastControlBar.shared.show(
                 serial: activeSerial,
                 dexMode: activeDexMode,
@@ -1239,7 +1213,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
     /// Lightweight adoption via `pgrep -x scrcpy` (no window-list polling).
     func adoptExistingScrcpyIfNeeded() {
-        guard !isCasting, !launchInFlight, activeProcess == nil, adoptedPID == 0 else { return }
+        guard !isCasting, !launchInFlight, activeProcessGroup == nil else { return }
         Task.detached(priority: .utility) { [weak self] in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
@@ -1258,22 +1232,21 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                     return
                 }
                 await MainActor.run {
-                    guard let self, !self.isCasting, !self.launchInFlight, self.activeProcess == nil, self.adoptedPID == 0 else { return }
+                    guard let self, !self.isCasting, !self.launchInFlight, self.activeProcessGroup == nil else { return }
                     guard Darwin.kill(pid, 0) == 0 else { return }
                     let adoptedWireless = Self.isAdoptedProcessWireless(pid: pid)
-                    self.adoptedPID = pid
+                    let group = ScrcpyProcessGroup(label: "adopted")
+                    group.onTermination = { [weak self, weak group] _, _ in
+                        Task { @MainActor [weak self, weak group] in
+                            guard let self, let group, self.activeProcessGroup === group else { return }
+                            self.finalizeCastTeardown(synchronous: false, exitStatus: 0, lastStderrLine: nil)
+                        }
+                    }
+                    group.adopt(existingPID: pid)
+                    self.activeProcessGroup = group
                     self.activeIsWireless = adoptedWireless
                     self.isCasting = true
                     self.activeTransportLabel = adoptedWireless ? "External scrcpy (Wireless)" : "External scrcpy (USB)"
-                    self.adoptedExitSource?.cancel()
-                    let src = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
-                    src.setEventHandler { [weak self] in
-                        Task { @MainActor in
-                            self?.clearAdoptedScrcpyIfMatches(pid: pid)
-                        }
-                    }
-                    self.adoptedExitSource = src
-                    src.resume()
                     self.applyIsolation(active: true, dexMode: false, isWireless: adoptedWireless)
                 }
             } catch {
@@ -1283,10 +1256,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     }
 
     func clearAdoptedScrcpyIfMatches(pid: pid_t) {
-        adoptedExitSource?.cancel()
-        adoptedExitSource = nil
-        guard adoptedPID == pid, pid > 0 else { return }
-        adoptedPID = 0
+        guard let group = activeProcessGroup, group.isAdopted, group.leaderPID == pid, pid > 0 else { return }
         finalizeCastTeardown(synchronous: false, exitStatus: 0, lastStderrLine: nil)
     }
 
@@ -1303,54 +1273,15 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     // MARK: - Spawn & Teardown
 
     private func spawnScrcpy(plan: CastLaunchPlan, useHid: Bool) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: plan.scrcpyPath)
-        proc.arguments = plan.args
-        proc.environment = ScrcpyEnvironment.childEnvironment(adbPath: plan.adbPath, scrcpyPath: plan.scrcpyPath)
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-
-        // Bounded tail buffer for stderr so crash alerts have a clean diagnostic line without memory growth.
-        final class StderrTail: @unchecked Sendable {
-            private let lock = NSLock()
-            private var lines: [String] = []
-            func append(_ chunk: String) {
-                lock.lock()
-                for line in chunk.split(separator: "\n") {
-                    let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !t.isEmpty {
-                        lines.append(t)
-                        if lines.count > 12 { lines.removeFirst() }
-                    }
-                }
-                lock.unlock()
-            }
-            func lastMeaningfulLine() -> String? {
-                lock.lock()
-                defer { lock.unlock() }
-                return lines.last(where: { $0.contains("ERROR") || $0.contains("error") }) ?? lines.last
-            }
-        }
-        let tail = StderrTail()
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let text = String(data: data, encoding: .utf8) {
-                tail.append(text)
-            }
-        }
+        let tierLabel = plan.dexMode ? "DeX" : "Mirror"
+        let groupLabel = "\(tierLabel)/\(plan.transport.isWireless ? "wireless" : "usb")"
+        let group = ScrcpyProcessGroup(label: groupLabel)
 
         // Engage full Mac + Android cast isolation BEFORE launching scrcpy
         applyIsolation(active: true, dexMode: plan.dexMode, isWireless: plan.transport.isWireless)
 
         userRequestedStop = false
-        activeProcess = proc
+        activeProcessGroup = group
         activeSerial = plan.serial
         activeAdbPath = plan.adbPath
         activeIsWireless = plan.transport.isWireless
@@ -1370,19 +1301,17 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             plan.args.joined(separator: " ")
         )
 
-        proc.terminationHandler = { [weak self] terminated in
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            let status = terminated.terminationStatus
-            let lastLine = tail.lastMeaningfulLine()
-            Task { @MainActor [weak self] in
-                guard let self, self.activeProcess === terminated else { return }
+        group.onTermination = { [weak self, weak group] status, lastLine in
+            Task { @MainActor [weak self, weak group] in
+                guard let self, let group, self.activeProcessGroup === group else { return }
                 self.finalizeCastTeardown(synchronous: false, exitStatus: status, lastStderrLine: lastLine)
             }
         }
 
         do {
-            try proc.run()
-            let pid = proc.processIdentifier
+            let env = ScrcpyEnvironment.childEnvironment(adbPath: plan.adbPath, scrcpyPath: plan.scrcpyPath)
+            try group.launch(executable: plan.scrcpyPath, args: plan.args, env: env)
+            let pid = group.leaderPID
             let resolvedHid = !plan.transport.isWireless && useHid
             activeHidMode = resolvedHid
             CastControlBar.shared.show(
@@ -1393,8 +1322,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             )
             isControlBarVisible = true
         } catch {
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            activeProcess = nil
+            activeProcessGroup = nil
             finalizeCastTeardown(synchronous: false, exitStatus: -1, lastStderrLine: error.localizedDescription)
             presentAlert(title: "Failed to Launch scrcpy", message: error.localizedDescription)
         }
@@ -1406,17 +1334,21 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         let adbSnap = activeAdbPath
         let startedAt = activeStartedAt
         let wasUserStop = userRequestedStop
+        let finishedGroup = activeProcessGroup
 
-        activeProcess = nil
-        adoptedPID = 0
-        adoptedExitSource?.cancel()
-        adoptedExitSource = nil
+        activeProcessGroup = nil
         activeSerial = ""
         activeAdbPath = ""
         activeIsWireless = false
         activeHidMode = false
         activeStartedAt = nil
         userRequestedStop = false
+
+        if let finishedGroup, !synchronous, !finishedGroup.isGroupEmpty() {
+            Task.detached(priority: .utility) {
+                _ = finishedGroup.terminateGroup(graceSeconds: 0.4)
+            }
+        }
 
         isCasting = false
         activeDexMode = false
@@ -1502,7 +1434,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     }
 
     private func focusScrcpyWindow() {
-        let pid: pid_t = activeProcess?.processIdentifier ?? adoptedPID
+        let pid: pid_t = activeProcessGroup?.leaderPID ?? 0
         guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
         app.activate(options: [.activateAllWindows])
     }
