@@ -852,7 +852,13 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 ).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !q.isEmpty {
                     resolvedDid = q
-                    await MainActor.run { CastControlBar.shared.cachedDexDisplayId = q }
+                    await MainActor.run {
+                        CastControlBar.shared.cachedDexDisplayId = q
+                        if let didInt = Int(q) {
+                            let isWireless = ScreenMirrorWindow.shared.isWirelessCastActive
+                            ConnectionManager.shared.notifyAndSetCastActive(true, dexMode: true, isWireless: isWireless, displayId: didInt)
+                        }
+                    }
                 }
             }
             var args = ["-s", serialSnap, "shell", "input"]
@@ -1066,7 +1072,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         isolationEngagedForCast = active
         ClipboardSync.shared.setCastActive(active)
         TransferEngine.shared.setCastStreamActive(active)
-        ConnectionManager.shared.notifyAndSetCastActive(active, dexMode: dexMode, isWireless: isWireless)
+        let castDisplayId: Int = active ? (dexMode ? (Int(CastControlBar.shared.cachedDexDisplayId ?? "") ?? -1) : 0) : -1
+        ConnectionManager.shared.notifyAndSetCastActive(active, dexMode: dexMode, isWireless: isWireless, displayId: castDisplayId)
         WirelessAdbAutoConnector.shared.setCastActive(active)
         // Keep DragBridgeController right-click (two-finger tap -> Send File / DragReadyChip) active in BOTH Mirror & DeX.
         DragBridgeController.shared.setDexCastActive(false)

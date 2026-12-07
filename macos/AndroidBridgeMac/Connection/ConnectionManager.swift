@@ -284,13 +284,14 @@ final class ConnectionManager: ObservableObject {
     /// Sends `cast_state` to Android over the existing `:8765` WS (keeping SMS/Calls/Notifications
     /// strictly passive & alive) and pauses Bonjour mDNS browsing, WebRTC STUN/ICE probes, and
     /// aggressive reconnect loops while scrcpy is actively streaming.
-    func notifyAndSetCastActive(_ active: Bool, dexMode: Bool, isWireless: Bool) {
+    func notifyAndSetCastActive(_ active: Bool, dexMode: Bool, isWireless: Bool, displayId: Int = -1) {
         if case .connected = state {
             _ = send(type: .castState, fields: [
                 "active": active,
                 "dex": dexMode,
                 "isWireless": isWireless,
                 "pacerEnabled": FeatureFlags.isEnabled(FeatureFlags.castPacer),
+                "display_id": displayId,
             ])
         }
         setCastActive(active, isWireless: isWireless)

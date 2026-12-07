@@ -746,9 +746,11 @@ class BridgeService : Service() {
                 val dex = json.get("dex")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                 val isWireless = json.get("isWireless")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                 val pacerEnabled = json.get("pacerEnabled")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                val displayId = json.get("display_id")?.takeIf { !it.isJsonNull }?.asInt ?: -1
                 mainHandler.removeCallbacks(castWsDisconnectGraceTask)
                 wsCastStateActive = active
                 castPacer.setCastActive(active, isWireless, pacerEnabled)
+                BridgeAgentService.instance?.setActiveCastDisplay(if (active) displayId else -1)
                 updateExternalCastActive(active || hasActiveScrcpyDisplay(), "ws_cast_state:dex=$dex")
             }
 

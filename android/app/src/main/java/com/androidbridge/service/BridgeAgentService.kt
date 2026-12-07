@@ -167,6 +167,7 @@ class BridgeAgentService : Service() {
 
     @Volatile
     private var dragOutEnabled = false
+    @Volatile private var activeCastDisplayId: Int = -1
 
     @Volatile
     private var pendingNotificationSyncAfterCast = false
@@ -336,6 +337,11 @@ class BridgeAgentService : Service() {
 
     // ------------------------------------------------------------- Dynamic Drag Overlay (BAT-02)
 
+    fun setActiveCastDisplay(displayId: Int) {
+        activeCastDisplayId = displayId
+        reconcileDragOverlays()
+    }
+
     private fun shouldAttachOverlays(): Boolean =
         dragOutEnabled && (clients.isNotEmpty() || BridgeService.instance?.isScreenMirrorRunning() == true)
 
@@ -413,11 +419,13 @@ class BridgeAgentService : Service() {
         }
         val dm = getSystemService(DisplayManager::class.java) ?: return false
         val activeIds = mutableSetOf<Int>()
+        val allowedScope = buildSet {
+            add(Display.DEFAULT_DISPLAY)
+            if (activeCastDisplayId > 0) add(activeCastDisplayId)
+        }
         for (display in discoverCandidateDisplays(dm)) {
             val id = display.displayId
-            // Never attach DragOverlayHost to DeX or scrcpy virtual displays:
-            // prevents touch/overlay collisions and SurfaceFlinger churn during Mirror/DeX.
-            if (id != Display.DEFAULT_DISPLAY) continue
+            if (id !in allowedScope) continue
             activeIds.add(id)
             val existing = overlayHosts[id]
             if (existing != null && !existing.isAttached()) {
@@ -619,10 +627,13 @@ class BridgeAgentService : Service() {
                 }
             }
 
-        fun armFullScreenCapture(dragId: String, onArmed: () -> Unit) {
+        val displayId: Int get() = display.displayId
+
+        fun armFullScreenCapture(dragId: String, requestedDisplayId: Int = display.displayId, onArmed: (Boolean) -> Unit) {
             mainHandler.post {
-                if (!attached) {
-                    onArmed()
+                if (!attached || display.displayId != requestedDisplayId) {
+                    Log.w(TAG, "DragOverlayHost arm refused attached=$attached display=${display.displayId} requested=$requestedDisplayId")
+                    onArmed(false)
                     return@post
                 }
                 if (activeDragId.isEmpty() || activeDragId == dragId) {
@@ -634,14 +645,14 @@ class BridgeAgentService : Service() {
                         Log.i(TAG, "DragOverlayHost armed MATCH_PARENT alpha=0.85 on display=${display.displayId} dragId=$dragId")
                     } catch (t: Throwable) {
                         Log.w(TAG, "DragOverlayHost arm failed: ${t.message}")
-                        onArmed()
+                        onArmed(false)
                         return@post
                     }
                     // Wait ~55ms (3+ vsync frames) so SurfaceFlinger & InputDispatcher commit the
                     // MATCH_PARENT touchableRegion before Mac posts the synthetic drop.
-                    mainHandler.postDelayed({ onArmed() }, 55L)
+                    mainHandler.postDelayed({ onArmed(attached && display.displayId == requestedDisplayId) }, 55L)
                 } else {
-                    onArmed()
+                    onArmed(false)
                 }
             }
         }
@@ -1407,24 +1418,22 @@ class BridgeAgentService : Service() {
                 }
                 "capture_drag_drop" -> {
                     val dragId = json.get("dragId")?.asString ?: ""
-                    val displayId = json.get("displayId")?.asInt ?: Display.DEFAULT_DISPLAY
+                    val requestedDisplayId = json.get("displayId")?.asInt ?: Display.DEFAULT_DISPLAY
                     mainHandler.post {
-                        if (!overlayHosts.containsKey(displayId)) {
+                        if (!overlayHosts.containsKey(requestedDisplayId)) {
                             attachOverlaysOnMainSync()
                         }
-                        val targetHost = overlayHosts[displayId]
+                        val targetHost = overlayHosts[requestedDisplayId]
                             ?: overlayHosts.values.firstOrNull { it.matchesDrag(dragId) }
-                            ?: overlayHosts.values.firstOrNull()
-                        val dragOwnerHost = overlayHosts.values.firstOrNull { it.matchesDrag(dragId) }
-                        if (dragOwnerHost != null && dragOwnerHost !== targetHost) {
-                            dragOwnerHost.armFullScreenCapture(dragId) {}
-                        }
                         if (targetHost != null) {
-                            targetHost.armFullScreenCapture(dragId) {
+                            targetHost.armFullScreenCapture(dragId, requestedDisplayId) { armed ->
                                 sendJson(
                                     JsonObject().apply {
                                         addProperty("type", "capture_armed")
                                         addProperty("dragId", dragId)
+                                        addProperty("armed", armed)
+                                        addProperty("matched", armed)
+                                        addProperty("displayId", targetHost.displayId)
                                     },
                                 )
                             }
@@ -1433,6 +1442,9 @@ class BridgeAgentService : Service() {
                                 JsonObject().apply {
                                     addProperty("type", "capture_armed")
                                     addProperty("dragId", dragId)
+                                    addProperty("armed", false)
+                                    addProperty("matched", false)
+                                    addProperty("displayId", -1)
                                 },
                             )
                         }

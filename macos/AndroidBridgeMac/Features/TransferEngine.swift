@@ -220,7 +220,7 @@ final class TransferEngine: @unchecked Sendable {
     var onDragStarted: (@Sendable (_ dragId: String, _ mimeTypes: [String], _ estimatedCount: Int, _ dropNormX: Double, _ dropNormY: Double, _ displayId: Int, _ displayWidth: Int, _ displayHeight: Int) -> Void)?
     var onDragPayload: (@Sendable (_ dragId: String, _ items: [AgentDragItem]) -> Void)?
     var onDragEnded: (@Sendable (_ dragId: String, _ success: Bool) -> Void)?
-    var onCaptureArmed: (@Sendable (_ dragId: String) -> Void)?
+    var onCaptureArmed: (@Sendable (_ dragId: String, _ armed: Bool) -> Void)?
     var onAgentStatus: (@Sendable (_ canDrawOverlays: Bool) -> Void)?
     var onConnectionChanged: (@Sendable (_ connected: Bool, _ deviceName: String) -> Void)?
 
@@ -1188,7 +1188,8 @@ final class TransferEngine: @unchecked Sendable {
 
         case "capture_armed":
             let dragId = json["dragId"] as? String ?? ""
-            onCaptureArmed?(dragId)
+            let armed = (json["armed"] as? Bool) ?? true
+            onCaptureArmed?(dragId, armed)
 
         case "agent_status":
             let canDraw = (json["canDrawOverlays"] as? Bool) ?? true

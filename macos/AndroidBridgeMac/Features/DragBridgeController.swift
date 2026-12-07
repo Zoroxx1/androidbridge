@@ -151,9 +151,9 @@ final class DragBridgeController: NSObject {
                 )
             }
         }
-        TransferEngine.shared.onCaptureArmed = { dragId in
+        TransferEngine.shared.onCaptureArmed = { dragId, armed in
             Task { @MainActor in
-                DragBridgeController.shared.handleCaptureArmed(dragId: dragId)
+                DragBridgeController.shared.handleCaptureArmed(dragId: dragId, armed: armed)
             }
         }
         TransferEngine.shared.onAgentStatus = { canDraw in
@@ -297,10 +297,15 @@ final class DragBridgeController: NSObject {
         latencyTracker.begin(dragId: dragId, note: "est=\(estimatedCount) disp=\(displayWidth)x\(displayHeight) norm=(\(String(format: "%.2f", dropNormX)),\(String(format: "%.2f", dropNormY)))")
     }
 
-    private func handleCaptureArmed(dragId: String) {
+    private func handleCaptureArmed(dragId: String, armed: Bool) {
         guard exitTriggered, !dropInjectedForCurrentDrag, activeDragId == dragId else { return }
         captureFallbackTimer?.invalidate()
         captureFallbackTimer = nil
+        guard armed else {
+            NSLog("[DragBridge] capture_armed=false dragId=\(dragId) — skipping synthetic drop")
+            cancelActiveDrag()
+            return
+        }
         performSyntheticScrcpyMouseUp()
     }
 
