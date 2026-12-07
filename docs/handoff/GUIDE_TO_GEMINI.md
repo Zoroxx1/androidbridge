@@ -1510,3 +1510,84 @@ Compare that token list, character for character, to what `ScrcpyCommandLine.est
 6. Then Commit 2 lands. Commits 3–5 unchanged from `7b7f592` §6.
 
 Do not proceed to Commit 3 on a V3 that is green only because the estimator was adjusted to agree with itself. Step 5 is the line that makes the byte guard mean something.
+
+---
+
+# PHASE 1 — review of `0ac9656..5bcc4a2`, and the close-out items before Phase 2
+
+Verdict: **Phase 1 is accepted, with three loose ends to close before Phase 2 opens.** Nothing here asks you to redo work; two of the three are small, the third is the one that actually matters.
+
+## 1. What is verified, and what is honestly not
+
+Verified: V1 (`1790/1790`, `BUDGET 191–192`, `SAFETY_MARGIN 3`), V2 (doctor exit 0, `kill-server` 0), V3 (`identical=26/26 bytes_identical=26/26`), V6 wireless (group `pgid == pid`, empty after each stop, phone server gone, one `adb devices` entry, adopt path clean), V8 (codesign, `LC_RPATH`, single daemon).
+
+Not verified: **V4, V5, V7** — USB Mirror/DeX, wireless `-S` and DeX at 60 s, the four tier-chip states, and 1-click wireless while a transfer runs. That is not a formality. The two behaviours V3 cannot see, because it only diffs argv strings, are exactly the ones those checks cover:
+
+- **`-S` ⇒ no `--keep-active`.** The argv is right, but whether the panel stays off during a `-S` session after the process-group rewrite is a runtime fact.
+- **The overflow fallback.** `OVERFLOW_FALLBACK_COUNT = 0` is a *test-harness* counter. If the fallback fires in the field it logs and continues, and no gate would catch it.
+
+So Phase 1 ships on V1/V2/V3/V6/V8, and V4/V5/V7 stay open as a short list, not a block.
+
+## 2. The `/proc` measurement settles the byte question — and changes what `BUDGET` means
+
+Real DeX `-S` cast: `wc -c = 164`, token-for-token identical to the model (`77 + 24 + 11 + 26 + 25 = 163` + trailing NUL). Worst-case profile 192–193 B true, 15–16 B under the 208 threshold.
+
+Two conclusions:
+
+1. **The 77-byte prelude is correct and the model is exact at `log_level=info`.** Keep the token-by-token comparison as an assertion: add a documented dev-only check (`tools/check_cmdline_model.command`) that reproduces this comparison against a live cast. It is the only thing that proves `estimate` still mirrors scrcpy after a scrcpy upgrade.
+2. **`BUDGET` is now a regression guard, not a design constraint.** 15 B of headroom against a limit we only know empirically. Say so in the file comment so nobody later spends a day shaving bytes. The constraint that stays live is "no profile may add a server-modelled flag without a BUDGET line moving in the test output".
+
+## 3. Loose end 1 (real, and it undercuts task 4's purpose) — two ADB paths still bypass the coordinator
+
+`7b7f592` §4 promised *one* owner for every `adb` call and got there via a shim on `ScrcpyEnvironment.runAdb`. That shim does not cover the other two spawners:
+
+- `TransferEngine.runAdb` (`TransferEngine.swift:792`) — its own `Process()`, and **it sets `ADB_BURST_MODE=1`** in the environment.
+- `QRPairingSheetView.runAdb` (`QRPairingSheetView.swift:245`) — its own `Process()`, and it runs `adb connect` for the mDNS auto-reconnect path (`WirelessAdbAutoConnector`, line ~226).
+
+So there are still **three** code paths that can spawn `adb`, and `connectOnce`'s de-duplication does not see the auto-reconnect one. That is precisely the race I built the coordinator for: 1-click wireless setup (coordinator) racing the mDNS auto-connector (bypass) produces the duplicate/`offline` entries.
+
+**Fix, commit 6** — small and purely mechanical:
+
+1. `AdbTransportCoordinator.run` gains an `environment: [String: String] = [:]` merge parameter (default empty) so `TransferEngine` keeps its `ADB_BURST_MODE=1` without owning a `Process()`.
+2. `TransferEngine.runAdb` body → `AdbTransportCoordinator.shared.run(args, owner: .transfer, timeout: 4.0, environment: ["ADB_BURST_MODE": "1"])`. Signature unchanged; 12 call sites untouched.
+3. `QRPairingSheetView.runAdb` body → coordinator; and its `adb connect` call site becomes `await AdbTransportCoordinator.shared.connectOnce(endpoint:owner: .wirelessSetup)` so the auto-reconnect path joins the same in-flight task.
+4. Add a doctor check: `grep -c 'Process()' macos/AndroidBridgeMac` restricted to `adb` invocation must be **1** (inside the coordinator). That is the structural version of "single ADB owner", and it will not rot.
+
+Note `ADB_BURST_MODE` being set by only one of three spawners is itself a latent inconsistency — worth one line in the commit message so it is on the record rather than silently unified or silently left.
+
+## 4. Loose end 2 (small) — `preludeBytes` invariant
+
+`SAFETY_MARGIN = 3` is currently a worked example (`80 - 77`). Make it self-checking so a future scrcpy bump cannot quietly invalidate both numbers:
+
+```swift
+static let preludeBytes = 77
+// Asserted at startup in debug and in the test suite: the literal below must be 77 bytes.
+static let preludeLiterals = ["app_process", "/", "com.genymobile.scrcpy.Server", "5.0.1", "scid=00000000", "log_level=info"]
+```
+
+with a test that `preludeLiterals.joined(separator: " ").utf8.count == preludeBytes`. Everything after `Server <version>` is drift-prone when scrcpy is upgraded; the test makes the upgrade fail loudly instead of under-counting by a byte or two forever.
+
+## 5. Loose end 3 — the tier chip must not become a probe
+
+`CastTierChip` reads `activeTransportLabel` only, which is right. Two guards for Phase 2:
+
+1. **No `adb` call on the chip path.** It is a pure render of published state; if someone later wants a live RSSI or channel readout, that goes through the coordinator behind an explicit "details" action, never on every layout pass.
+2. **The amber hotspot text is a claim we now have data for** (`2dffd69`), so keep it factual and keep it text-only. No retry affordance, no auto-fallback that silently changes transport mid-cast.
+
+## 6. Phase 2 preconditions (not the design — just the gate to open it)
+
+Phase 2 (bidirectional drag, 70+ items, alongside scrcpy) does not start until:
+
+- **V4, V5, V7 are green** — USB Mirror/DeX 60 s with audio, wireless Mirror + `-S` + DeX 60 s, chip correct on all four tiers, and 1-click wireless while a transfer is running.
+- **Commit 6 lands** (single `adb` owner, structurally enforced by the doctor grep).
+- **One drag round-trip on the current build** — one file Mac→phone and one phone→Mac, Mirror and DeX, with the cast running. Not a test matrix: one round trip each, to establish that `DragOverlayHost` / `DragReadyChip` still behave after the process-group and coordinator rewrites. If the chip or the overlay changed behaviour, that is a Phase 1 regression and it outranks Phase 2.
+
+`DragTargetPolicy` already ships in `0ac9656` with its tests, so Phase 2 starts from a tested base — but I will not write it until those three are done, because "drag works alongside scrcpy" is meaningless if the cast lifecycle under it is not yet field-verified.
+
+## 7. Summary of what to do next, in order
+
+1. Commit 6: coordinator absorbs `TransferEngine` and `QRPairingSheetView`; doctor asserts exactly one `adb` spawner.
+2. Loose end 2's prelude test (can ride in commit 6).
+3. V4 / V5 / V7 when a USB cable and a spare hour are to hand.
+4. One drag round-trip each direction, Mirror + DeX.
+5. Then ask for Phase 2 and I will write it against `DragTargetPolicy` + `DragBridgeController` as they now exist.
