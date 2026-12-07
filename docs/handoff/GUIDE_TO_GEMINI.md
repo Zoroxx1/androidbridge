@@ -2473,3 +2473,66 @@ Bridge Select is one extra commit series, and its shape is already visible in th
 ## 6. Go
 
 `0869148` + this section is final. Fetch `origin/arena/194b995c-androidbridge`, implement R1–R6 on `phase3a-drag`, and report after each gate in §4 rather than at the end — if R2 breaks clicks I want to know before R3 exists.
+# PHASE 3A-R — answers to Q1 (stalls after 1–2 min) and Q2 (edge-border drop zone)
+
+## Q1 — the 1–2 minute stall: do not flip the pacer yet, and stop treating this as an unsolved mystery
+
+Read your own sentence back: *"less severe than before, but noticeably worse than running Mirror + Webcam Cast at the same time."* That is the whole diagnosis. We have thirty runs of data pointing the same way, and one clean sample that always looked different:
+
+| | Mirror alone (stalls) | Mirror + Webcam (clean) |
+|---|---|---|
+| `WIFI_MODE_FULL_LOW_LATENCY` held | yes | yes |
+| sustained phone→Mac traffic | none (pacer off) | camera H.264 + PCM |
+| stalls at 1–2 min | yes | no |
+
+The `2dffd69` verdict says `swlan0` parks the return path when the link goes quiet. **`flag_cast_pacer=false` means the link is idle except video frames, which arrive in bursts, not continuously.** Video is not enough — we proved that in Step 4A (`--no-audio`, zero capture threads, still froze). Webcam was clean because it never let the radio go quiet in the uplink direction, for minutes, at ~43 packets/s.
+
+So the first next step is exactly the one thing we never tested with the video buffer in place: **`flag_cast_pacer = true`.** It is the cheapest possible experiment — no rebuild, one `defaults` write, and it is already implemented with `sendEphemeral`, no activity logging, 260 B at 30 Hz.
+
+**Order matters.** Do these three, in this order, and stop as soon as one is clean:
+
+1. **Pacer ON, nothing else** — `defaults write com.androidbridge.mac flag_cast_pacer -bool true`, relaunch the app, 2-minute wireless Mirror on the hotspot, watch for the 1–2 min stall. Also note `SKIN` at end; the pacer is 30 × 260 B/s ≈ 7.8 KB/s and should cost nothing thermally.
+2. **If still stalling: pacer ON at 10 Hz** (`INTERVAL_MS = 100` in `CastPacer.kt`, one constant, one rebuild). Step 3's `H` arm was ambiguous between 5 Hz and 50 Hz; 10 Hz is the untested middle. Note that in Step 3, `H 1` (50 Hz) ran semi-clean and `H 2` did not, so density alone is not a clean lever — but combined with `--video-buffer=50`, which we did not have then, it may matter.
+3. **If still stalling: the honest answer is the tier boundary.** At that point we have a clean 5 GHz LAN tier, a clean USB tier, and a hotspot tier that stalls regardless of pacer/buffer/audio/camera. Ship the amber hotspot chip, stop, and move on to R3–R6. I will not run a fourth matrix on this.
+
+**Do not** re-enable the Webcam as a "fix". It is 60 °C and out of bounds, and it was never the mechanism — it was the *traffic pattern*. The pacer is that pattern without the camera.
+
+**One thing to check while you are in there**, because it is free and it would change the diagnosis: during a stalled window, run `adb shell dumpsys wifi | grep -iE 'mScreenState|suspend|power'` and `adb shell cat /proc/net/dev | grep swlan0` twice, 5 s apart. If `swlan0` TX **and** RX counters both stop moving, the interface is parked, not congested. If TX keeps moving while RX stops, it is the one-way return-path collapse we have been chasing. Ten seconds of work, and it tells us which of the two we are looking at.
+
+## Q2 — the ~1 cm edge-border drop zone
+
+Three separate questions in one. Answering them separately because two are yes and one is no.
+
+### 2.1 Is it feasible on One UI? Yes, but not as an always-on border, and the 58 px zone matters
+
+- `TYPE_APPLICATION_OVERLAY` **can** be attached to a virtual display (`DisplayManager` display id) as long as it does not overlap the system's edge-panel hot zone on the **physical** display. On a **DeX virtual display** there is no Samsung Multi-Window edge panel, so a border there is uncontested. On the **default display** (Mirror), the left/right ~58 px is exactly the One UI edge-panels / Multi-Window trigger zone — a touch-catching strip there will steal edge swipes and break the user's panel gestures.
+- Sizing: "~1 cm" ≈ 24–30 px on a 1440p-class phone at ~400 dpi is *smaller* than 58 px, so a 1 cm strip sits **inside** the system hot zone. That is the danger, not the size.
+- Therefore: **the border must be a drag-time-only decoration, not an input surface.** See 2.2.
+
+### 2.2 What it solves, and what it does not
+
+What it solves: **discoverability and aim.** Today the user drags into the Mirror window's interior and the Mac injects a synthetic drop at the overlay's coordinates; a visible edge band makes "drop here" obvious. That is a real UX win and it is cheap.
+
+What it does **not** solve: **the count problem.** The border is an input surface; `ACTION_DRAG_STARTED`/`ACTION_DROP` delivery does not change what My Files exposes. A 3,000-of-5,000 selection still hits the same `RecyclerView` ceiling and the same `ClipData`/`itemCount` reality. So no: an edge border is not an alternative to `decideDrop`. It is orthogonal.
+
+### 2.3 The design I will spec, when we get there (not in R3–R6)
+
+- **Show the band only during a drag**: on `ACTION_DRAG_STARTED` from My Files, fade in a 1 cm visual band on the *cast* display (and on default only if the Phone is the source). Fade out on `ACTION_DRAG_ENDED`. It is drawn by the existing `DragOverlayHost`, no new window.
+- **Never make the band touchable.** It is `FLAG_NOT_TOUCHABLE`; the capture surface stays the existing 1×1 → `MATCH_PARENT` arm on `capture_armed`. This is what keeps One UI edge panels and normal taps working — the band looks like a target, the *interior* is the target.
+- **Metadata-only on the phone, lazy bytes from the Mac**: this is already the architecture. `drag_payload` carries name/mime/size, `DragReadyChip` pops, and bytes stream only when the user drags from the chip into Finder (`NSFilePromiseProvider` → `TransferEngine`). Nothing new needed; the band changes nothing about the wire.
+- **Edge placement**: right edge on DeX (uncontested), left+right on Mirror but inset by 58 px from the physical edge so we never sit on top of the system hot zone. That inset is a constant, not a preference.
+
+### 2.4 Verdict
+
+Continue R3–R6 as locked in `dca5db8`/`0869148`. **Do not adapt R2 into an edge-border overlay** — R2 is overlay scoping and it is correct as written. The band is a separate, small commit series *after* R6, and it depends on the overlay already being scoped per-display, which is exactly what R2 bought you.
+
+One thing from R2 to fix now, though, because it will bite R3: **`CAST_STATE.display_id` is `-1` at DeX start** since `cachedDexDisplayId` is only populated inside `sendAndroidKeyEvent`. Add a single resolution step at cast start — one `adb shell dumpsys window displays | …` call in the existing preflight/probe (which already does a combined `adb shell` round-trip, so it is one extra echo, not one extra process), cache it into `CastControlBar.shared.cachedDexDisplayId`, and send it in the first `CAST_STATE`. Until that lands, DeX overlay scoping silently falls back to default-only, which means **DeX drag cannot work at all** — so this is a blocker for R3, not a nicety.
+
+## Order of work
+
+1. `flag_cast_pacer = true`, 2-minute Mirror test (plus the two `dumpsys`/`/proc/net/dev` samples if it stalls).
+2. DeX `display_id` resolution at cast start (blocker for R3).
+3. R3 → R4 → R5 → R6, gates as in `dca5db8` §4.
+4. Only then: the edge band, as its own commit series.
+
+Report the pacer result before starting R3 — if the pacer is clean, the hotspot tier goes from "documented limit" back to "shippable", and that changes what we tell users on the amber chip.
