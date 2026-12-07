@@ -423,6 +423,68 @@ expect(!DragTargetPolicy.shouldUseSeamlessDrag(isWireless: false, itemCount: 1, 
 expect(DragTargetPolicy.lazyBatchSize(itemCount: 70) == 12, "lazy batch capped at 12")
 expect(DragTargetPolicy.lazyBatchSize(itemCount: 3) == 3, "lazy batch smaller than cap")
 
+// Phase 3A-R (R1) frozenCount, acceptsFolderEnumeration, decideDrop, transferShape, planBatch
+let fcHeaderWins = DragTargetPolicy.frozenCount(header: 70, clip: 9)
+expect(fcHeaderWins.count == 70 && fcHeaderWins.source == .header, "frozenCount prefers larger header")
+let fcTie = DragTargetPolicy.frozenCount(header: 12, clip: 12)
+expect(fcTie.count == 12 && fcTie.source == .header, "frozenCount tie prefers header")
+let fcClip = DragTargetPolicy.frozenCount(header: nil, clip: 27)
+expect(fcClip.count == 27 && fcClip.source == .clip, "frozenCount falls back to clip when header nil")
+let fcUnknown = DragTargetPolicy.frozenCount(header: 0, clip: -1)
+expect(fcUnknown.count == nil && fcUnknown.source == .unknown, "frozenCount 0/negative is unknown")
+
+expect(DragTargetPolicy.acceptsFolderEnumeration(frozenCount: 70, enumeratedCount: 70, distinctParentFolders: 1, hiddenExcluded: true),
+       "exact 70 enumeration accepted")
+expect(!DragTargetPolicy.acceptsFolderEnumeration(frozenCount: 70, enumeratedCount: 75, distinctParentFolders: 1, hiddenExcluded: true),
+       "over-enumerated 75 vs 70 refused (exact equality required)")
+expect(!DragTargetPolicy.acceptsFolderEnumeration(frozenCount: 70, enumeratedCount: 70, distinctParentFolders: 2, hiddenExcluded: true),
+       "multi-folder refused")
+expect(!DragTargetPolicy.acceptsFolderEnumeration(frozenCount: nil, enumeratedCount: 70, distinctParentFolders: 1, hiddenExcluded: true),
+       "unknown frozen count refused")
+expect(!DragTargetPolicy.acceptsFolderEnumeration(frozenCount: 70, enumeratedCount: 70, distinctParentFolders: 1, hiddenExcluded: false),
+       "hidden not excluded refused")
+expect(DragTargetPolicy.acceptsFolderEnumeration(frozenCount: 100_000, enumeratedCount: 100_000, distinctParentFolders: 1, hiddenExcluded: true),
+       "100k cap accepted")
+expect(!DragTargetPolicy.acceptsFolderEnumeration(frozenCount: 100_001, enumeratedCount: 100_001, distinctParentFolders: 1, hiddenExcluded: true),
+       "100,001 over cap refused")
+
+expectEqual(DragTargetPolicy.decideDrop(frozenCount: 70, resolvedCount: 9, distinctParentFolders: 1, enumeratedCount: 70, hiddenExcluded: true),
+            .readyFolder(count: 70), "70 selected / 9 visible / 70 folder → readyFolder")
+expectEqual(DragTargetPolicy.decideDrop(frozenCount: 3000, resolvedCount: 9, distinctParentFolders: 1, enumeratedCount: 5000, hiddenExcluded: true),
+            .refuse(.folderMismatch), "3000-of-5000 subset → refuse folderMismatch")
+expectEqual(DragTargetPolicy.decideDrop(frozenCount: 70, resolvedCount: 9, distinctParentFolders: 2, enumeratedCount: 70, hiddenExcluded: true),
+            .refuse(.multiFolder), "multi-folder → refuse multiFolder")
+expectEqual(DragTargetPolicy.decideDrop(frozenCount: nil, resolvedCount: 9, distinctParentFolders: 1, enumeratedCount: 70, hiddenExcluded: true),
+            .refuse(.countUnknown), "unknown count → refuse countUnknown")
+expectEqual(DragTargetPolicy.decideDrop(frozenCount: 0, resolvedCount: 0, distinctParentFolders: 0, enumeratedCount: 0, hiddenExcluded: true),
+            .refuse(.noItems), "0 items → refuse noItems")
+expectEqual(DragTargetPolicy.decideDrop(frozenCount: 9, resolvedCount: 9, distinctParentFolders: 1, enumeratedCount: 50, hiddenExcluded: true, source: .header),
+            .ready(count: 9, source: .header), "9-of-50 all visible → ready")
+expectEqual(DragTargetPolicy.decideDrop(frozenCount: 100_001, resolvedCount: 9, distinctParentFolders: 1, enumeratedCount: 100_001, hiddenExcluded: true),
+            .refuse(.tooMany), "over 100k cap → refuse tooMany")
+
+expectEqual(DragTargetPolicy.transferShape(itemCount: 499), .perItem, "499 items → perItem")
+expectEqual(DragTargetPolicy.transferShape(itemCount: 500), .perItem, "500 items → perItem")
+expectEqual(DragTargetPolicy.transferShape(itemCount: 501), .singleDirectory, "501 items → singleDirectory")
+expectEqual(DragTargetPolicy.transferShape(itemCount: 3000), .singleDirectory, "3000 items → singleDirectory")
+expectEqual(DragTargetPolicy.transferShape(itemCount: 100_000), .singleDirectory, "100k items → singleDirectory")
+
+let mixedBatch: [DragTargetPolicy.BatchItem] = (0..<20).map { idx in
+    if idx == 0 { return .init(index: idx, sizeBytes: 0, isDir: true) }
+    if idx == 1 { return .init(index: idx, sizeBytes: 0, isDir: false) }
+    return .init(index: idx, sizeBytes: 1_000_000, isDir: false)
+}
+let wirelessPlan = DragTargetPolicy.planBatch(items: mixedBatch, isWireless: true)
+expectEqual(wirelessPlan.metadataOnlyIndices, [0, 1], "dirs and 0-byte items are metadata-only")
+expectEqual(wirelessPlan.preStageIndices.count, 8, "wireless pre-stage stops at 8 MB budget")
+expectEqual(wirelessPlan.preStageTotalBytes, 8_000_000, "wireless pre-stage total <= 8 MB")
+expectEqual(wirelessPlan.lazyIndices.count, 10, "remaining items stay lazy")
+
+let manySmall: [DragTargetPolicy.BatchItem] = (0..<20).map { .init(index: $0, sizeBytes: 10_000, isDir: false) }
+let smallPlan = DragTargetPolicy.planBatch(items: manySmall, isWireless: true)
+expectEqual(smallPlan.preStageIndices.count, 12, "wireless pre-stage capped at 12 items")
+expectEqual(smallPlan.lazyIndices.count, 8, "items 12..19 stay lazy")
+
 // Verify the 26-combination matrix never overflows 208 B (overflow fallback never fires).
 let twentySixCombos: [(label: String, profile: String, dex: Bool, wireless: Bool, hotspot: Bool, is24GHz: Bool, dual: Bool, freq: Int, bitrate: Int, fps: Int, audio: Bool, turnOff: Bool, hid: Bool)] = [
     ("usb_mirror_auto_def", "auto", false, false, false, false, false, 0, 8, 60, true, false, false),
