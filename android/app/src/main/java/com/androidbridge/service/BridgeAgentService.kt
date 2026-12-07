@@ -252,12 +252,15 @@ class BridgeAgentService : Service() {
         displayId: Int = Display.DEFAULT_DISPLAY,
         displayWidth: Int = 0,
         displayHeight: Int = 0,
+        countSource: String = "unknown",
     ) {
         val nowMs = System.currentTimeMillis()
         val msg = JsonObject().apply {
             addProperty("type", "drag_started")
             addProperty("dragId", dragId)
             addProperty("estimatedCount", estimatedCount)
+            addProperty("reportedCount", estimatedCount)
+            addProperty("countSource", countSource)
             addProperty("dropNormX", dropNormX)
             addProperty("dropNormY", dropNormY)
             addProperty("displayId", displayId)
@@ -269,13 +272,25 @@ class BridgeAgentService : Service() {
             add("mimeTypes", arr)
         }
         broadcastJson(msg)
-        Log.i(TAG, "[latency] drag_started tsMs=$nowMs dragId=$dragId display=$displayId (${displayWidth}x${displayHeight}) dropNorm=($dropNormX,$dropNormY)")
+        Log.i(TAG, "[latency] drag_started tsMs=$nowMs dragId=$dragId display=$displayId (${displayWidth}x${displayHeight}) reportedCount=$estimatedCount countSource=$countSource dropNorm=($dropNormX,$dropNormY)")
+    }
+
+    private fun freezeCount(header: Int?, clip: Int?): Pair<Int?, String> {
+        val h = header?.takeIf { it > 0 }
+        val c = clip?.takeIf { it > 0 }
+        return when {
+            h != null && c != null -> if (h >= c) h to "header" else c to "clip"
+            h != null -> h to "header"
+            c != null -> c to "clip"
+            else -> null to "unknown"
+        }
     }
 
     fun registerDragPayload(
         dragId: String,
         permissions: DragAndDropPermissions?,
         items: List<DragItemEntry>,
+        countSource: String = "unknown",
     ) {
         dragSessions[dragId]?.permissions?.let {
             try {
@@ -299,6 +314,9 @@ class BridgeAgentService : Service() {
                     addProperty("mime", item.mime)
                     addProperty("size", item.size)
                     addProperty("isDir", item.isDir)
+                    if (!item.localPath.isNullOrEmpty()) {
+                        addProperty("path", item.localPath)
+                    }
                 },
             )
         }
@@ -307,10 +325,33 @@ class BridgeAgentService : Service() {
             addProperty("type", "drag_payload")
             addProperty("dragId", dragId)
             addProperty("tsMs", nowMs)
+            addProperty("countSource", countSource)
             add("items", arr)
         }
         broadcastJson(msg)
-        Log.i(TAG, "[latency] drag_payload tsMs=$nowMs dragId=$dragId count=${items.size}")
+        Log.i(TAG, "[latency] drag_payload tsMs=$nowMs dragId=$dragId countSource=$countSource count=${items.size}")
+    }
+
+    private fun broadcastDragRefusal(
+        dragId: String,
+        reason: String,
+        reportedCount: Int,
+        resolvedCount: Int,
+        folderCount: Int,
+    ) {
+        val nowMs = System.currentTimeMillis()
+        val msg = JsonObject().apply {
+            addProperty("type", "drag_payload")
+            addProperty("dragId", dragId)
+            addProperty("tsMs", nowMs)
+            addProperty("found", false)
+            addProperty("reason", reason)
+            addProperty("reportedCount", reportedCount)
+            addProperty("resolvedCount", resolvedCount)
+            addProperty("folderCount", folderCount)
+        }
+        broadcastJson(msg)
+        Log.w(TAG, "drag_payload REFUSED dragId=$dragId reason=$reason reportedCount=$reportedCount resolvedCount=$resolvedCount folderCount=$folderCount")
     }
 
     fun notifyDragEnded(dragId: String, success: Boolean) {
@@ -580,6 +621,8 @@ class BridgeAgentService : Service() {
         private var params: WindowManager.LayoutParams = makeIdleParams()
         private var attached = false
         private var activeDragId = ""
+        private var frozenReportedCount: Int? = null
+        private var frozenCountSource: String = "unknown"
 
         private fun displaySizePx(): Pair<Int, Int> {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -708,11 +751,16 @@ class BridgeAgentService : Service() {
                     if (desc != null) {
                         for (i in 0 until desc.mimeTypeCount) mimes.add(desc.getMimeType(i))
                     }
+                    val headerCount = BridgeAccessibilityService.readSelectionHeaderCount(display.displayId)
+                    val clipCount = event.clipData?.itemCount?.takeIf { it > 0 }
+                    val (frozen, source) = freezeCount(headerCount, clipCount)
+                    frozenReportedCount = frozen
+                    frozenCountSource = source
                     // STAGE 2: Stay 1x1 alpha=0.01 while dragging inside Mirror/DeX so intra-phone drags are untouched.
                     val (nx, ny) = normalizedDropCenter()
                     val (dw, dh) = displaySizePx()
-                    notifyDragStarted(dragId, mimes, maxOf(1, mimes.size), nx, ny, display.displayId, dw, dh)
-                    Log.i(TAG, "overlay ACTION_DRAG_STARTED display=${display.displayId} (${dw}x${dh}) dragId=$dragId norm=($nx,$ny) mimes=$mimes")
+                    notifyDragStarted(dragId, mimes, frozen ?: -1, nx, ny, display.displayId, dw, dh, countSource = source)
+                    Log.i(TAG, "overlay ACTION_DRAG_STARTED display=${display.displayId} (${dw}x${dh}) dragId=$dragId frozen=$frozen source=$source header=$headerCount clip=$clipCount")
                     true
                 }
 
@@ -720,13 +768,13 @@ class BridgeAgentService : Service() {
 
                 DragEvent.ACTION_DROP -> {
                     val dragId = activeDragId.ifEmpty { UUID.randomUUID().toString() }
+                    val frozen = frozenReportedCount
+                    val countSource = frozenCountSource
                     val clip = event.clipData
                     val pending = mutableListOf<PendingDropUri>()
                     if (clip != null) {
                         for (i in 0 until clip.itemCount) {
                             val uri = clip.getItemAt(i)?.uri ?: continue
-                            // FIX-P1-A: Acquire fast metadata + kernel ParcelFileDescriptor synchronously
-                            // BEFORE onDragEvent(ACTION_DROP) returns so transient URI grants cannot be revoked.
                             pending.add(capturePendingDropUri(i, uri))
                         }
                     }
@@ -734,12 +782,61 @@ class BridgeAgentService : Service() {
                     if (pending.isNotEmpty()) {
                         serviceScope.launch {
                             val resolved = pending.map { finalizePendingDropUri(dragId, it) }
-                            if (resolved.isNotEmpty()) {
-                                registerDragPayload(dragId, null, resolved)
+                            val parentPaths = resolved.mapNotNull { entry ->
+                                entry.localPath?.let { File(it).parentFile?.canonicalPath }
+                            }.distinct()
+                            val distinctParents = parentPaths.size
+                            var enumeratedFiles: List<File> = emptyList()
+                            if (distinctParents == 1) {
+                                val commonDir = resolveSafePath(parentPaths.first())
+                                if (commonDir != null && commonDir.isDirectory) {
+                                    enumeratedFiles = commonDir.listFiles()
+                                        ?.filter { !it.name.startsWith(".") && !Files.isSymbolicLink(it.toPath()) }
+                                        ?.sortedByDescending { it.lastModified() }
+                                        ?: emptyList()
+                                }
+                            }
+                            val cap = 100_000
+                            val enumeratedCount = enumeratedFiles.size
+                            val resolvedCount = resolved.size
+                            when {
+                                resolvedCount == 0 && enumeratedCount == 0 -> {
+                                    broadcastDragRefusal(dragId, "no_items", frozen ?: -1, resolvedCount, enumeratedCount)
+                                }
+                                frozen == null || frozen <= 0 -> {
+                                    broadcastDragRefusal(dragId, "count_unknown", -1, resolvedCount, enumeratedCount)
+                                }
+                                distinctParents > 1 -> {
+                                    broadcastDragRefusal(dragId, "multi_folder", frozen, resolvedCount, enumeratedCount)
+                                }
+                                frozen > cap || enumeratedCount > cap -> {
+                                    broadcastDragRefusal(dragId, "too_many", frozen, resolvedCount, enumeratedCount)
+                                }
+                                enumeratedCount == frozen -> {
+                                    val enumEntries = enumeratedFiles.mapIndexed { idx, f ->
+                                        DragItemEntry(
+                                            index = idx,
+                                            uri = Uri.fromFile(f),
+                                            name = f.name,
+                                            mime = guessMime(f),
+                                            size = if (f.isFile) f.length() else 0L,
+                                            isDir = f.isDirectory,
+                                            localPath = f.canonicalPath,
+                                        )
+                                    }
+                                    registerDragPayload(dragId, null, enumEntries, countSource = "folder_enumeration")
+                                }
+                                resolvedCount == frozen -> {
+                                    registerDragPayload(dragId, null, resolved, countSource = countSource)
+                                }
+                                else -> {
+                                    broadcastDragRefusal(dragId, "folder_mismatch", frozen, resolvedCount, enumeratedCount)
+                                }
                             }
                         }
                         true
                     } else {
+                        broadcastDragRefusal(dragId, "no_items", frozen ?: -1, 0, 0)
                         false
                     }
                 }
@@ -748,6 +845,8 @@ class BridgeAgentService : Service() {
                     shrinkToIdle()
                     val dragId = activeDragId
                     activeDragId = ""
+                    frozenReportedCount = null
+                    frozenCountSource = "unknown"
                     if (dragId.isNotEmpty()) {
                         notifyDragEnded(dragId, event.result)
                     }
@@ -1527,32 +1626,13 @@ class BridgeAgentService : Service() {
 
                     val resolvedFiles = LinkedHashMap<String, File>()
                     var checkedCount = 0
-                    var selectAllExpanded = false
+                    val selectAllExpanded = false
                     if (action == "send") {
                         val snap = BridgeAccessibilityService.findCheckedSelection(dexMode)
                         checkedCount = snap.groups.size
                         if (snap.groups.isNotEmpty()) {
                             for (f in resolveLabelGroupsBatch(snap.groups)) {
                                 resolvedFiles[f.canonicalPath] = f
-                            }
-                        }
-                        // If 'Select all' is checked and all visible resolved items come from the same
-                        // folder, expand to include all non-hidden items in that folder (supports 100+ items).
-                        if (snap.selectAllChecked && resolvedFiles.isNotEmpty()) {
-                            val parents = resolvedFiles.values.mapNotNull { it.parentFile?.canonicalPath }.distinct()
-                            if (parents.size == 1) {
-                                val commonDir = resolveSafePath(parents.first())
-                                if (commonDir != null && commonDir.isDirectory) {
-                                    commonDir.listFiles()
-                                        ?.filter { !it.name.startsWith(".") && !Files.isSymbolicLink(it.toPath()) }
-                                        ?.sortedByDescending { it.lastModified() }
-                                        ?.forEach { f ->
-                                            if (f.exists()) {
-                                                resolvedFiles[f.absolutePath] = f
-                                            }
-                                        }
-                                    selectAllExpanded = true
-                                }
                             }
                         }
                     }
