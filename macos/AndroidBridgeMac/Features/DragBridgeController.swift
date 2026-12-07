@@ -388,37 +388,58 @@ final class DragBridgeController: NSObject {
             return
         }
 
-        let preStageMaxBytes: Int64 = 25 * 1024 * 1024
-        let stageRoot = Self.dragStagingDir(for: dragId)
-        try? FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+        let isWireless = ScreenMirrorWindow.shared.isWirelessCastActive
+        let batchItems = items.map { DragTargetPolicy.BatchItem(index: $0.index, sizeBytes: $0.size, isDir: $0.isDir) }
+        let plan = DragTargetPolicy.planBatch(items: batchItems, isWireless: isWireless)
+        let preStageSet = Set(plan.preStageIndices)
+        NSLog(
+            "[DragBridge] batch_plan dragId=%@ wireless=%@ total=%d preStage=%d lazy=%d metaOnly=%d preStageBytes=%lld",
+            dragId,
+            isWireless ? "true" : "false",
+            items.count,
+            plan.preStageIndices.count,
+            plan.lazyIndices.count,
+            plan.metadataOnlyIndices.count,
+            plan.preStageTotalBytes
+        )
+
         let store = self.preStagedStore
         let stageGroup = DispatchGroup()
         var stagingCount = 0
-        for item in items where !item.isDir && item.size > 0 && item.size <= preStageMaxBytes {
-            let key = "\(dragId)#\(item.index)"
-            let itemDir = stageRoot.appendingPathComponent("\(item.index)", isDirectory: true)
-            try? FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
-            let safeName = Self.sanitizedLeafName(item.name)
-            let dest = itemDir.appendingPathComponent(safeName)
-            stagingCount += 1
-            stageGroup.enter()
-            TransferEngine.shared.fetch(
-                source: .dragItem(dragId: dragId, index: item.index),
-                isDir: false,
-                expectedSize: item.size,
-                to: dest
-            ) { err in
-                if err == nil {
-                    store.set(key, dest)
+        if !preStageSet.isEmpty {
+            let stageRoot = Self.dragStagingDir(for: dragId)
+            try? FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+            for item in items where preStageSet.contains(item.index) {
+                let key = DragTargetPolicy.promiseKey(dragId: dragId, index: item.index)
+                let itemDir = stageRoot.appendingPathComponent("\(item.index)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+                let safeName = Self.sanitizedLeafName(item.name)
+                let dest = itemDir.appendingPathComponent(safeName)
+                stagingCount += 1
+                stageGroup.enter()
+                TransferEngine.shared.fetch(
+                    source: .dragItem(dragId: dragId, index: item.index),
+                    isDir: false,
+                    expectedSize: item.size,
+                    to: dest
+                ) { err in
+                    if err == nil {
+                        store.set(key, dest)
+                    }
+                    stageGroup.leave()
                 }
-                stageGroup.leave()
             }
         }
 
         let launchNow: @MainActor () -> Void = { [weak self] in
             guard let self, !self.macSessionActive, self.activeDragId == dragId else { return }
             let mouseStillDown = (NSEvent.pressedMouseButtons & 1) != 0
-            if mouseStillDown {
+            let allowSeamless = DragTargetPolicy.shouldUseSeamlessDrag(
+                isWireless: isWireless,
+                itemCount: items.count,
+                phoneDragActive: self.phoneDragActive
+            )
+            if mouseStillDown && allowSeamless {
                 self.startSeamlessMacDrag(dragId: dragId, items: items)
             } else {
                 DragReadyChip.shared.showDragItems(dragId: dragId, items: items, near: NSEvent.mouseLocation) { key in
@@ -430,8 +451,9 @@ final class DragBridgeController: NSObject {
         }
 
         if stagingCount > 0 {
+            let waitMs = min(220, 40 + 6 * stagingCount)
             DispatchQueue.global(qos: .userInitiated).async {
-                _ = stageGroup.wait(timeout: .now() + .milliseconds(220))
+                _ = stageGroup.wait(timeout: .now() + .milliseconds(waitMs))
                 Task { @MainActor in launchNow() }
             }
         } else {
@@ -803,7 +825,7 @@ final class DragBridgeController: NSObject {
                 : (UTType(mimeType: item.mime)?.identifier
                     ?? UTType(filenameExtension: (item.name as NSString).pathExtension)?.identifier
                     ?? UTType.data.identifier)
-            if let stagedURL = store.get("\(dragId)#\(item.index)"),
+            if let stagedURL = store.get(DragTargetPolicy.promiseKey(dragId: dragId, index: item.index)),
                FileManager.default.fileExists(atPath: stagedURL.path) {
                 usedFileURLWriter = true
                 writers.append((item, uti, stagedURL))
