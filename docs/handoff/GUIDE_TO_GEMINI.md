@@ -1903,3 +1903,106 @@ D3 is the one that matters most: it is the only check that proves we now *refuse
 - Folder-splitting or archive-on-the-fly for >100-item drops.
 
 Phase 3B opens after D1–D8 are green, and it will start from the now-tested `planBatch` and `verdict`, not from a rewrite of `DragBridgeController`.
+# PHASE 3A — SUPERSEDED. Read this first, then build 3A-R.
+
+You are right on every point, and two of my 3A tasks were wrong in the way that matters: they **made the limitation explicit instead of removing it**. The amber "Only X of Y" chip was me building a graceful failure for something you told me to fix. Scratch that. This section replaces 3A's §1 and §3.
+
+## 1. Why the visible-only selection happens (verified in the code, not guessed)
+
+`BridgeAccessibilityService.findCheckedSelection` (`:520-636`) can only see what is **on screen**: it walks the accessibility tree of the active windows and collects nodes where `node.isCheckable && node.isChecked`. A `RecyclerView` that has scrolled 60 rows off-screen has recycled those rows — the `AccessibilityNodeInfo` objects do not exist, so nothing can be read from them. Confirmed by `8bdbd92`: My Files exposes `494 selected` in the action-mode header while only 9 checked rows are exposed.
+
+Everything downstream inherits that ceiling:
+- `resolve_file_at_point` → `checkedGroups` = 9, `selectAllExpanded` = false (9 items are in one folder but nothing says "everything is selected") → `found:true` with 9.
+- `B5` `"Select all"` expansion only fires when the Select-All checkbox was *pressed* and the checkable detection actually saw it — it is a heuristic on top of a 9-item snapshot, so it silently does nothing in your exact scenario (70 items scrolled).
+
+So the file list we ship is correct-but-incomplete, and there is no way to make it complete by reading the screen harder. The screen genuinely does not contain the information.
+
+## 2. The one place the count actually lives, and the transition we must catch
+
+The action-mode header (`"70 selected"`) is visible and accessible while the selection is live. **The moment you drop, My Files tears down that action mode** and with it the header. That is why a post-drop count is always `unknown`.
+
+So the rule is: **count at drag start, freeze it, and make the live drag carry the number.**
+
+Phone-side, `DragOverlayHost.onDragEvent` already receives `ACTION_DRAG_STARTED` from the local drag (it is the only local receiver of our overlays, lines ~695-750). At that instant:
+
+1. Read the My Files action-mode header for the active display: package + `action_mode_bar` + a title node, in that order of specificity. Parse exactly one bounded positive integer; conflicting or ambiguous values are `unknown` (never "assume").
+2. Store `{reportedCount, countSource="header"|"select_all"|"unknown", timestamp}`.
+3. Ship it in `notifyDragStarted` as `reportedCount`. **`ACTION_DRAG_STARTED` also delivers `ClipData` with `itemCount` and URIs on API 24+** — `DragEvent.getClipData()` is populated by the framework during the drag, not only at drop. Sample `clipDescription`/`clipData.itemCount` here too and keep whichever is larger (`header` > `clip` > `unknown`). This alone may make most multi-selections exact without any accessibility work, and it costs nothing.
+4. **Freeze after drop.** Once `ACTION_DROP` arrives, stop trusting any re-read. The frozen number is the contract.
+
+If `reportedCount` is known and `resolved < reported`, the phone now has a legitimate, real answer instead of a riddle: the selection is larger than what the tree exposes, and **the correct behaviour is not to ship a partial set**. See §3.
+
+## 3. Correct behaviour when the screen cannot answer: resolve the folder, not the visible rows
+
+For the case you described (70 selected, 9 visible, all in one folder — the normal case because multi-select in My Files happens inside one list):
+
+- If `countSource == "select_all"` **or** the frozen header count exceeds what the tree exposes **and** every resolvable member shares one parent folder **and** `listFiles()` on that folder returns ≥ `reportedCount` non-hidden entries → **take the folder enumeration as the payload**: contents sorted by `lastModified` desc, capped at 500, and label the result `countSource = "folder_enumeration"` with `reportedCount` from the header.
+- Otherwise (multi-folder selection, unknown count, or enumeration short) → **do not ship a partial set**. Return `found:false` with a structured reason and let the existing `Share → AndroidBridge` path handle it. Silent 9-of-70 dies here, permanently.
+
+This is explicitly *not* "use Android Bridge for the full batch". It is: the phone resolves the real set at drop time from storage, using the dragged items' folder as the anchor — the same thing Finder does when you drag a folder. Our existing constraint "don't treat `listFiles()` alone as proof of complete expansion" still holds: enumeration is only accepted when it can be **proven** to cover the frozen count for a single folder.
+
+Important honesty note: if the selection spans **multiple folders**, no enumeration can reconstruct it, and I will not invent a heuristic. That case returns `found:false` with a clear reason. Given how My Files works, that case requires deliberate cross-folder multi-select, which is rare and recoverable via Share.
+
+## 4. DeX "Send File Under Cursor" must leave the screen
+
+Separate, real defect, and you are right that it contradicts the design. `BridgeAgentService.reconcileDragOverlays` (`:418`) hard-skips every non-default display:
+
+```kotlin
+if (id != Display.DEFAULT_DISPLAY) continue   // "Never attach DragOverlayHost to DeX or scrcpy virtual displays"
+```
+
+That comment's rationale was avoiding touch/overlay collisions during casts. The consequence is that on a DeX virtual display there is **no overlay**, so the only way to get files out is the right-click menu. Fix, in the same policy style used elsewhere:
+
+- Attach `DragOverlayHost` to the **default display plus the active cast display** — which is exactly `DragTargetPolicy.allowedOverlayDisplays(defaultDisplayId:activeCastDisplayId:discovered:)`, already written and already tested.
+- Keep the 1×1 alpha-0.01 idle state and the "arm to MATCH_PARENT only on `capture_armed`" behaviour untouched, so intra-phone drags stay invisible.
+- The Mac already knows which display it is driving; it must tell the phone at cast start (`display_id` in the existing `CAST_STATE` payload) so the overlay scoping has a real number instead of a guess.
+- Add the test the policy already anticipates: `shouldAcknowledgeCaptureArm(displayMatchesRequest:)` must gate the ACK, so a stolen or mis-scoped overlay cannot silently accept a drop on the wrong display.
+
+Result: in DeX you drag from the DeX window, the overlay arms on the DeX display, and 70 items come across as 70 — no right-click menu needed.
+
+## 5. The amber chip doesn't appear — one-line diagnosis, and its fate
+
+`DragReadyChip` is only shown from `handleResolvedFilesSend` (`DragBridgeController.swift:559`) and `handleDragPayload` (`:360`). The right-click path posts `resolve_file_at_point`, and `BridgeAgentService` replies with `sendJson(...)` — **not** `broadcastJson(...)` (`:1585` onward). `sendJson` targets the calling client; if that reply lands on a connection the FeatureRouter dropped (or before `handleResolvedFilesSend` was wired for that sender), the chip never pops. That is the mechanism, and it also explains the intermittent "sometimes it appears".
+
+It does not need fixing as a feature: **the right-click path is not the product**. Once §3/§4 land, the chip is only a post-drop affordance, and a `.partial` drop does not produce a chip at all — it produces no promises and one honest log line. I am removing the amber warning from 3A entirely.
+
+## 6. Revised 3A-R commits
+
+| # | Commit | Files | Purpose |
+|---|---|---|---|
+| R1 | `test(drag): frozen count + folder enumeration policy` | `DragTargetPolicy.swift`, `macos/Tests/CastMappingTests/main.swift` | pure: `frozenCount(header:clip:)`, `canEnumerateFolder(reported:resolved:singleParent:enumerated:)`, `overlayDisplayScope(...)`; replaces 3A's verdict-as-gate with verdict-as-provenance |
+| R2 | `feat(overlay): scope DragOverlayHost to default + cast display` | `BridgeAgentService.kt` | §4; uses the tested policy; `CAST_STATE` carries `display_id` |
+| R3 | `feat(agent): freeze selection count at drag start, enumerate folder at drop` | `BridgeAgentService.kt`, `BridgeAccessibilityService.kt` | `ACTION_DRAG_STARTED` count (header → clip → unknown), freeze at drop, `folder_enumeration` acceptance rule |
+| R4 | `fix(drag): never ship a partial set; no promise until the count is proven** | `DragBridgeController.swift` | unresolved/unknown ⇒ no promises, `recordActivity` one line; removes the amber partial chip |
+| R5 | `perf(drag): batch plan for pre-staging` | `DragBridgeController.swift` | 3A's A2 stays as written (≤12 items / 8 MB wireless) |
+
+## 7. Verification for 3A-R (replaces D3, D4)
+
+| # | Check | Pass |
+|---|---|---|
+| R-D1 | `run_cast_mapping_tests.command` | exit 0, new policy cases, `BUDGET` 191–192 unchanged |
+| R-D2 | **your exact scenario**: 70 selected in one My Files folder, only ~9 visible, drag from the Mirror window into Finder | **70 files land in Finder**; log shows `reportedCount=70 source=folder_enumeration resolved=70`; no chip; no partial |
+| R-D3 | same in **DeX**, dragged from the DeX window (no right-click) | identical result via the DeX-display overlay |
+| R-D4 | multi-folder selection | `found:false`, one log line, zero files, zero promises — honest refusal, not 9 files |
+| R-D5 | single file drag, Mirror and DeX | unchanged from `Perfect 2` feel |
+| R-D6 | cast health: 60 s wireless Mirror and a DeX session, drag during both | fps unaffected, no cast restart, no orphan |
+| R-D7 | `bridge_doctor.sh --offline` | exit 0 |
+
+## 8. DeX window going blank after 1–2 minutes — this is a separate bug, do it first if you prefer
+
+Symptom + timing points at the phone's own display power policy, not scrcpy crashing: the S24 screen times out (`screen_off_timeout`, typically 30 s–2 min), the panel powers off, and with `-S`/no `--stay-awake` the virtual display loses its content source — you get a black window while the process is still alive.
+
+Checks, in order (each is one command, no matrix):
+
+1. `adb shell settings get system screen_off_timeout` — if it is ~60000–120000, the timing matches your 1–2 minutes exactly.
+2. Reproduce and watch, during the blank window: `adb shell dumpsys display | grep -i 'mScreenState\|state='` and `adb shell dumpsys power | grep -i 'Display Power\|mWakefulness'`.
+3. `adb logcat -d -s DisplayPowerController SurfaceFlinger | tail -50` around the blank moment.
+
+Fix, if confirmed: DeX casts must keep the **virtual display's** power on without waking the phone's panel. Two candidate levers, cheapest first:
+
+- `--keep-active` is currently omitted whenever `-S` is set (that was deliberate: `--keep-active` pokes the panel). For DeX specifically, the panel-off and virtual-display-on states are independent — so the option is `--keep-active` on **DeX only**, and verify the physical panel still stays dark. If `userActivity()` wakes the panel, drop it and use lever 2.
+- `cmd display power-on <virtualDisplayId>` via ADB at cast start (Android 15+ has `cmd display power-on/off`, per scrcpy's docs), scoped to the DeX display id only.
+
+Both are ≤3 lines in `buildArguments`/cast start and both are verifiable in the same 2-minute window. Ship whichever survives "panel stays dark, DeX stays alive".
+
+Note: this touches `buildArguments`, which 3A-R otherwise does not. Keep it as its own commit (`fix(dex): keep virtual display powered without waking the panel`) so it can be reverted independently of the drag work.
