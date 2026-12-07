@@ -1132,3 +1132,88 @@ Two runs because one clean run at a locked/unknown precondition is what got us h
 | fails with stalls (AF confirmed `no_audio_expected=1`) | fails with stalls | I stop. `--no-audio` is no longer sufficient, three steps of elimination were confounded by invalid runs, and the whole diagnosis needs one more pass before any build |
 
 **Nothing else moves until this is answered.** 4B is not started, `CastLinkKeeper` is not started, the flag stays `false`. And `4A-5` / `4A-6` are already good and do not need repeating — but note they passed for a build whose audio behaviour has not yet been demonstrated, so they are necessary, not sufficient.
+
+---
+
+# FINAL VERDICT — revert 4A, stop treating this as a scrcpy problem, keep the harness
+
+Base: `b5dea94`. Step 4A (`dcc3385`) is measured. This closes the wireless investigation that started at the architecture brief and does not open a new one.
+
+## 1. Answer 1: yes, revert 4A
+
+Both re-runs failed with `no_audio_expected=1` confirmed at all four checkpoints — `in_standby=none(t=0,f=0)` — so the audio variable was genuinely absent and the freeze still happened:
+
+- `4A-1a`: 5 stalls, 242 timeouts (**3.34 %**), `p95=108.5 ms`, **8 zero-fps seconds**
+- `4A-1b`: 2 raw stalls, 72 timeouts, **32 zero-fps seconds** (`Window 0/0/61 fps`), `en0_in_min=0/s`, Mac `scrcpy` hung to `SIGKILL`
+
+Audio had nothing to do with it. Revert the one `scrcpyAudio` constant and keep wireless audio exactly as it is on `b5dea94`. Do not leave a silent-audio regression that buys nothing.
+
+`4A-4` (USB Mirror `86 B` / DeX `130 B`, `REMOTE_SUBMIX` reading frames) and `4A-5`/`4A-6` all passed and only confirm what we already knew: **USB is healthy and unaffected.** Nothing there needs reverting.
+
+Keep, do not clean up: `tools/link_matrix.command`, `tools/link_doctor`/`lag_doctor` changes, the `LinkKeepAlive` scaffolding (flag `false`), and all `reports/`. They are the only instruments that produced a defensible answer here, and they will be needed to validate anything that replaces the wireless path.
+
+## 2. What the investigation actually established
+
+Nine arms, four sessions, every precondition now enforced as a refusal:
+
+| Killed | By |
+|---|---|
+| `WIFI_MODE_FULL_LOW_LATENCY` + 5 Hz app traffic | Step 1 (froze with the lock held) |
+| bandwidth / bitrate / QoS / TLS | Step 2A (froze at 369–506/s, clean at 634–742/s) |
+| thermals as cause | Step 3 live sample clean at `WIFI 64.8 °C`; 4A failing at 49.7 °C |
+| camera pipeline | Step 2B `D` clean when cool |
+| audio capture, `playback` route, `--audio-dup` | Steps 2B/3/4A — including `--no-audio` with zero capture threads |
+| `--keep-active`, 5 Hz, 50 Hz heartbeats | Step 3 (`I`, `H`, `M` all froze) |
+| profile / airtime shaping (`-b 4M -m 1600`) | Steps 3 `J`, 4A |
+| muted playback (D1) | Step 3 `L 2` (`out:yes/0t`, still 13 stalls) |
+
+One shared shape: **every failure is on `swlan0`, the SoftAP/hotspot interface, one-way, return-path dead, while the phone keeps encoding and the Mac keeps transmitting at 100 %.** That is a Samsung AP-side power/scheduling policy on the hotspot interface, not a property of the client or the codec. We are not going to reach inside it from a userspace Android app, and every attempt to date has been an attempt to *influence* it indirectly — which is exactly why nine arms produced nine failures.
+
+### On `bixby.wakeup` / `sys_mic_t=1` — not causal, and not worth chasing
+
+It appeared in **both** 4A runs, and both failed. It was reported as absent from the clean Step 3 live sample. That is a two-point correlation on a background service that fires on any speaker output, and it cannot explain the one-way `swlan0` return-path collapse in Step 1 (where no Bixby capture was observed at all). Chasing it would mean fighting a Samsung system service we cannot disable from our app, in exchange for a hypothesis with no mechanism behind it. **Drop it.**
+
+## 3. Answer 2: the transport recommendation
+
+**Two-tier by design, and the tier boundary is measured, not guessed:**
+
+| Tier | Transport | Audio | Status |
+|---|---|---|---|
+| **USB** | `scrcpy` over USB ADB, exactly as `b5dea94` | full, `REMOTE_SUBMIX` | **keep untouched.** `4A-4` proves it is healthy |
+| **Clean Wi-Fi** | `scrcpy` over TCP ADB, full audio | full | **keep.** A normal router/LAN is not this SoftAP; unknown until measured, and nothing suggests it fails |
+| **S24 hotspot (SoftAP)** | **not `scrcpy` over TCP over `swlan0`** | see §4 | this is the tier that is structurally broken |
+
+The honest statement of the third row: `swlan0` on this device does not sustain a single long-lived TCP flow for 3 minutes. Every scrcpy-side lever is now spent. Continuing to tune flags against a one-way radio stall is not engineering, it is sampling noise — Step 3's `H 1` vs `H 2` (2 stalls vs 9 with identical flags) is the cleanest proof of that.
+
+## 4. On the UDP+FEC prototype: it is evidence, not a plan
+
+Your standalone prototype (`102–121 fps`, `6–10 ms`, 0 % on this same hotspot) is the single most useful data point in the whole investigation, and it should not be thrown away. But before it becomes an architecture it has to answer the only question that matters: **`102–121 fps` of what, and did that harness also move audio?**
+
+The failure mode we measured is the *return path* dying while the phone keeps encoding. A pure-fps UDP harness has no return path to die — unacknowledged datagrams cannot stall, and loss simply disappears from the stat. So 0 % loss may mean "the radio is fine under UDP" or it may mean "the harness could not see loss". I am not going to recommend rebuilding the transport on a measurement that is structurally blind to the failure we are trying to fix.
+
+**So: one short experiment, not a rewrite.** Not a matrix — a single controlled comparison, 180 s each, same cool/unlocked/preconditions-as-refusals harness we now have, and it must carry the same three things `scrcpy` carries: real video frames (not a synthetic pattern), a phone→Mac **audio** stream, and an independent ground truth on the radio.
+
+```
+P1  prototype as it stands (UDP, no audio)                    -> expect "clean"
+P2  prototype + audio uplink (+ ~1.4 Mbit/s PCM)              -> the actual question
+P3  scrcpy TCP, same session, same preconditions, as control   -> expect failure
+```
+
+All three must run the **50 Hz gateway ICMP** alongside, because that is the only instrument that has been honest all night — it was ICMP, not scrcpy, that first showed the freezes in Step 1, and it caught the return-path collapse in 4A-1b while scrcpy still believed it was running.
+
+- **P2 clean and P3 failing** → we have a real transport finding, and only then does the UDP+FEC path get a design document.
+- **P2 fails like P3** → the return path dies under *any* sustained bidirectional flow, the prototype's 0 % was blindness, and the honest product answer is: **wireless Mirror on the S24 hotspot is not supportable; USB and LAN are.** That is a documented platform limit, not a bug we owe anyone a fix for.
+
+That is the whole recommendation: no rewrite until P2 exists, and P1/P3 alone are not enough to justify one.
+
+## 5. Constraints this does not reopen
+
+Adopting a UDP transport **directly contradicts two standing constraints**: "stay on scrcpy; no custom UDP/FEC engine", and "TLS 1.3 + SHA-256 pinning on 8765/7789 / no new cleartext sockets". Neither is mine to waive — I am flagging it as an explicit, recorded scope change that you have to make. If P2 comes back clean and you accept the change, the design has to inherit the same pinning and auth model, not replace it.
+
+Nothing about `CastLinkKeeper`, the Step 1 scaffolding or 4B is being revived. 4B (app-lane audio) is dead for the same reason 4A was: the transport under it cannot carry a sustained flow, whatever owns the socket.
+
+## 6. Immediate actions
+
+1. Revert the `scrcpyAudio` constant in `ScreenMirrorWindow.buildArguments`; wireless audio returns to `b5dea94` behaviour. Keep everything else.
+2. `./tools/bridge_doctor.sh --offline` → exit 0; `link_matrix.command --self-test` → exit 0; `flag_link_keepalive=false`; `flag_cast_audio_uplink` never added.
+3. Nothing else is built until P2 exists. If you run the P-series, send me `P1/P2/P3` with ICMP correlated to each, and I will write either the transport design or the platform-limit note — but not both, and not before.
