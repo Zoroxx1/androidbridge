@@ -2246,3 +2246,127 @@ Merge only on 1–11. `origin/main` stays `13e9e89` until then; `backup/Perfect-
 ## 4. One thing I will not sign off on
 
 If check 4 lands 70 files but check 6/7 cannot be made to refuse (i.e. the phone insists on returning `found:true` for an incomplete set), stop and send me the `countSource` / `reason` values from those runs. The refusal path is the part that guarantees you never again get "9 of 70 silently". A version where 70 works but partial still ships silently is not shippable.
+
+---
+
+# PHASE 3B — exact selection at 3,000–100,000 files: what Android can and cannot tell us, and the one architecture that survives it
+
+Short answer up front: **"exact N" is not achievable for an arbitrary selection in My Files, and no architecture makes it achievable.** Not because of implementation effort — because the information does not exist anywhere on the device. What *is* achievable, and what I will design, is: **exact N whenever the selection is expressible, and a refusal (zero files) when it is not.** Never a wrong N.
+
+I would rather tell you that now than ship something that silently sends 2,847 of 3,000.
+
+## 1. The three hard limits, verified — and one correction to your framing
+
+**1.1 `ClipData` / Binder — you are right about the 1 MB cap, but it is not our limit**
+
+The real ceiling is `Binder`'s ~1 MB transaction: a `ClipData` with 3,000 URIs will throw `TransactionTooLargeException` inside My Files itself, *before* we are involved. But `ACTION_DRAG_STARTED` delivers `clipDescription` (MIME types only, tiny) and `clipData.itemCount`; we never need to receive the URIs. So Binder caps **what My Files itself can drag**, not what we can count. Worth stating because it means: at very large N, My Files may already refuse to start the drag. Not our bug, and not fixable from our side.
+
+**1.2 `RecyclerView` — the tree genuinely does not contain the selection**
+
+Confirmed in `findCheckedSelection` (`:520-636`): it collects `node.isCheckable && node.isChecked` from live windows. Recycled rows have no `AccessibilityNodeInfo`. There is no API to "scroll and page" the selection reliably: `ACTION_SCROLL_FORWARD` on a multi-select list collapses or misbehaves in My Files, and paging a 100k-item list would take minutes of injected scrolling with no guarantee the check set survives scrolling (it often does not).
+
+**1.3 `listFiles()` / `DocumentsContract` — your correction is right and it kills the simple version**
+
+`listFiles()` on the parent gives the **folder**, not the selection. It is correct only when the selection equals the whole folder. For a 3,000-of-5,000 subset it over-sends by 2,000. My earlier "single-folder enumeration" rule survives *only* under the stricter condition below (§2.2), which is what makes it honest rather than lucky.
+
+**1.4 The one place exact N actually exists** — and this is the important finding:
+
+- `ACTION_SEND_MULTIPLE` / `ACTION_SEND` **Intent** extras carry every URI, with no `ClipData` limit, because the Intent is delivered inside the app process. That is exactly what **Share → AndroidBridge** already does, and it scales to tens of thousands of URIs (memory permitting) — *not* 100k, but well past 3k.
+- The My Files **action-mode header text** (`"3,000 selected"`) exists while the selection is live, and is the only trusted count for a drag.
+
+So: the exact path exists, it is just **not the drag path**. That is the honest architecture boundary, and it maps onto something you already have.
+
+## 2. The architecture: three tiers, one rule
+
+**Rule: we ship the exact set or nothing. There is no "approximately".**
+
+### Tier 1 — Dragging the whole folder (any size)
+
+Whole-folder selection in My Files, or dragging a folder itself. Here the folder *is* the selection, so enumeration is exact by definition. Works at 100,000 files, because we never enumerate-then-lose; we stream.
+
+### Tier 2 — A drag whose count we can prove
+
+Conditions, all required (this is R1's `acceptsFolderEnumeration`, tightened):
+
+1. Frozen count from the header (or `clipData.itemCount`) is known;
+2. every resolvable member shares **one** parent folder;
+3. `listFiles()`/`DocumentsContract` children count **equals** the frozen count exactly (`==`, not `>=`);
+4. hidden files excluded consistently, symlinks skipped;
+5. enumeration ≤ **100,000**.
+
+Then the payload is the folder enumeration, and it is exact because the counts are equal. Note this only holds when the selection is the whole folder *and* the folder contains nothing hidden and nothing the enumerator skips. Checks 3 and 4 are what make it a proof rather than a guess.
+
+### Tier 3 — Everything else: refuse, and offer the exact path
+
+3,000-of-5,000 subsets, multi-folder selections, partial folder selections, unknown counts. **No files shipped, one honest line, and a one-click hand-off to the path that *is* exact:** the phone's own selection UI driving `ACTION_SEND_MULTIPLE` (i.e. Share → AndroidBridge), which already resolves every URI without the accessibility ceiling.
+
+I know you do not want that answer. But the alternative is a system that quietly sends the wrong 2,847 files, and you have told me twice that silent partial is worse than a refusal. Tier 3 is the refusal.
+
+**One genuinely new option worth naming**, because it is the only way to make a *drag* exact at Tier 3 sizes on non-rooted Android: a **long-press "Bridge Select" action** in our own overlay that, instead of reading My Files' checkboxes, asks My Files to hand over the selection through its own Share intent — i.e. we automate the user's two taps. It is still `ACTION_SEND_MULTIPLE`, just triggered from the drag gesture. That is a real feature, but it is a **new interaction** (a gesture/sheet), not a transparent drag. Decide if you want it; it is not in 3B.
+
+## 3. Transfer at scale — this part is already solved on the wire, and it must not go through Finder
+
+**3.1 The wire already streams folders**
+
+`handleFetchDir` (`BridgeAgentService.kt:2021+`) walks a directory and emits `fetch_meta` → N × `dir_entry` → `fetch_done`, streaming each file's bytes inside the same request. `TransferEngine` reassembles by `relPath` with `SEC-02` path-traversal guards (`:1340-1360`). So one request carries a whole tree at 256 KB per chunk, with `Progress` and resume-by-offset. This is exactly the mechanism a large drop needs, and it exists.
+
+**3.2 Finder cannot take 100,000 promises — so do not give it any**
+
+100,000 `NSFilePromiseProvider`s means 100,000 items in the pasteboard, 100,000 delegate calls, and an `OperationQueue` capped at 3 (already the case, `PendingDragPromiseDelegate:1348`). At best it takes hours; at worst Finder beachballs. The fix is not a bigger queue, it is **one promise**.
+
+**3.3 A threshold, and one directory promise above it**
+
+- `N ≤ 500` — today's behaviour: one promise per item, Finder-native, per-file progress. Unchanged.
+- `N > 500` — **a single directory promise**: one `NSFilePromiseProvider` whose `fileNameForType` returns `"AndroidBridge-<count>-files"` (no `/`), and whose `writePromiseTo` creates that directory and streams the whole set into it via **one `fetch_dir`-style request** (or N parallel `fetch`es capped at 3, which the engine already does), then reports `NSProgress` on the directory. Finder shows one folder landing with a progress bar.
+- Threshold lives in `DragTargetPolicy.transferShape(itemCount:) -> .perItem | .singleDirectory`, tested at 499/500/501, 3_000, 100_000.
+
+Consequence to state plainly: **above 500 items the drop lands as a folder**, not 3,000 loose files on the Desktop. That is the only shape Finder and the wire can both handle, and it is what a real "drag a folder" does anyway.
+
+**3.4 Memory and throughput**
+
+- Never materialise the URI list on the Mac; stream `dir_entry` only.
+- The phone walks lazily and streams one file at a time; the Mac writes `.part` then renames (already implemented).
+- Expect ~real Wi-Fi speed: 3,000 small photos is dominated by per-file latency, not bandwidth. With 3 concurrent transfers and ~30–60 ms round trips, rough order is **15–40 minutes for 3,000 small files**, and hours for 100k regardless of USB. That is a property of the medium, not the code — but do not promise "in one go = fast". "In one go" means one gesture, one queue, resumable, no babysitting.
+
+## 4. Commit plan on `phase3a-drag` (on top of `5f72ebb`)
+
+Nothing here touches cast, DeX, `CastProfileTable`, `ScrcpyProcessGroup`, `AdbTransportCoordinator`, `CastPacer`.
+
+| # | Commit | Files | Scope |
+|---|---|---|---|
+| R1 | `test(drag): frozen count, exact-enumeration proof, transfer shape` | `DragTargetPolicy.swift`, tests | `frozenCount(header:clip:)`, `acceptsFolderEnumeration` with **equality** (§2.2), `transferShape(itemCount:)` (§3.3), `dropReadiness` with `.ready(resolved:)` / `.refuse(reason:)` — **no `.partial`** |
+| R2 | `feat(overlay): DragOverlayHost on default + cast display` | `BridgeAgentService.kt`, `ScreenMirrorWindow.swift` | as previous spec; `CAST_STATE.display_id`, arm verifies display match |
+| R3 | `feat(agent): freeze count at ACTION_DRAG_STARTED; exact-or-refuse at drop` | `BridgeAgentService.kt`, `BridgeAccessibilityService.kt` | header + `clipData.itemCount` → frozen; at drop apply §2.2 proof; otherwise `drag_payload{found:false,reason:"count_unknown"|"multi_folder"|"folder_mismatch"|"too_many"}`; delete the old `selectAllExpanded` heuristic |
+| R4 | `fix(drag): never ship a partial set` | `DragBridgeController.swift`, `TransferEngine.swift` | `.refuse` ⇒ zero promises, zero staging, one activity line, chip hidden; fix the `handleResolvedFilesSend(found:items:reason:reportedCount:)` **call site** |
+| R5 | `perf(drag): bounded pre-staging` | `DragBridgeController.swift` | ≤12 items / 8 MB wireless pre-stage; unaffected by large-N path |
+| R6 | `feat(drag): single directory promise above 500 items` | `DragBridgeController.swift` | `transferShape`, one provider, one `fetch_dir`-shaped stream, directory `NSProgress` |
+| R7 | `feat(agent): stream a file *list* as one fetch_dir` | `BridgeAgentService.kt` | optional `fetch_dir{source:{dragIds:[...]}}` variant that walks exactly the listed items (needed only if R3 can prove an exact list at 500–100,000) — **omit if R3 never produces lists that large**; measure first |
+
+R7 is conditional on purpose: if the only exact path above 500 items is "whole folder", then `fetch_dir{path}` already exists and R7 is unnecessary. Do not build it speculatively.
+
+## 5. Verification
+
+| # | Check | Pass |
+|---|---|---|
+| 1 | `run_cast_mapping_tests.command` / `bridge_doctor.sh --offline` | exit 0, `BUDGET 191–192` unchanged |
+| 2 | **whole folder, 3,000 real files**, dragged in Mirror | one folder promise; 3,000 files land; count matches exactly; `NSProgress` reaches 100 %; no OOM (RSS sane); resume works after a mid-transfer Wi-Fi drop |
+| 3 | **3,000-of-5,000 subset** | **zero files**, `reason=folder_mismatch`, one activity line |
+| 4 | **multi-folder selection** | zero files, `reason=multi_folder` |
+| 5 | **70 selected / 9 visible**, whole folder | 70 land (Tier 2), as today's spec |
+| 6 | **>500 path shape** | drop lands as a single named folder, not loose files |
+| 7 | **≤500 path shape** | unchanged from `Perfect 2`: individual promises, Finder-native |
+| 8 | DeX: same as 2 and 5, dragged from the DeX window | identical |
+| 9 | Cast health during a large transfer | fps unaffected, no restart, no orphan; `adb devices` = 1 |
+| 10 | Toggle off | no overlay, no drag events, clicks unaffected |
+
+## 6. What I will not do, and what I need you to decide
+
+I will not build a path that reports "3,000" and ships a different number. If Tier 3 cannot be eliminated for your real workflow, the answer is the **Bridge Select** interaction in §2 (drag gesture → exact `ACTION_SEND_MULTIPLE`), not a better guess.
+
+Decide, and I will spec whichever you pick:
+
+- **(a)** Tier 1+2 only, refuse everything else. Smallest, honest, ships in one pass.
+- **(b)** Add Bridge Select for the exact-but-not-drag case. Bigger interaction change, makes 3,000-of-5,000 exact.
+- **(c)** Whole-folder only (Tier 1), with a folder picker on the Mac side. Removes the accessibility dependency entirely at large N.
+
+My recommendation is **(a) now, (b) next** — (c) is a different product.
