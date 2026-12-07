@@ -225,70 +225,15 @@ enum ScrcpyEnvironment {
         return env
     }
 
-    /// Fast TCP check on `127.0.0.1:5037` so we reuse an already-running ADB daemon untouched.
-    static func isDaemonListeningOn5037() -> Bool {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
-
-        var tv = timeval(tv_sec: 0, tv_usec: 200_000)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(5037).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-        let result = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        return result == 0
-    }
-
     /// Starts the single host ADB daemon ONLY if port 5037 is not already accepting connections.
     /// Never restarts or tears down an active daemon.
     static func ensureDaemonRunning(adbPath: String) {
-        if isDaemonListeningOn5037() { return }
-        _ = runAdb(adbPath: adbPath, args: ["start-server"], timeoutSeconds: 6.0)
+        _ = AdbTransportCoordinator.shared.bootstrap(preferredPath: adbPath)
     }
 
     /// Deterministic serial selection: Tier 1 USB > Tier 2 `_adb-tls-connect._tcp` > Tier 3 `ip:port`.
     static func selectBestSerial(adbPath: String) -> (serial: String, isUsb: Bool)? {
-        let out = runAdb(adbPath: adbPath, args: ["devices", "-l"], timeoutSeconds: 4.0)
-        var usbCandidates: [String] = []
-        var tlsCandidates: [String] = []
-        var tcpCandidates: [String] = []
-
-        for rawLine in out.split(separator: "\n").dropFirst() {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            guard tokens.count >= 2, tokens[1] == "device" else { continue }
-            let serial = tokens[0]
-            let hasUsbToken = tokens.dropFirst(2).contains { $0.hasPrefix("usb:") }
-            if hasUsbToken || (!serial.contains(":") && !serial.contains("._adb-tls-")) {
-                usbCandidates.append(serial)
-            } else if serial.contains("._adb-tls-") {
-                tlsCandidates.append(serial)
-            } else {
-                tcpCandidates.append(serial)
-            }
-        }
-
-        if let usb = usbCandidates.first {
-            return (usb, true)
-        }
-        if let tls = tlsCandidates.first {
-            return (tls, false)
-        }
-        if let tcp = tcpCandidates.first {
-            return (tcp, false)
-        }
-        return nil
+        AdbTransportCoordinator.shared.selectBestSerial(preferredAdbPath: adbPath)
     }
 
     /// Single-shot combined preflight probe + DeX desktop-mode staging in one `adb shell` round-trip.
@@ -416,32 +361,7 @@ enum ScrcpyEnvironment {
     }
 
     static func runAdb(adbPath: String, args: [String], timeoutSeconds: TimeInterval = 4.0) -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: adbPath)
-        p.arguments = args
-        p.environment = childEnvironment(adbPath: adbPath)
-        p.standardInput = FileHandle.nullDevice
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = errPipe
-
-        do {
-            try p.run()
-        } catch {
-            return ""
-        }
-
-        let deadline = DispatchWorkItem {
-            if p.isRunning { p.terminate() }
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: deadline)
-
-        let d1 = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let d2 = errPipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        deadline.cancel()
-        return (String(data: d1, encoding: .utf8) ?? "") + (String(data: d2, encoding: .utf8) ?? "")
+        AdbTransportCoordinator.shared.run(args, owner: .cast, timeout: timeoutSeconds, adbPath: adbPath)
     }
 
     /// Builds the transport-adaptive `scrcpy 5.0.1` argument list via `CastProfileTable` +
@@ -587,7 +507,7 @@ enum ScrcpyEnvironment {
         return map
     }
 
-    private static func sharesSlash24(_ ip1: String, _ ip2: String) -> Bool {
+    static func sharesSlash24(_ ip1: String, _ ip2: String) -> Bool {
         let p1 = ip1.split(separator: ".")
         let p2 = ip2.split(separator: ".")
         guard p1.count == 4, p2.count == 4 else { return false }
@@ -605,146 +525,9 @@ enum ScrcpyEnvironment {
     static func enableWirelessAdbViaUsb(
         adbPath: String,
         port: Int = 5555,
-        onProgress: @Sendable (String) -> Void
+        onProgress: @escaping @Sendable (String) -> Void
     ) -> WirelessAdbSetupResult {
-        ensureDaemonRunning(adbPath: adbPath)
-
-        let devicesOut = runAdb(adbPath: adbPath, args: ["devices", "-l"], timeoutSeconds: 4.0)
-        var usbSerials: [String] = []
-        var wirelessSerials: [String] = []
-        var hasUnauthorized = false
-
-        for rawLine in devicesOut.split(separator: "\n").dropFirst() {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            guard tokens.count >= 2 else { continue }
-            if tokens[1] == "unauthorized" {
-                hasUnauthorized = true
-                continue
-            }
-            guard tokens[1] == "device" else { continue }
-            let serial = tokens[0]
-            let hasUsbToken = tokens.dropFirst(2).contains { $0.hasPrefix("usb:") }
-            if hasUsbToken || (!serial.contains(":") && !serial.contains("._adb-tls-")) {
-                usbSerials.append(serial)
-            } else {
-                wirelessSerials.append(serial)
-            }
-        }
-
-        guard let usbSerial = usbSerials.first else {
-            if let existing = wirelessSerials.first {
-                return WirelessAdbSetupResult(
-                    success: true,
-                    message: "Already connected wirelessly (\(existing))",
-                    connectedEndpoint: existing
-                )
-            }
-            if hasUnauthorized {
-                return WirelessAdbSetupResult(
-                    success: false,
-                    message: "Unlock phone & tap Allow USB Debugging",
-                    connectedEndpoint: nil
-                )
-            }
-            return WirelessAdbSetupResult(
-                success: false,
-                message: "Plug in your phone via USB first",
-                connectedEndpoint: nil
-            )
-        }
-
-        onProgress("Detecting phone IP…")
-        let ipCmd = """
-        S=$(ip -4 -o addr show swlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
-        if [ -z "$S" ]; then S=$(ip -4 -o addr show ap0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); fi; \
-        W=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
-        echo "SWLAN=$S"; echo "WLAN=$W"
-        """
-        let ipOut = runAdb(adbPath: adbPath, args: ["-s", usbSerial, "shell", ipCmd], timeoutSeconds: 4.0)
-        let kv = parseKV(ipOut)
-        var rawIps: [String] = []
-        for key in ["SWLAN", "WLAN"] {
-            if let ip = kv[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !ip.isEmpty, ip.split(separator: ".").count == 4, !rawIps.contains(ip) {
-                rawIps.append(ip)
-            }
-        }
-
-        guard !rawIps.isEmpty else {
-            return WirelessAdbSetupResult(
-                success: false,
-                message: "Connect Mac & phone to Wi-Fi or Hotspot first",
-                connectedEndpoint: nil
-            )
-        }
-
-        let macIps = macLocalIPv4Addresses()
-        let matchingSubnet = rawIps.filter { cand in macIps.contains { sharesSlash24($0, cand) } }
-        let otherIps = rawIps.filter { !matchingSubnet.contains($0) }
-        let orderedIps = matchingSubnet + otherIps
-
-        onProgress("Enabling TCP/IP \(port)…")
-        _ = runAdb(adbPath: adbPath, args: ["-s", usbSerial, "tcpip", "\(port)"], timeoutSeconds: 6.0)
-        Thread.sleep(forTimeInterval: 1.5)
-
-        for ip in orderedIps {
-            let endpoint = "\(ip):\(port)"
-            onProgress("Connecting \(endpoint)…")
-            for attempt in 0..<2 {
-                let connOut = runAdb(adbPath: adbPath, args: ["connect", endpoint], timeoutSeconds: 5.0)
-                let lower = connOut.lowercased()
-                if lower.contains("connected to") {
-                    let verify = runAdb(adbPath: adbPath, args: ["devices"], timeoutSeconds: 3.0)
-                    let online = verify.split(separator: "\n").contains { line in
-                        let t = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-                        return t.count >= 2 && t[0] == endpoint && t[1] == "device"
-                    }
-                    if online {
-                        return WirelessAdbSetupResult(
-                            success: true,
-                            message: "Wireless ready (\(endpoint)) — safe to unplug",
-                            connectedEndpoint: endpoint
-                        )
-                    }
-                }
-                if attempt == 0 {
-                    Thread.sleep(forTimeInterval: 0.8)
-                }
-            }
-        }
-
-        return WirelessAdbSetupResult(
-            success: false,
-            message: "Could not reach \(orderedIps.joined(separator: " / ")):\(port) — check Wi-Fi/Hotspot",
-            connectedEndpoint: nil
-        )
-    }
-
-    private static func macLocalIPv4Addresses() -> [String] {
-        var addrs: [String] = []
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return addrs }
-        defer { freeifaddrs(first) }
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
-        while let cur = ptr {
-            let flags = Int32(cur.pointee.ifa_flags)
-            let isUp = (flags & IFF_UP) != 0
-            let isLoopback = (flags & IFF_LOOPBACK) != 0
-            if isUp, !isLoopback, let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let len = host.firstIndex(of: 0) ?? host.count
-                    let ip = String(decoding: host.prefix(len).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                    if !ip.isEmpty, ip != "127.0.0.1", !addrs.contains(ip) {
-                        addrs.append(ip)
-                    }
-                }
-            }
-            ptr = cur.pointee.ifa_next
-        }
-        return addrs
+        AdbTransportCoordinator.shared.switchToWireless(port: port, adbPath: adbPath, onProgress: onProgress)
     }
 }
 
@@ -1382,6 +1165,13 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
 
             // 3. Release all Mac + Android cast isolation hooks
             applyIsolation(active: false, dexMode: false, isWireless: false)
+        }
+
+        // Reconcile stale wireless ADB endpoints on unexpected non-zero scrcpy exits
+        if !synchronous, !wasUserStop, exitStatus != 0, !serialSnap.isEmpty {
+            Task.detached(priority: .utility) {
+                await AdbTransportCoordinator.shared.reconcile(afterSerial: serialSnap)
+            }
         }
 
         // 4. Show concise alert ONLY on unexpected fast crash (< 4s, non-zero exit, not user-stopped)

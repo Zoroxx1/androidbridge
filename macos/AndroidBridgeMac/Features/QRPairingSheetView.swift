@@ -244,25 +244,7 @@ final class WirelessAdbAutoConnector {
 
     nonisolated static func runAdb(_ args: [String]) -> String {
         let adbPath = TransferEngine.resolveAdbPath()
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: adbPath)
-        p.arguments = args
-        var env = ProcessInfo.processInfo.environment
-        env["ADB"] = adbPath
-        p.environment = env
-        let out = Pipe()
-        let err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        do {
-            try p.run()
-        } catch {
-            return "error: \(error.localizedDescription)"
-        }
-        let d1 = out.fileHandleForReading.readDataToEndOfFile()
-        let d2 = err.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (String(data: d1, encoding: .utf8) ?? "") + (String(data: d2, encoding: .utf8) ?? "")
+        return AdbTransportCoordinator.shared.run(args, owner: .pairing, timeout: 6.0, adbPath: adbPath)
     }
 }
 
