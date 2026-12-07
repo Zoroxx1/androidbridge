@@ -1591,3 +1591,179 @@ Phase 2 (bidirectional drag, 70+ items, alongside scrcpy) does not start until:
 3. V4 / V5 / V7 when a USB cable and a spare hour are to hand.
 4. One drag round-trip each direction, Mirror + DeX.
 5. Then ask for Phase 2 and I will write it against `DragTargetPolicy` + `DragBridgeController` as they now exist.
+
+---
+
+# PHASE 2 — DeX first (root cause + fix), then the two untested zero-heat wireless fixes
+
+Base: local `main` at `5bcc4a2` (Phase 1). This step is **two builds and one 60-second test**, not a matrix. Build order matters: DeX is a regression we caused and it outranks any smoothness work.
+
+I cannot run the Mac or the phone, so "launch it and inspect" is yours; what follows is what to look for, what I expect to find, and the exact change to make. If the logs contradict my expectation, stop and send them rather than applying the fix blindly.
+
+## 1. DeX — the most likely cause is the preflight mutation, not `--new-display`
+
+### 1.1 What `b5dea94` does on every DeX launch
+
+`ScrcpyEnvironment.runPreflight` (`ScreenMirrorWindow.swift:296-395`) does three things in **one** `adb shell`, on **every** non-USB-Mirror launch including wireless DeX:
+
+```sh
+pkill -f '[c]om.genymobile.scrcpy.Server' || true
+W=…; S=…; F=…; D=$(settings get global force_desktop_mode_on_external_displays)
+settings put global force_desktop_mode_on_external_displays 1
+settings put global enable_freeform_support 1
+settings put global enable_non_resizable_multi_window 1
+echo WLAN=…; echo SWLAN=…; echo FREQ=…; echo DEX=$D
+```
+
+Three global settings are mutated **before** scrcpy starts. `sessionOriginalDexFlag` / `sessionDidMutateDexFlag` (lines 945–946) exist solely to put `force_desktop_mode_on_external_displays` back afterwards — and they are wired through **five** separate restore paths (lines 1125–1128, 1141–1148, 1198–1204, 1224–1240, 1601–1611). Five teardown paths for one flag is the shape of a lifecycle bug, and Phase 1 changed the teardown under it: the process-group rewrite and the coordinator's `reconcile(afterSerial:)` both fire on cast exit, so the ordering of "restore the DeX global" versus "process group fully dead / adb reconciled" is now different from `b5dea94`.
+
+My first hypothesis, stated so you can confirm or kill it: **`force_desktop_mode_on_external_displays` is left at `1` (or restored to `1` mid-launch) by a teardown that now runs at a different moment.** Consequences to look for:
+
+- Next DeX launch appears to "not enter desktop mode" — because the flag is already `1` and something in the UI path keys off a transition rather than the value.
+- Or the *opposite*: the flag is `0` at spawn time because a restore from the *previous* generation landed after this launch's preflight. Phase 1 added `launchGeneration &+= 1` interplay with the coordinator, and `reconcile` runs on unexpected exit — an exit that arrives late from a prior cast will call `restoreDexGlobalFlag` with the prior session's value.
+
+### 1.2 What to capture before changing anything (one launch, ~90 s)
+
+1. `log show --last 3m --predicate 'process == "AndroidBridgeMac"'` filtered to `Scrcpy`, `Dex`, `ScrcpyProcessGroup`, `AdbTransportCoordinator`, `restoreDexGlobalFlag`, `launchGeneration`.
+2. The exact `scrcpy` argv (the existing `NSLog "launching %@ (%@) serverCmdline=%dB args=%@"` already prints it) and the full stderr tail.
+3. On the phone, before and after the launch attempt:
+
+```sh
+settings get global force_desktop_mode_on_external_displays
+settings get global enable_freeform_support
+settings get global enable_non_resizable_multi_window
+dumpsys display | grep -E 'mDisplayId|DisplayDeviceInfo|FLAG_PRIVATE|state=' | head -40
+```
+
+4. `adb shell dumpsys window displays | grep -E 'mDisplayId=[0-9]+'` immediately after spawn — a `--new-display` cast that failed to create a virtual display shows no second display id.
+
+### 1.3 The fix — stop mutating global settings for DeX at all
+
+`--new-display=WxH/DPI` (scrcpy 5.0.1) creates a **virtual** display inside scrcpy's own process. It does not need `force_desktop_mode_on_external_displays`, `enable_freeform_support`, or `enable_non_resizable_multi_window` — those exist to make *physical* external displays enter DeX/Samsung desktop mode, which is not what we are doing. We have been staging a phone-wide mode change to get a per-process virtual display.
+
+So, commit 7:
+
+1. In `runPreflight`, delete `dexStageSnippet` entirely; the non-USB probe becomes read-only (`pkill` stays — it kills a stale *scrcpy server*, which is ours).
+2. Delete `restoreDexGlobalFlag` and all five restore paths, plus `sessionOriginalDexFlag` / `sessionDidMutateDexFlag` / `sessionDexAdbPath` / `sessionDexSerial` and the `didMutateDexFlag` / `previousDexFlag` fields of `CastPreflightResult`. Keep `previousDexFlag` **read** only if you want it in `lastDiagnosticsSummary`; do not act on it.
+3. Leave `pkill -f '[c]om.genymobile.scrcpy.Server'` in place: it is how a crashed prior cast is cleaned before respawn, and it only ever targets our own server process.
+4. One-line `NSLog` on cast start: `"DeX: virtual display requested WxH/DPI; no global settings mutated"` so the absence is visible in logs.
+
+This removes the entire class of bug rather than re-ordering five teardowns. If DeX then fails to enter desktop mode, the cause is visible and local (scrcpy's `--new-display` or the `-S` combination), not a global flag race — and that is a much better place to be.
+
+**One risk to state plainly:** if this Samsung build genuinely requires `force_desktop_mode_on_external_displays=1` for `--new-display` to render as a desktop (plausible on One UI — it gates the launcher/decorations), removing it will produce a *bare virtual display* instead of a DeX desktop. That is detectable in 30 seconds (§1.2 point 4 + observing whether the window shows a taskbar/launcher). If that is what happens, the fix is not to restore the global mutation — it is a **one-shot set at launch with no restore path and no read-back**, i.e. `settings put global … 1` once, never touched again by teardown logic, documented as "required by One UI for `--new-display`". Decide from the observation, not from hope.
+
+## 2. Wireless smoothness — both proposals are worth testing, but read this before building
+
+Both are legitimate and neither is a matrix. But the honest prior, from thirty runs: every single-variable change we tried on the *hotspot* tier failed, including ones with better mechanisms than either of these. So they are tested **as a pair, in one 60-second run**, with the pacer *off* as the control already in hand (`2dffd69` numbers), and with a pre-agreed reading:
+
+- If the pair is clean → ship both, then one run with the pacer off to see whether the buffer alone suffices (cheapest shippable subset).
+- If the pair still freezes → we are done: wireless Mirror on the hotspot ships with the amber tier chip and the documented limit. No further attempts. That decision is already written and I will not reopen it.
+
+### 2.1 Phone→Mac 30 Hz `KPA0` pacer (Build 7b)
+
+The mechanism is different from Step 1 in the one way that matters: **direction**. Step 1 sent Mac→Phone pings; the Webcam state that ran clean sent continuous **Phone→Mac** binary frames. A 30 Hz phone-originated pacer exercises the exact path that was alive in the clean sample.
+
+New file `android/app/src/main/java/com/androidbridge/service/CastPacer.kt` (~90 lines):
+
+```kotlin
+/** 30 Hz phone→Mac liveness frames during wireless casts. Ephemeral: never queued, never activity. */
+class CastPacer(
+    private val sink: Packet.Sink,
+    private val scope: CoroutineScope,
+) {
+    companion object {
+        private val MAGIC = byteArrayOf(0x4B, 0x50, 0x41, 0x30) // "KPA0"
+        private const val PAYLOAD_BYTES = 256
+        private const val INTERVAL_MS = 33L
+    }
+    @Volatile private var running = false
+    private var job: Job? = null
+
+    fun start() {
+        if (running) return
+        running = true
+        job = scope.launch {
+            val buf = ByteArray(MAGIC.size + PAYLOAD_BYTES)
+            System.arraycopy(MAGIC, 0, buf, 0, MAGIC.size)   // payload stays zeroed: no PII, no parse
+            var seq = 0
+            while (isActive && running) {
+                buf[MAGIC.size] = (seq and 0xFF).toByte()     // cheap drift check on the Mac side
+                sink.sendEphemeral(buf)
+                seq++
+                delay(INTERVAL_MS)
+            }
+        }
+    }
+
+    fun stop() { running = false; job?.cancel(); job = null }
+}
+```
+
+Rules, non-negotiable (same as the Step 1 review):
+
+1. `Packet.Sink.sendEphemeral(data)` — direct write when the link is authenticated and open, **dropped** otherwise. Never `sendBinary` (that queues 256 × 8 KB on link loss and replays stale audio on reconnect). If `sendEphemeral` still does not exist in `Packet.Sink` (it was specified in Step 4B and never built), add it now in `ConnectionManager` as the direct-write-only branch.
+2. Zero side effects: no `recordActivity`, no `lastTrafficAt`, no `notifyStatus`, no `wsCastStateActive`.
+3. Owned by the cast state we already have: `start()` in `updateExternalCastActive(true, …)` **only when wireless** (the `source` string already carries `ws_cast_state:dex=…`; add the transport to the `CAST_STATE` payload or gate on `wsCastStateActive && !hasActiveScrcpyDisplay()`), `stop()` in `updateExternalCastActive(false, …)`, `onLinkDown()` (`:600`), `onDestroy()` (`:542`).
+4. Gated by `FeatureFlags` key `flag_cast_pacer`, default **false**, so the APK you already installed behaves identically until you flip it.
+5. Mac side ignores it silently, in `FeatureRouter.activate()` **before** the `AUD0` check:
+
+```swift
+if data.count >= 4, data.prefix(4) == Data([0x4B, 0x50, 0x41, 0x30]) { return }  // KPA0 pacer
+```
+
+No logs, no counters, no window — it must be invisible or it becomes a fake fix.
+
+**Byte cost:** 260 × 30/s ≈ 7.8 KB/s. Note it in the commit message; it is ~0.006 % of the 4 Mbps profile and 0 CPU.
+
+**Honest caveat:** in Step 1 the app already held `WIFI_MODE_FULL_LOW_LATENCY` and still froze, so the lock is not sufficient by itself; this tests whether *phone-originated density* is. That is the one axis Step 1 did not test (it was Mac-originated).
+
+### 2.2 Hotspot-only video jitter buffer (Build 7c)
+
+The proposal is right in shape and I was wrong to insist on 0 ms everywhere: 0 ms is correct on USB and a clean LAN, where the link does not deliver 30–50 ms jitter bursts, and wrong on the hotspot, where it converts every burst into a visible frame drop. The measured one-way downlink collapse (Steps 1–4A) is not something a buffer fixes — but the *residual* 150–190 ms stalls are exactly what a buffer absorbs.
+
+Implementation, in `ScreenMirrorWindow.buildArguments` **after** `CastProfileTable` resolves, i.e. emitter-level, not table-level:
+
+```swift
+// Client-only flag: 0 server bytes, never touches the 208 B budget.
+// Hotspot/2.4 GHz only: absorbs 30-50 ms jitter blips that 0 ms turns into visible stutter.
+if transport.isWireless, (transport == .mobileHotspot || transport == .wifi24GHz) {
+    args.append("--video-buffer=50")
+}
+```
+
+- USB and 5 GHz LAN get **no** `--video-buffer` at all (unchanged from today).
+- It must not appear in `ScrcpyCommandLine`'s server model as a *server* flag — it is client-only (`--video-buffer` is already classified `clientOnly` in `ScrcpyCommandLine.classes`), so `BUDGET` stays 191–192 and V3 parity is unaffected for the 5 GHz/USB rows. Add one test that a hotspot plan contains `--video-buffer=50` and a 5 GHz plan does not.
+- Trade-off to state in the commit: +50 ms of added video latency on hotspot. On a link that freezes for 2–6 s, 50 ms is not the problem, and the profile summaries should say so rather than promising "0 ms everywhere".
+
+### 2.3 The single 60-second test
+
+One run, `/Applications/AndroidBridge.app`, wireless Mirror on the S24 hotspot, **audio ON, Webcam OFF, unlocked, `-S` off**, `SKIN` start ≤ 40 °C, both changes enabled:
+
+| Measure | Pass |
+|---|---|
+| visible freezes (your eye + `--print-fps`/frame counter if you add one) | none in 60 s |
+| Mac-side receive rate during the run | never < 100 pkts/s for more than 2 s |
+| `SKIN` at end | **≤ 44 °C** (hard requirement; abort and stop if it passes 44) |
+| `WIFI` / `AP` at end | recorded, no threshold — this is the honest thermal number for a no-camera wireless cast |
+| `adb shell ss -t` Send-Q during the run | recorded, not thresholded |
+| no camera, no mic | `dumpsys media.audio_flinger` shows no *input* track from `com.androidbridge`; camera device never opened |
+
+If clean: one extra 60 s run with `flag_cast_pacer=false` and the buffer on, to determine which of the two is doing the work. Ship the minimal sufficient subset. If not clean: ship the amber chip, write the limit down, stop.
+
+## 3. Build, verify, ship — order
+
+1. **Commit 7 (DeX)**: preflight mutation removed; five restore paths and their fields deleted; NSLog added. Verify DeX on **USB first** (no radio variable), then wireless. Desktop window opens, taskbar visible, input responds.
+2. **Commit 7b (pacer)**: `CastPacer.swift`/`.kt`, `sendEphemeral`, `flag_cast_pacer` default false, Mac ignore branch. Verify: pacer on, 30 s, `ss -t` shows Send-Q moving, `recordActivity` timestamp unchanged, `lastTrafficAt` unchanged, Mac log silent.
+3. **Commit 7c (buffer)**: emitter-level `--video-buffer=50` on hotspot/2.4 GHz; test added. Verify: hotspot argv contains it, 5 GHz and USB do not, `BUDGET` unchanged.
+4. **The one 60 s run** (§2.3), then the minimal-subset run.
+5. `./tools/run_cast_mapping_tests.command` (expect `1790/1790` + the new buffer assertions) and `./tools/bridge_doctor.sh --offline` exit 0, `BUDGET 191–192`, `kill-server 0`, `OVERFLOW_FALLBACK_COUNT 0`.
+6. Rebuild/sign `/Applications/AndroidBridge.app`, install the debug APK, then live-verify **DeX and wireless Mirror through the app** before any push.
+
+## 4. Do-not-break, restated because two of them are at risk in this step
+
+- `DragOverlayHost`, `DragReadyChip`, `CastControlBar`, `Share → AndroidBridge`, `CallHandler` photo fix, 1-click Connect Wireless ADB: **untouched** by all three commits. Commit 7 touches nothing outside `ScrcpyEnvironment` + the DeX session fields; 7b touches only new files + `Packet.Sink`; 7c touches one `if` in the emitter.
+- **No `adb kill-server`** anywhere; the `pkill` we keep targets `com.genymobile.scrcpy.Server` only.
+- **No camera, no mic, no thermal override.** The pacer is 260-byte zeroed frames; the buffer is 50 ms client-side. If either build starts a camera or an `AudioRecord`, the run is void.
+- If V4/V5/V7 from Phase 1 are still unrun, they do not block this — but they must be green before Phase 3 (drag) opens.
+
+Push only after step 6. If the 60 s run fails, push commits 7 and 7c (DeX fix + buffer) and leave 7b behind its flag, off.
