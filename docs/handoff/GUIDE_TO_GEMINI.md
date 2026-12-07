@@ -1217,3 +1217,223 @@ Nothing about `CastLinkKeeper`, the Step 1 scaffolding or 4B is being revived. 4
 1. Revert the `scrcpyAudio` constant in `ScreenMirrorWindow.buildArguments`; wireless audio returns to `b5dea94` behaviour. Keep everything else.
 2. `./tools/bridge_doctor.sh --offline` → exit 0; `link_matrix.command --self-test` → exit 0; `flag_link_keepalive=false`; `flag_cast_audio_uplink` never added.
 3. Nothing else is built until P2 exists. If you run the P-series, send me `P1/P2/P3` with ICMP correlated to each, and I will write either the transport design or the platform-limit note — but not both, and not before.
+
+---
+
+# BUILD PHASE 1 — scrcpy orchestration, process-group lifecycle, single ADB owner
+
+Base: `origin/main` = **`b5dea94`**. Scope: **Mac only.** Zero `.kt` changes, zero new dependencies, no new socket, no cast-flag changes. Phase 2 (drag) is not written here.
+
+Every anchor below was re-read on `b5dea94`; line numbers are that commit.
+
+## 0. Revert first (one line)
+
+In `ScreenMirrorWindow.buildArguments` (~594) restore the `b5dea94` form:
+
+```swift
+        if !audioForwarding {
+            args.append("--no-audio")
+        }
+```
+
+(delete the `let scrcpyAudio = audioForwarding && !transport.isWireless` line). Wireless audio returns. Nothing else from Step 4A is kept.
+
+## 1. Module boundaries — what exists, what Phase 1 adds
+
+| Concern | Today | After Phase 1 |
+|---|---|---|
+| Flag → profile mapping | 90 lines of `switch` inside `buildArguments` (596–735) | `CastProfileTable` (pure, testable) — `buildArguments` becomes a thin emitter |
+| cmdline budget | `estimateServerCmdlineBytes` + ad-hoc trimming (719–735) | `ScrcpyCommandLine` (pure) — classifies, counts, reports `overBudget`, never silently drops `--max-fps` |
+| ADB process spawning | `ScrcpyEnvironment.runAdb` called from **4 files** (ScreenMirrorWindow 19×, TransferEngine 12×, QRPairingSheetView 8×, HandoffHandler 1×) | one `AdbTransportCoordinator`; `runAdb` stays as a thin deprecated shim so no call site changes |
+| Process lifecycle | `Process()` + `terminate()`/`kill(pid)`; child `adb` server is *never* in our process group | `ScrcpyProcessGroup` — own group, kill the group, verify empty |
+| Transport tier | `CastTransport` exists and is accurate | unchanged labels, new `CastTierChip` (read-only UI) |
+| Drag | — | untouched in Phase 1 |
+
+Two new pure files, three new runtime files, one shim. No file is rewritten wholesale; `ScreenMirrorWindow` loses ~150 lines net.
+
+## 2. Task 1 — port the mapping test suite (do this first, it is the safety net)
+
+Copy **verbatim** from `2718009` (all four files are self-contained and have no dependency on anything else in that commit):
+
+```
+macos/AndroidBridgeMac/Features/CastProfileTable.swift      227 lines   (new)
+macos/AndroidBridgeMac/Shared/ScrcpyCommandLine.swift       174 lines   (new)
+macos/AndroidBridgeMac/Shared/DragTargetPolicy.swift         81 lines   (new — Phase 2 needs it; harmless now)
+macos/Tests/CastMappingTests/main.swift                     357 lines   (new)
+tools/run_cast_mapping_tests.command                         28 lines   (new, chmod +x)
+```
+
+`project.yml` needs no edit (`sources: path: AndroidBridgeMac`); the test file lives outside the app target so it is not compiled into the product.
+
+### 2.1 The one adaptation required
+
+`main.swift` calls a single builder entry point. On `2718009` that was `ScrcpyArgumentBuilder`; **do not port that file** (it is a parallel builder and would create two sources of truth). Instead add to `ScrcpyCommandLine` a test-only resolver mirroring today's `resolvedProfile` logic (`buildArguments` 598–612):
+
+```swift
+extension ScrcpyCommandLine {
+    /// Mirrors the tier the app actually picks. Kept in the pure layer so the tests
+    /// assert the shipped mapping instead of a copy of it.
+    static func resolveProfile(requested: String, isWireless: Bool, isHotspot: Bool,
+                              is24GHz: Bool, dualRadio: Bool, wifiFreqMhz: Int) -> CastProfileID {
+        if !isWireless { return .usb }
+        if requested != "auto" { return CastProfileID(rawValue: requested) ?? .auto }
+        if dualRadio || is24GHz || (isHotspot && wifiFreqMhz < 5000) { return .autoResilient }
+        if isHotspot { return .hotspotFast }
+        return .low
+    }
+}
+```
+
+and a `built(...)` harness in the test file that feeds it into `CastProfileTable` + `ScrcpyCommandLine` to produce `(args, serverBytes, overBudget, resolved)`.
+
+### 2.2 Print a machine-checkable budget table
+
+Add at the end of `main.swift`, before the exit:
+
+```swift
+for (label, bytes) in ScrcpyCommandLine.budgetTable(allProfiles: CastProfileID.allCases) {
+    print("BUDGET \(label) = \(bytes)")
+}
+```
+
+so `bridge_doctor.sh` can grep `BUDGET` and fail on any `>= 208`. The suite already asserts `< 208` for every profile × transport × mode × fps × bitrate combination; this is the same fact in a form the doctor (and any CI) can read without Swift.
+
+### 2.3 Gate
+
+```
+./tools/run_cast_mapping_tests.command     # exit 0, prints "NNN/NNN cast mapping checks passed" then "OK"
+./tools/bridge_doctor.sh --offline         # exit 0, no BUDGET line >= 208
+```
+
+If any assertion fails, **stop and send me the failing label** — it means `b5dea94`'s live mapping and the `2718009` table disagree, and the table is what I believe is correct (it encodes "a preset may only lower load"; the current `switch` can raise nothing, but it *can* drop `--max-fps` under budget pressure, which the table forbids).
+
+## 3. Task 2 — `ScrcpyProcessGroup`: never orphan a child again
+
+New file `macos/AndroidBridgeMac/Connection/ScrcpyProcessGroup.swift` (~110 lines):
+
+```swift
+import Foundation
+
+/// Owns one scrcpy child in its own POSIX process group so that teardown is
+/// "kill the group, then prove it is gone" instead of "hope terminate() reached the
+/// adb child that scrcpy forked".
+final class ScrcpyProcessGroup {
+    private(set) var process: Process?
+    private(set) var leaderPID: pid_t = 0
+    private var groupID: pid_t = 0
+    let label: String          // "Mirror/wireless", "DeX/usb", "adopted"
+
+    init(label: String) { self.label = label }
+
+    /// Launches with POSIX_SPAWN_SETPGROUP so the child becomes a group leader.
+    func launch(executable: String, args: [String], env: [String: String]) throws
+    func adopt(existingPID: pid_t)     // group = pid; only succeeds if getpgid(pid) == pid
+    /// SIGTERM the group, wait `graceSeconds`, SIGKILL the group, then verify emptiness.
+    func terminateGroup(graceSeconds: Double = 1.0) -> Bool
+    /// pgrep -g <groupID> — true only when nothing in the group survives.
+    func isGroupEmpty() -> Bool
+    deinit { /* never leaves a running group behind */ }
+}
+```
+
+**Why POSIX spawn and not `Process()`:** `Process` gives us `terminate()` on the leader only. scrcpy forks `adb`; when scrcpy exits or is killed, `adb` can outlive it — that is the orphan class we have been chasing with `pgrep` after the fact. A dedicated group makes `kill(-pgid, SIGTERM)` reach every descendant in one call.
+
+Mechanics that matter:
+
+- `posix_spawnattr_init`, `POSIX_SPAWN_SETPGROUP`, `posix_spawnattr_setpgroup(&attr, 0)` → child is its own group leader; `posix_spawn` (not `posix_spawnp`), `/bin/sh` never involved.
+- stdin `/dev/null`, stdout `/dev/null`, stderr a `Pipe` — the existing bounded `StderrTail` (1474–1500) moves into this class unchanged.
+- `terminateGroup`: `kill(-pgid, SIGTERM)` → poll `isGroupEmpty()` every 25 ms up to `graceSeconds` → `kill(-pgid, SIGKILL)` → poll 200 ms → return whether empty. Replaces the ad-hoc `terminate()` + `Darwin.kill(pid)` + polling in `terminateRunningCastProcess` (1291–1320).
+- **Adopted processes** (`adoptExistingScrcpyIfNeeded`, 1395+): adopt only if `getpgid(pid) == pid`; otherwise `setpgid(pid, pid)` once (allowed while the child has not exec'd a setuid binary) and fall back to the current single-PID kill if that fails. Report `label = "adopted/ungrouped"` in the log so the gate can see it.
+- `deinit` calls `terminateGroup(graceSeconds: 0.2)` — a group cannot leak past the object that owns it.
+
+### 3.1 Gate
+
+```
+5 × wireless start/stop, 5 × USB start/stop, 1 × DeX, 1 × adopt-external-scrcpy
+after each stop:  pgrep -x scrcpy  -> empty
+                  pgrep -f 'com.genymobile.scrcpy.Server' on phone -> empty
+                  adb devices -> exactly one entry for the phone
+                  ps -o pgid= -p <pid> before stop is unique to that cast
+```
+This is the same check as Step 4A-5 (which passed) but now enforced structurally rather than observed after the fact.
+
+## 4. Task 3 — `AdbTransportCoordinator`: one owner for every adb call
+
+New file `macos/AndroidBridgeMac/Connection/AdbTransportCoordinator.swift` (~220 lines). Today four files spawn `adb` directly (`runAdb` 19/12/8/1 call sites). Phase 1 does **not** rewrite those call sites — it puts a single funnel under them.
+
+```swift
+@MainActor
+final class AdbTransportCoordinator {
+    static let shared = AdbTransportCoordinator()
+
+    enum Owner { case pairing, wirelessSetup, transfer, cast, agent, handoff }
+    enum ConnectOutcome { case alreadyConnected, connected, failed(String) }
+
+    private(set) var adbPath: String = ""
+    private var connectInFlight: Task<ConnectOutcome, Never>?
+    private var lastSerial: String = ""
+
+    func bootstrap() -> String                       // resolve path + ensureDaemonRunning (5037 probe, never start twice)
+    /// The only place `adb connect` may run. Concurrent callers await the same task.
+    func connectOnce(endpoint: String, owner: Owner) async -> ConnectOutcome
+    func run(_ args: [String], owner: Owner, timeout: TimeInterval) -> String
+    /// Called on scrcpy exit: if the endpoint is stale, `disconnect` it and retry once.
+    func reconcile(afterSerial serial: String) async
+}
+```
+
+Rules encoded here, so no call site has to remember them:
+
+1. **Never `kill-server`.** There is no code path in this type that can emit it; add `check_no_kill_server` already exists in `bridge_doctor.sh` — extend it to assert the string appears zero times in `macos/`.
+2. **`connect` is idempotent and de-duplicated.** `connectOnce` collapses concurrent requests (`1-click Wireless ADB` while a cast retry is pending) into one in-flight `Task`; the second caller gets the same outcome for free. This is what stops the `:5555` thrash that showed up as duplicate `adb devices` entries.
+3. **One serial at a time, USB preferred.** `selectBestSerial` logic (260–292) moves here unchanged; `lastSerial` is updated on every successful connect and used by `reconcile`.
+4. **USB → Wi-Fi handoff is one call.** New `switchToWireless(from usbSerial: String)`: `tcpip 5555` → 1.5 s wait → `connect` → **verify `devices` shows the endpoint as `device`** → only then return `.connected`. On failure the USB transport is left untouched, so the cast never dies mid-handoff. This is the existing `enableWirelessAdbViaUsb` body (764–880) *moved*, not rewritten — signature and `onProgress` preserved, so `WirelessAdbAutoConnector` and the menu button keep working.
+5. **`runAdb` in `ScrcpyEnvironment` becomes a shim**: same signature, body `AdbTransportCoordinator.shared.run(...)`. That is why zero call sites change in `TransferEngine`, `QRPairingSheetView`, `HandoffHandler`. Delete the shim only in a later phase, after every caller is migrated deliberately.
+
+### 4.1 Gate
+
+```
+- 1-click Connect Wireless ADB: USB -> wireless, one `adb connect`, endpoint verified, button state crisp
+- start a cast while a transfer is running: exactly one `adb` daemon, no second `start-server`
+- kill the cast mid-transfer: transfer fails cleanly, cast tier unchanged
+- `grep -c kill-server` in macos/ == 0 (doctor)
+- `adb devices` never shows an `offline`/duplicate entry after 5 switch cycles
+```
+
+## 5. Task 4 — the tier indicator (crisp, read-only, low-risk)
+
+`CastTransport` already carries the four tiers and `activeTransportLabel` is already published. Phase 1 adds **no new detection logic** — only a crisp UI:
+
+- New `macos/AndroidBridgeMac/Features/CastTierChip.swift` (~70 lines): a small `NSView` that renders `USB · 5 GHz · 2.4 GHz · Hotspot` with a filled dot, bound to `ScreenMirrorWindow.shared.activeTransportLabel`. Placed in `CastControlBar`'s existing stack and in `MenuBarView`'s cast section — both are additive inserts, neither is restructured.
+- `mobileHotspot` renders **amber** with a tooltip: *"Hotspot return path can stall — USB or a 5 GHz router is more reliable."* This is the honest UI tell for the finding in `2dffd69`, and it is text only: no new alert, no blocking sheet, no retry loop.
+- No change to `CastTransport` detection, no change to `dualRadioWarning`, no new ADB probe.
+- `DragOverlayHost`, `DragReadyChip`, `CastControlBar` layout, and `Share → AndroidBridge` are untouched; the chip is a sibling view.
+
+### 5.1 Gate
+
+All four tiers render the right label on a real session (USB, 5 GHz router, 2.4 GHz, hotspot); tooltip appears only on hotspot; `CastControlBar` behaves exactly as before (buttons, drag, sync).
+
+## 6. Wiring order (one commit each, each independently revertable)
+
+1. `test(cast): port profile/budget mapping suite` — the four copied files + resolver + BUDGET print. No product code touched. **Run the gate before anything else.**
+2. `refactor(cast): single source of truth for profile mapping` — `buildArguments` delegates to `CastProfileTable`/`ScrcpyCommandLine`; delete the inline `switch` and `estimateServerCmdlineBytes`. Behaviour must be byte-identical for every profile; verify by diffing the emitted argv for the 26 existing combinations and the `BUDGET` lines.
+3. `refactor(cast): process-group owned scrcpy lifecycle` — `ScrcpyProcessGroup`; `spawnScrcpy`/`terminateRunningCastProcess`/adopt path rerouted.
+4. `refactor(adb): single transport coordinator` — new type, `runAdb` becomes a shim, handoff moved.
+5. `feat(ui): cast tier chip` — additive view + amber hotspot tell.
+
+Commit 2 is the only risky one; if the argv diff shows any difference on `b5dea94`, that is a finding, not a bug to paper over — send it to me before proceeding.
+
+## 7. Short verify checklist (no matrices, ~20 minutes total)
+
+| # | Check | Pass |
+|---|---|---|
+| V1 | `tools/run_cast_mapping_tests.command` | exit 0, `OK`, no `FAIL:` |
+| V2 | `tools/bridge_doctor.sh --offline` | exit 0, no `BUDGET ≥ 208`, `kill-server` count 0 |
+| V3 | argv byte-identical to `b5dea94` for all 26 profile combinations | 0 diffs |
+| V4 | USB Mirror + USB DeX, audio on, 60 s each | plays, audible, `cmdline ≤ 155 B`, 0 orphans |
+| V5 | Wireless (router or hotspot), Mirror + `-S` + DeX, 60 s each | starts, `-S` honours panel-off, tier chip correct, 0 orphans |
+| V6 | 5 × start/stop each tier, plus 1 external-`scrcpy` adopt | `pgrep -x scrcpy` empty after each stop; group empty; `adb devices` single entry |
+| V7 | 1-click Connect Wireless ADB, and again while a transfer runs | one `adb connect`, verified endpoint, no daemon restart |
+| V8 | `codesign --verify --deep --strict`, LC_RPATH intact | exit 0 |
+
+That is Phase 1. Phase 2 (bidirectional drag, 70+ files, alongside scrcpy) stays unwritten until V1–V8 are green — and it will build on `DragTargetPolicy`, which ships in task 1 as pure logic with tests already written.
