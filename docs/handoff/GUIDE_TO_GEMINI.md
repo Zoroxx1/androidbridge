@@ -2109,3 +2109,140 @@ and in `TransferEngine` call it exactly that way. A compile error here means the
 7. Single-file drag unchanged; cast fps unaffected during a 10-item drag; no orphan process; `kill-server` still 0.
 
 Only then merge. `origin/main` stays at `13e9e89` until 4–5 pass — a broken drag path on main is worse than a delayed one.
+# PHASE 3A-R — final spec on `phase3a-drag` (on top of `5f72ebb`)
+
+Good: DeX is fixed, `origin/main` is still `13e9e89`, `Perfect 2` untouched. Everything below assumes the reset happened and `f33cfc8`'s amber chip does **not** exist in this branch. If any part of the superseded 3A is still present on `phase3a-drag`, stop and drop it before R1.
+
+## 1. Scope of each commit (R1–R5), exact
+
+### R1 — `test(drag): frozen count + folder enumeration policy` (pure, no behaviour)
+
+`DragTargetPolicy.swift`, `macos/Tests/CastMappingTests/main.swift`. Four additions, all total functions with every branch tested:
+
+```swift
+enum CountSource: String, Sendable { case header, clip, folderEnumeration, unknown }
+
+/// The count contract. Larger wins; ties prefer the more authoritative source.
+/// header > clip > folderEnumeration > unknown. `nil`/0/negative = absent, never "assume fine".
+static func frozenCount(header: Int?, clip: Int?) -> (count: Int?, source: CountSource)
+
+/// Enumeration is only acceptable when it can be *proven* to cover the frozen count
+/// for a single folder.
+static func acceptsFolderEnumeration(frozenCount: Int?, enumeratedCount: Int,
+                                     distinctParentFolders: Int, hiddenExcluded: Bool) -> Bool
+// rules: frozen==nil → false; distinctParentFolders != 1 → false; enumeratedCount < frozen → false;
+// hiddenExcluded == false → false (a hidden file would make the count a lie); cap 500.
+
+/// Post-drop verdict. No `.partial` case: either we ship the whole set or we ship nothing.
+enum DropReadiness: Equatable, Sendable { case ready(resolved: Int), refuse(reason: String) }
+static func dropReadiness(frozen: Int?, resolved: Int, source: CountSource) -> DropReadiness
+```
+
+Tests must cover: header 70 + clip 70 + 9 resolved + single folder + enumeration 70 → accept; header 70 + multi-folder → refuse `multi_folder`; header unknown + enumeration 70 → refuse `count_unknown`; enumeration 400 with cap 500 → accept; enumeration 501 → refuse `too_many`; hidden excluded false → refuse.
+
+`/tools/run_cast_mapping_tests.command` must pass before R2. **No product behaviour changes in R1** — this is the only commit that is safe to take in isolation.
+
+### R2 — `feat(overlay): DragOverlayHost on default + cast display`
+
+`BridgeAgentService.kt` (+ one line in `ScreenMirrorWindow.swift` for the payload).
+
+- `reconcileDragOverlays` (`:418`): replace `if (id != Display.DEFAULT_DISPLAY) continue` with the scope decision:
+
+```kotlin
+val scope = setOf(Display.DEFAULT_DISPLAY) + activeCastDisplayId.let { if (it > 0) setOf(it) else emptySet() }
+if (id !in scope) continue
+```
+
+- New `@Volatile private var activeCastDisplayId: Int = -1`, set from `CAST_STATE` (`BridgeService.route`, `:741`): read `display_id` (int, `-1` when absent) and call `BridgeAgentService.instance?.setActiveCastDisplay(displayId)` which stores it and calls `reconcileDragOverlays()`.
+- Mac: `ConnectionManager.notifyAndSetCastActive` gains a `displayId: Int` parameter, sent as `display_id`. `ScreenMirrorWindow` supplies `CastControlBar.shared.cachedDexDisplayId` for DeX and `0` for Mirror. If the id is not yet known, send `-1` — the overlay then stays default-only, which is the safe fallback.
+- **Arming must verify the display.** In `armFullScreenCapture`, before `wm.updateViewLayout`, assert `display.displayId` matches the display the Mac asked for (already passed in the `capture_armed` flow); if it does not, do **not** arm and reply `capture_armed` with `matched:false`. This is `DragTargetPolicy.shouldAcknowledgeCaptureArm(displayMatchesRequest:)` on the Android side.
+- Keep the 1×1 alpha-0.01 idle state and the 55 ms arm delay exactly as they are.
+
+### R3 — `feat(agent): freeze count at drag start; enumerate the folder at drop`
+
+`BridgeAgentService.kt`, `BridgeAccessibilityService.kt`.
+
+Start (`DragOverlayHost.onDragEvent`, `ACTION_DRAG_STARTED`, `:695-705`):
+
+```kotlin
+val headerCount = readSelectionHeaderCount(display)     // new, in BridgeAccessibilityService
+val clipCount = event.clipData?.itemCount?.takeIf { it > 0 }
+val (frozen, source) = freezeCount(headerCount, clipCount)   // mirror of R1's frozenCount
+notifyDragStarted(..., reportedCount = frozen ?: -1, countSource = source.rawValue)
+```
+
+`readSelectionHeaderCount` reads the action-mode header **only**: package `com.sec.android.app.myfiles`, a node under `action_mode_bar`, text/description matching a single bounded positive integer (1…500). Conflicting, localized-nonnumeric, or absent → `null`. Reuse the existing display/root plumbing; do not add a new accessibility tree walk pattern.
+
+Drop (`ACTION_DROP`, `:710-730`): resolve as today; then
+
+```kotlin
+val enumOk = acceptsFolderEnumeration(frozen, enumerated.size, distinctParents, hiddenExcluded = true)
+```
+
+If `enumOk`, replace the payload with the enumeration (sorted `lastModified` desc, cap 500) and report `countSource="folder_enumeration"`. **Remove the old `selectAllExpanded` heuristic path** — it is the thing that silently did nothing in your scenario and it is now subsumed by a proven rule.
+
+If not `enumOk`, `registerDragPayload` is **not** called; instead send `drag_payload` with `found:false` and `reason` = `count_unknown | multi_folder | enumeration_short | too_many`. One log line.
+
+Also remove `BridgeAccessibilityService`'s `selectAll` checkbox heuristic trigger — keep `selectAllChecked` in the snapshot (harmless), but the expansion decision now lives in `acceptsFolderEnumeration`.
+
+### R4 — `fix(drag): never ship a partial set`
+
+`DragBridgeController.swift` (+ the one call site in `TransferEngine.swift`).
+
+- `handleDragPayload` becomes: resolve `items` **or** the refusal reason. On refusal: `recordActivity(reason)`, one `NSLog`, `DragReadyChip.shared.hide()`, `cleanupDrag`, **return before any promise or pre-staging**. No chip, no amber, no partial.
+- On acceptance: verify `DragTargetPolicy.dropReadiness(frozen:estimatedCount, resolved:items.count, source:)` is `.ready`; if it is `.refuse`, same path as above. `estimatedCount` now carries the frozen count from `drag_started` (see R4 signature note).
+- `handleResolvedFilesSend(found:items:reason:reportedCount:)` — one signature, `reason` before `reportedCount`, `reportedCount == -1` meaning unknown. Fix the **call site** in `TransferEngine`, never the declaration.
+- No amber chip anywhere. If the chip is on screen when a refusal arrives, hide it.
+
+### R5 — `perf(drag): bounded pre-staging plan`
+
+`DragBridgeController.swift`. `planBatch(items:isWireless:maxPreStageCount:maxPreStageBytes:)` → pre-stage ≤12 items / 8 MB total on wireless (USB may use 24), first-fit in item order, dirs and 0-byte items are promise-metadata only, and the 220 ms wait becomes `min(220, 40 + 6 × count)`. No behaviour change for ≤12-item drops beyond timing.
+
+## 2. Exact flag and default behaviour (`dragOutEnabled`, `isEnabled`)
+
+### 2.1 The two switches are coupled, and that is deliberate — keep it
+
+`BridgeSettingsStore.dragOutEnabled` (`:139`) is the single product switch. Its `didSet` does three things: persists, sets `DragBridgeController.shared.isEnabled`, and sends `set_feature {feature:"drag_out"}` to Android. Android's `BridgeAgentService.dragOutEnabled` (`:169`) gates `shouldAttachOverlays()` (`:339`) — with it false, **no overlay is attached at all**, so no `ACTION_DRAG_STARTED` ever reaches us and there is nothing to count.
+
+That coupling is why the drag works or does not, and it is why I do not want two independent toggles.
+
+### 2.2 Defaults
+
+| Thing | Default | Why |
+|---|---|---|
+| `BridgeSettingsStore.dragOutEnabled` | **`false`** (unchanged, `:256`) | do not flip a product default while the payload path is being rebuilt |
+| `DragBridgeController.isEnabled` | **follows `dragOutEnabled`** (unchanged, `:277`) | single source of truth |
+| Android `dragOutEnabled` | **`false`** (unchanged) | driven by the Mac's `set_feature` on boot |
+| New `FeatureFlags` keys | **none** | the user-facing toggle already exists; adding a headless flag behind a visible toggle is how these things get stuck half-on |
+
+### 2.3 What you do to test 70+ today
+
+Open **Settings → Drag & Drop → "Enable drag-out from Mirror & DeX"**, turn it **on** (it persists, and it pushes `drag_out` to the phone immediately). Then drag. **Nothing else is needed** — the DeX path already works because `ScreenMirrorWindow.applyIsolation` calls `DragBridgeController.shared.setDexCastActive(false)` (`:1070`), so the Mac-side dex suspension is already off. Do not "re-enable" it in code; it is already false at runtime, and the `guard !suspendedForDexCast` at `:267` therefore never fires.
+
+### 2.4 Why this does not break normal clicks
+
+- The overlay idles at **1×1, alpha 0.01**, `FLAG_NOT_TOUCH_MODAL`, and only arms to `MATCH_PARENT` when the Mac asks for capture (`capture_armed`). A tap on the phone or in the Mirror window never hits it.
+- The Mac only listens while `dragOutEnabled && isActiveCast`; with the toggle off the CGEventTap is disabled (`:216-221`).
+- **Known limitation to test, not to fix in 3A-R:** a 1×1 overlay receives the framework drag events only while the source app's drag is in flight (that is how it works today and how your current drag-out behaves). If, on the DeX virtual display specifically, `ACTION_DRAG_STARTED` does not reach a 1×1 overlay, R2's arm-on-`capture_armed` path still works because the Mac injects the drop at the overlay's coordinates — but the frozen count will fall back to `ClipData.itemCount`, which is why R1 prefers `clip` over `unknown`. **Log `countSource` on every drag** so we see which source is live on DeX in the first five drags.
+
+## 3. Verification checklist before merging `phase3a-drag` → `main`
+
+| # | Check | Pass criteria |
+|---|---|---|
+| 1 | `./tools/run_cast_mapping_tests.command` | exit 0, new R1 cases present, `BUDGET 191–192` unchanged |
+| 2 | `./tools/bridge_doctor.sh --offline` | exit 0, `kill-server 0`, no new warnings |
+| 3 | DeX stays alive 5 min, physical panel dark | from `5f72ebb`, re-confirm after R2 |
+| 4 | **Mirror, your scenario**: 70 selected in one folder, ~9 visible | drag from Mirror into Finder → **70 files land**; log `reportedCount=70 source=header|clip|folder_enumeration resolved=70`; no chip |
+| 5 | **DeX, same scenario**, dragged from the DeX window, no right-click | 70 files land; `countSource` logged |
+| 6 | Multi-folder selection | zero files, zero promises, `reason=multi_folder` in log, one activity line, chip hidden |
+| 7 | Unknown count (header unreadable, no clip data) | refuse `count_unknown`; nothing partial |
+| 8 | Single-file drag, Mirror and DeX | identical to `Perfect 2` feel; one promise; lands |
+| 9 | 10-item drag **during** an active wireless cast | cast fps unaffected, no restart, no orphan, `pgrep -x scrcpy` = 1 |
+| 10 | Toggle **off** | no overlay attached (`reconcileDragOverlays` removes), no drag events, clicks unaffected |
+| 11 | `drag_settled` log line | exactly one per drag, with `ok=n fail=m` |
+
+Merge only on 1–11. `origin/main` stays `13e9e89` until then; `backup/Perfect-2` is the rollback.
+
+## 4. One thing I will not sign off on
+
+If check 4 lands 70 files but check 6/7 cannot be made to refuse (i.e. the phone insists on returning `found:true` for an incomplete set), stop and send me the `countSource` / `reason` values from those runs. The refusal path is the part that guarantees you never again get "9 of 70 silently". A version where 70 works but partial still ships silently is not shippable.
