@@ -70,6 +70,7 @@ final class ConnectionManager: ObservableObject {
             nc.addObserver(forName: TransferEngine.connectionStateDidChangeNotification, object: nil, queue: .main, using: onAdbReady),
             nc.addObserver(forName: TransferEngine.adbDeviceDetectedNotification, object: nil, queue: .main, using: onAdbReady),
         ]
+        LinkKeepAlive.shared.registerHarnessObserverIfNeeded()
 
         mdns.onResolved = { [weak self] host, port in
             Task { @MainActor in
@@ -288,6 +289,7 @@ final class ConnectionManager: ObservableObject {
             _ = send(type: .castState, fields: ["active": active, "dex": dexMode])
         }
         setCastActive(active, isWireless: isWireless)
+        LinkKeepAlive.shared.setCastActive(active, isWireless: isWireless)
     }
 
     func setCastActive(_ active: Bool, isWireless: Bool = true) {
@@ -527,6 +529,10 @@ final class ConnectionManager: ObservableObject {
              PacketType.rtcAnswer.rawValue,
              PacketType.rtcCandidate.rawValue:
             webRtc.handle(json)
+            return
+
+        case PacketType.linkPong.rawValue:
+            LinkKeepAlive.shared.notePong(json)
             return
 
         default:

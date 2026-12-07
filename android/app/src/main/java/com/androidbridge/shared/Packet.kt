@@ -82,6 +82,8 @@ object Packet {
     const val SET_FEATURE = "set_feature"
     const val CAST_STATE = "cast_state"
     const val PICK_FILE_TO_MAC = "pick_file_to_mac"
+    const val LINK_PING = "link_ping"
+    const val LINK_PONG = "link_pong"
 
     /** Convenience builder for clipboard text frames. */
     fun clipboard(text: String): String =

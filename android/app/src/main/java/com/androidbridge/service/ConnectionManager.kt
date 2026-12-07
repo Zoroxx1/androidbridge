@@ -66,6 +66,23 @@ class ConnectionManager(
 
     private val authenticated = AtomicBoolean(false)
 
+    @Volatile private var keepAliveRx = 0L
+    private val keepAliveLock = Any()
+    private var keepAliveTokens = 32.0
+    private var keepAliveRefillMs = 0L
+    private var keepAliveWindowStartMs = 0L
+    private var keepAliveWindowCount = 0
+
+    private fun resetKeepAliveState() {
+        keepAliveRx = 0L
+        synchronized(keepAliveLock) {
+            keepAliveTokens = 32.0
+            keepAliveRefillMs = 0L
+            keepAliveWindowStartMs = 0L
+            keepAliveWindowCount = 0
+        }
+    }
+
     /** Frames produced before the Mac authenticated; flushed as soon as it does. */
     private val pendingText = Collections.synchronizedList(mutableListOf<String>())
     private val pendingBinary = Collections.synchronizedList(mutableListOf<ByteArray>())
@@ -132,6 +149,7 @@ class ConnectionManager(
         server = null
         authenticated.set(false)
         active = null
+        resetKeepAliveState()
         pendingText.clear()
         pendingBinary.clear()
         try {
@@ -171,6 +189,7 @@ class ConnectionManager(
         Log.i(TAG, "socket closed")
         if (active !== conn) return
         active = null
+        resetKeepAliveState()
         val wasAuthenticated = authenticated.getAndSet(false)
         pendingText.clear()
         pendingBinary.clear()
@@ -190,6 +209,47 @@ class ConnectionManager(
 
         if (active !== conn || !authenticated.get()) {
             performHandshake(conn, json)
+            return
+        }
+
+        // Step 1 — link keep-alive echo. Transport-level, pre-main-thread, never queued.
+        if (Packet.type(json) == Packet.LINK_PING) {
+            keepAliveRx += 1
+            val rxSnapshot = keepAliveRx
+            val allowed = synchronized(keepAliveLock) {
+                val now = System.currentTimeMillis()
+                if (keepAliveRefillMs == 0L) {
+                    keepAliveRefillMs = now
+                    keepAliveTokens = 32.0
+                } else if (now > keepAliveRefillMs) {
+                    keepAliveTokens = minOf(32.0, keepAliveTokens + (now - keepAliveRefillMs) * 0.05)
+                    keepAliveRefillMs = now
+                }
+                if (keepAliveWindowStartMs == 0L || now - keepAliveWindowStartMs >= 1_000L) {
+                    keepAliveWindowStartMs = now
+                    keepAliveWindowCount = 0
+                }
+                if (keepAliveTokens >= 1.0 && keepAliveWindowCount < 600) {
+                    keepAliveTokens -= 1.0
+                    keepAliveWindowCount += 1
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!allowed) return
+            try {
+                conn.send(
+                    Packet.build(
+                        Packet.TYPE to Packet.LINK_PONG,
+                        "seq" to Packet.long(json, "seq"),
+                        "t" to Packet.long(json, "t"),
+                        "rx" to rxSnapshot,
+                    ),
+                )
+            } catch (_: Throwable) {
+                Log.d(TAG, "keepalive echo dropped")
+            }
             return
         }
 
@@ -384,6 +444,7 @@ class ConnectionManager(
     fun dropActive() {
         val current = active
         active = null
+        resetKeepAliveState()
         val wasAuth = authenticated.getAndSet(false)
         pendingText.clear()
         pendingBinary.clear()

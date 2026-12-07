@@ -48,6 +48,7 @@ enum PacketType: String {
     case webcamRotation = "webcam_rotation"
     case dragFilesResolved = "drag_files_resolved"
     case battery = "battery"
+    case linkPong = "link_pong"
 
     // Mac -> Android
     case sendSms = "send_sms"
@@ -80,6 +81,7 @@ enum PacketType: String {
     case setFeature = "set_feature"
     case castState = "cast_state"
     case pickFileToMac = "pick_file_to_mac"
+    case linkPing = "link_ping"
     case rtcOffer = "rtc_offer"
     case rtcAnswer = "rtc_answer"
     case rtcCandidate = "rtc_candidate"
