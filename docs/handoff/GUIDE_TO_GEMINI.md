@@ -2006,3 +2006,106 @@ Fix, if confirmed: DeX casts must keep the **virtual display's** power on withou
 Both are ≤3 lines in `buildArguments`/cast start and both are verifiable in the same 2-minute window. Ship whichever survives "panel stays dark, DeX stays alive".
 
 Note: this touches `buildArguments`, which 3A-R otherwise does not. Keep it as its own commit (`fix(dex): keep virtual display powered without waking the panel`) so it can be reverted independently of the drag work.
+
+---
+
+# PHASE 3A-R — reset, not patch. And DeX first. (answers to your two questions)
+
+## Q1: reset to `13e9e89` and build fresh. Do not patch.
+
+Three reasons, in order of weight:
+
+1. **The 1-line compile error is a symptom, not the disease.** `TransferEngine.swift:1291-1292` calling `handleResolvedFilesSend` with `reportedCount:` before `reason:` means the *old* 3A signature and the *new* 51fffb8 call site are both half-applied. That is what patching looks like after a spec is superseded: two designs overlapping in one file. Patching it produces a build that passes and a behaviour nobody specified.
+2. **`f33cfc8`'s amber chip and `.partial` gate are the thing you asked me to delete.** `51fffb8` removes them. Carrying the commit and then removing it in a later commit leaves dead code (`DropVerdict`, the chip state, its tests) that will confuse the next reader and the next test run.
+3. **Seven unpushed commits with a broken build is the worst state to branch from.** Every extra commit on top makes "which change caused this" harder, and we are about to do exactly that kind of attribution for the DeX blank window.
+
+Do it as:
+
+```
+git branch phase3a-backup-local            # nothing is lost if you want to look at 09bbfea later
+git checkout -b phase3a-drag 13e9e89       # Perfect 2 stays the baseline; origin/main untouched
+```
+
+Then build the commits below on `phase3a-drag`. Merge to `main` only after §4 passes — and `backup/Perfect-2` / `13e9e89` remains the rollback point.
+
+**Two of those seven commits carry real value and must be re-applied deliberately, not inherited:**
+
+- `09bbfea` "re-enabled `dragOutEnabled = true`, `DragOverlayHost` on active cast displays, `DragBridgeController.isEnabled = true`" — the overlay-on-cast-display part becomes **R2** (correct, and it is what makes DeX drag work). But `dragOutEnabled` must go back to **default false** and be flipped only per gate. Re-enabling it as a default is exactly how a half-finished drag path becomes a shipped one.
+- `c4aa989` "kept `--keep-active` on wireless DeX even when `-S`" — this is my §8 lever 1, and it is a *hypothesis*, not a fix. Re-apply it **after** the diagnosis in §3, as its own commit, and then verify the physical panel stays dark. If it wakes the panel, revert and use `cmd display power-on <dexId>` instead. Do not let it ride in on the reset.
+
+## Q2: DeX blank window first. Then 3A-R.
+
+Because **R-D3 cannot be run while DeX goes black after 90 seconds.** Verifying "drag 70 files out of the DeX window" on a window that dies mid-test wastes the run and gives you a false negative on the drag code. Fix the window first; it is two commands and one commit.
+
+## 1. DeX blank — diagnose (five minutes, no code)
+
+```
+adb shell settings get system screen_off_timeout
+adb shell settings get system screen_off_timeout_seconds   # may not exist; ignore errors
+```
+
+Reproduce, then during the blank window capture:
+
+```
+adb shell dumpsys power   | grep -iE 'mWakefulness|Display Power'
+adb shell dumpsys display | grep -iE 'mScreenState|state=|DisplayDeviceInfo'
+adb logcat -d -s DisplayPowerController SurfaceFlinger ActivityManager | tail -80
+```
+
+**Reading it:**
+
+| Observation | Cause | Fix |
+|---|---|---|
+| `screen_off_timeout` ≈ 30000–120000 ms and `mScreenState=OFF` at the blank moment | panel timeout parks the virtual display | §2 lever 1, then lever 2 |
+| `mWakefulness=Asleep` at blank, `screen_off_timeout` larger | device doze, not the panel | keep `--keep-active` unconditionally for DeX |
+| display state `ON`, process alive, fps 0, no `SurfaceFlinger` errors | not power — capture stopped | different bug: send me `logcat -s scrcpy` around the moment |
+| `SurfaceFlinger` errors / `scrcpy` server death in logcat | server crash | different bug: server died, not a screenshot of it |
+
+Do not guess past this table. The four rows have three different fixes.
+
+## 2. DeX blank — fix, two candidates in order
+
+**Lever 1** (`c4aa989`'s idea, done deliberately): in `buildArguments`, `--keep-active` is currently skipped when `-S`/panel-off is set. For **DeX only**, allow both. Then verify with the physical phone in hand: DeX window stays alive for 5+ minutes **and** the physical panel stays dark. If the panel lights up, revert this commit and go to lever 2.
+
+**Lever 2** (preferred if lever 1 wakes the panel): at cast start, for the DeX display id only,
+
+```sh
+adb shell cmd display power-on <dexDisplayId>     # Android 15+; scrcpy's own doc uses this
+```
+
+wired into the existing cast-start path (`AdbTransportCoordinator.run`, owner `.cast`), not into `buildArguments` — it is an ADB side effect, not a scrcpy flag, and it must not touch the 208 B budget.
+
+Commit: `fix(dex): keep the virtual display powered without waking the panel`. One file, revertable, independent of everything else.
+
+## 3. Then 3A-R, in this exact order
+
+| # | Commit | Depends on |
+|---|---|---|
+| R1 | `test(drag): frozen count + folder enumeration policy` — pure `DragTargetPolicy` additions | — |
+| R2 | `feat(overlay): DragOverlayHost on default + cast display`, `CAST_STATE.display_id`, `dragOutEnabled` stays **false** by default | R1 |
+| R3 | `feat(agent): freeze count at ACTION_DRAG_STARTED (header → clip → unknown); single-folder enumeration at drop` | R1, R2 |
+| R4 | `fix(drag): never ship a partial set` — no promises until the count is proven; **no amber chip**; `handleResolvedFilesSend(found:items:reason:reportedCount:)` in that argument order, one signature, both call sites | R3 |
+| R5 | `perf(drag): batch plan for pre-staging` (≤12 items / 8 MB wireless) | R1 |
+
+**On the argument order**, since it will otherwise bite twice: pick one signature and make the **call sites** adapt, never the declaration:
+
+```swift
+func handleResolvedFilesSend(found: Bool,
+                             items: [AgentFileItem],
+                             reason: String,
+                             reportedCount: Int)     // -1 = unknown
+```
+
+and in `TransferEngine` call it exactly that way. A compile error here means the caller was written against the superseded design — after the reset that call site does not exist, so this should not recur; if it does, it is a signal that R4 was applied on top of stale code.
+
+## 4. Gate before merging `phase3a-drag` to `main`
+
+1. `./tools/run_cast_mapping_tests.command` → exit 0, `BUDGET` 191–192 unchanged.
+2. `./tools/bridge_doctor.sh --offline` → exit 0.
+3. DeX stays alive and dark-panel for **5 minutes** (not 90 seconds).
+4. **Your exact scenario, Mirror:** 70 selected in one folder, ~9 visible, drag from the Mirror window into Finder → **70 files land**, log `reportedCount=70 source=folder_enumeration resolved=70`, no chip.
+5. **Same in DeX**, dragged from the DeX window, no right-click → 70 files.
+6. Multi-folder selection → `found:false`, zero files, zero promises, one log line.
+7. Single-file drag unchanged; cast fps unaffected during a 10-item drag; no orphan process; `kill-server` still 0.
+
+Only then merge. `origin/main` stays at `13e9e89` until 4–5 pass — a broken drag path on main is worse than a delayed one.
