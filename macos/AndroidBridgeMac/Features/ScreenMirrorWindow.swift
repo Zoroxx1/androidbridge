@@ -144,8 +144,6 @@ struct CastPreflightResult: Sendable {
     let serial: String
     let transport: CastTransport
     let dualRadioWarning: Bool
-    let previousDexFlag: String
-    let didMutateDexFlag: Bool
     let wifiFreqMhz: Int
 }
 
@@ -244,34 +242,18 @@ enum ScrcpyEnvironment {
         dexMode: Bool
     ) -> CastPreflightResult {
         if isUsb && !dexMode {
-            // Fast path: USB Mirror only clears stale DeX global flag if needed in one tiny shell call.
-            let prevDex = runAdb(
+            // Fast path: USB Mirror only clears stale scrcpy-server processes.
+            _ = runAdb(
                 adbPath: adbPath,
-                args: ["-s", serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true; D=$(settings get global force_desktop_mode_on_external_displays 2>/dev/null); if [ \"$D\" = \"1\" ]; then settings put global force_desktop_mode_on_external_displays 0; fi; echo \"DEX=$D\""],
+                args: ["-s", serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true"],
                 timeoutSeconds: 3.0
             )
-            let dexVal = (parseKV(prevDex)["DEX"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1") ? "1" : "0"
             return CastPreflightResult(
                 serial: serial,
                 transport: .usb,
                 dualRadioWarning: false,
-                previousDexFlag: dexVal,
-                didMutateDexFlag: dexVal == "1",
                 wifiFreqMhz: 0
             )
-        }
-
-        let dexStageSnippet: String
-        if dexMode {
-            dexStageSnippet = """
-            settings put global force_desktop_mode_on_external_displays 1; \
-            settings put global enable_freeform_support 1; \
-            settings put global enable_non_resizable_multi_window 1;
-            """
-        } else {
-            dexStageSnippet = """
-            if [ "$D" = "1" ]; then settings put global force_desktop_mode_on_external_displays 0; fi;
-            """
         }
 
         let probeCmd = """
@@ -280,9 +262,7 @@ enum ScrcpyEnvironment {
         S=$(ip -4 -o addr show swlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         if [ -z "$S" ]; then S=$(ip -4 -o addr show ap0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); fi; \
         F=$(dumpsys wifi 2>/dev/null | sed -n 's/.*frequency= *\\([0-9][0-9]*\\).*/\\1/p' | head -n 1); \
-        D=$(settings get global force_desktop_mode_on_external_displays 2>/dev/null); \
-        \(dexStageSnippet) \
-        echo "WLAN=$W"; echo "SWLAN=$S"; echo "FREQ=$F"; echo "DEX=$D"
+        echo "WLAN=$W"; echo "SWLAN=$S"; echo "FREQ=$F"
         """
 
         let out = runAdb(adbPath: adbPath, args: ["-s", serial, "shell", probeCmd], timeoutSeconds: 4.5)
@@ -290,21 +270,12 @@ enum ScrcpyEnvironment {
         let wlan = kv["WLAN"] ?? ""
         let swlan = kv["SWLAN"] ?? ""
         let freq = Int(kv["FREQ"] ?? "") ?? 0
-        let prevDex = ((kv["DEX"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == "1") ? "1" : "0"
-        let didMutateDex = dexMode || prevDex == "1"
-
-        // Race-free wait when flipping force_desktop_mode_on_external_displays from 0 -> 1.
-        if dexMode && prevDex != "1" {
-            Thread.sleep(forTimeInterval: 0.15)
-        }
 
         if isUsb {
             return CastPreflightResult(
                 serial: serial,
                 transport: .usb,
                 dualRadioWarning: false,
-                previousDexFlag: prevDex,
-                didMutateDexFlag: didMutateDex,
                 wifiFreqMhz: freq
             )
         }
@@ -333,8 +304,6 @@ enum ScrcpyEnvironment {
             serial: serial,
             transport: transport,
             dualRadioWarning: dualRadio,
-            previousDexFlag: prevDex,
-            didMutateDexFlag: didMutateDex,
             wifiFreqMhz: effectiveFreqMhz
         )
     }
@@ -348,16 +317,6 @@ enum ScrcpyEnvironment {
         case .bandUnknown: return 0
         @unknown default: return 0
         }
-    }
-
-    static func restoreDexGlobalFlag(adbPath: String, serial: String, value: String = "0") {
-        guard !serial.isEmpty else { return }
-        let target = (value.trimmingCharacters(in: .whitespacesAndNewlines) == "1") ? "1" : "0"
-        _ = runAdb(
-            adbPath: adbPath,
-            args: ["-s", serial, "shell", "settings", "put", "global", "force_desktop_mode_on_external_displays", target],
-            timeoutSeconds: 3.0
-        )
     }
 
     static func runAdb(adbPath: String, args: [String], timeoutSeconds: TimeInterval = 4.0) -> String {
@@ -564,10 +523,6 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     private var launchGeneration: UInt64 = 0
     private var activeLaunchTask: Task<Void, Never>?
     private var wirelessAdbClearTask: Task<Void, Never>?
-    private var sessionOriginalDexFlag: String?
-    private var sessionDidMutateDexFlag: Bool = false
-    private var sessionDexAdbPath: String = ""
-    private var sessionDexSerial: String = ""
     private var isolationEngagedForCast: Bool = false
 
     private init() {
@@ -725,40 +680,11 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 dexMode: dexMode
             )
 
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                if self.sessionOriginalDexFlag == nil {
-                    self.sessionOriginalDexFlag = preflight.previousDexFlag
-                }
-                if preflight.didMutateDexFlag {
-                    self.sessionDidMutateDexFlag = true
-                }
-                self.sessionDexAdbPath = adbPath
-                self.sessionDexSerial = preflight.serial
-            }
-
             let stillCurrentAfterPreflight = await MainActor.run { [weak self] in
                 guard let self else { return false }
                 return self.launchGeneration == myGeneration && !Task.isCancelled
             }
             guard stillCurrentAfterPreflight else {
-                let restoreTarget = await MainActor.run { [weak self] () -> String? in
-                    guard let self else { return preflight.didMutateDexFlag ? preflight.previousDexFlag : nil }
-                    // Only restore immediately if no newer launch preempted us OR if we were cancelled via stopCast;
-                    // if a newer launch is starting right after us, restore the true pre-session value before it runs preflight.
-                    let didMutate = self.sessionDidMutateDexFlag || preflight.didMutateDexFlag
-                    let target = self.sessionOriginalDexFlag ?? preflight.previousDexFlag
-                    if self.launchInFlight == false {
-                        self.sessionOriginalDexFlag = nil
-                        self.sessionDidMutateDexFlag = false
-                        self.sessionDexAdbPath = ""
-                        self.sessionDexSerial = ""
-                    }
-                    return didMutate ? target : nil
-                }
-                if let restoreTarget {
-                    ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: adbPath, serial: preflight.serial, value: restoreTarget)
-                }
                 await MainActor.run { [weak self] in
                     self?.finalizeAbortedLaunchIfNeeded(generation: myGeneration, adbPath: adbPath, serial: preflight.serial)
                 }
@@ -800,16 +726,6 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 guard self.launchGeneration == myGeneration, !Task.isCancelled else {
-                    if self.sessionDidMutateDexFlag && !self.launchInFlight {
-                        let target = self.sessionOriginalDexFlag ?? preflight.previousDexFlag
-                        Task.detached(priority: .utility) {
-                            ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: adbPath, serial: preflight.serial, value: target)
-                        }
-                        self.sessionOriginalDexFlag = nil
-                        self.sessionDidMutateDexFlag = false
-                        self.sessionDexAdbPath = ""
-                        self.sessionDexSerial = ""
-                    }
                     self.finalizeAbortedLaunchIfNeeded(generation: myGeneration, adbPath: adbPath, serial: preflight.serial)
                     return
                 }
@@ -826,18 +742,6 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             activeLaunchTask = nil
         }
         guard !launchInFlight, !isCasting else { return }
-        if sessionDidMutateDexFlag,
-           let restoreSerial = serial ?? (sessionDexSerial.isEmpty ? nil : sessionDexSerial),
-           let restoreAdb = adbPath ?? (sessionDexAdbPath.isEmpty ? nil : sessionDexAdbPath) {
-            let target = sessionOriginalDexFlag ?? "0"
-            Task.detached(priority: .utility) {
-                ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: restoreAdb, serial: restoreSerial, value: target)
-            }
-        }
-        sessionOriginalDexFlag = nil
-        sessionDidMutateDexFlag = false
-        sessionDexAdbPath = ""
-        sessionDexSerial = ""
         if isolationEngagedForCast {
             applyIsolation(active: false, dexMode: false, isWireless: false)
         }
@@ -850,22 +754,6 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         activeLaunchTask = nil
         launchTask?.cancel()
         if !isCasting {
-            if sessionDidMutateDexFlag && !sessionDexSerial.isEmpty && !sessionDexAdbPath.isEmpty {
-                let adbSnap = sessionDexAdbPath
-                let serialSnap = sessionDexSerial
-                let target = sessionOriginalDexFlag ?? "0"
-                if synchronousTeardown {
-                    ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: adbSnap, serial: serialSnap, value: target)
-                } else {
-                    Task.detached(priority: .utility) {
-                        ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: adbSnap, serial: serialSnap, value: target)
-                    }
-                }
-            }
-            sessionOriginalDexFlag = nil
-            sessionDidMutateDexFlag = false
-            sessionDexAdbPath = ""
-            sessionDexSerial = ""
             if isolationEngagedForCast {
                 AwdlGuard.shared.restoreIfSuppressed(synchronous: synchronousTeardown)
                 applyIsolation(active: false, dexMode: false, isWireless: false)
@@ -1145,25 +1033,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
             // 1. Restore awdl0 immediately if suppressed
             AwdlGuard.shared.restoreIfSuppressed(synchronous: synchronous)
 
-            // 2. Restore prior Samsung DeX global desktop-mode flag cleanly
-            let restoreSerial = serialSnap.isEmpty ? sessionDexSerial : serialSnap
-            let restoreAdb = adbSnap.isEmpty ? sessionDexAdbPath : adbSnap
-            if (wasDex || sessionDidMutateDexFlag) && !restoreSerial.isEmpty && !restoreAdb.isEmpty {
-                let restoreValue = sessionOriginalDexFlag ?? "0"
-                if synchronous {
-                    ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: restoreAdb, serial: restoreSerial, value: restoreValue)
-                } else {
-                    Task.detached(priority: .utility) {
-                        ScrcpyEnvironment.restoreDexGlobalFlag(adbPath: restoreAdb, serial: restoreSerial, value: restoreValue)
-                    }
-                }
-            }
-            sessionOriginalDexFlag = nil
-            sessionDidMutateDexFlag = false
-            sessionDexAdbPath = ""
-            sessionDexSerial = ""
-
-            // 3. Release all Mac + Android cast isolation hooks
+            // 2. Release all Mac + Android cast isolation hooks
             applyIsolation(active: false, dexMode: false, isWireless: false)
         }
 
