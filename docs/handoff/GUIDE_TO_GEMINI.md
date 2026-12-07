@@ -2536,3 +2536,67 @@ One thing from R2 to fix now, though, because it will bite R3: **`CAST_STATE.dis
 4. Only then: the edge band, as its own commit series.
 
 Report the pacer result before starting R3 — if the pacer is clean, the hotspot tier goes from "documented limit" back to "shippable", and that changes what we tell users on the amber chip.
+# PHASE 3A-R — reading the pacer sample, the keep/drop rule, and the `display_id` fix
+
+## 0. The most important line in your message is the empty one
+
+> *User's 2-min Mirror/DeX result: (fill in: smooth / still stalled)*
+
+That is the only field that decides the question, and it is blank. **I cannot tell you to keep or drop the pacer without it**, and I am not going to guess from byte counters — the counters say the link was alive, not that the picture was. Send that one word and you get an immediate answer; the rule is already written in §2 below so you can apply it yourself the moment you have it.
+
+## 1. What the sample actually says (and one number that worries me)
+
+| metric | value | reading |
+|---|---|---|
+| RX | 10,718 B / 100 pkt in 5 s | ≈ 2.1 KB/s, 20 pkt/s |
+| TX | 270,253 B / 230 pkt in 5 s | ≈ 54 KB/s, 46 pkt/s |
+| parked? | no, neither side | link was **not** suspended at sample time |
+
+Two honest caveats:
+
+- **Sampled on the phone**, so TX is the video+audio uplink and RX is mostly Mac ACKs. 54 KB/s ≈ 430 kbps for the mirror. That is *low* but not impossible for a static-ish screen; scrcpy only sends frames when content changes, so a still screen legitimately produces almost no RX on the Mac side.
+- **The pacer alone accounts for 30 pkt/s.** You measured 46 pkt/s of TX. That leaves ≈16 pkt/s for actual video — i.e. the encoder is emitting roughly 3–5 frames per second. **If that sample was taken while you were scrolling or dragging, the mirror was already dribbling at 3–5 fps and that is the stall, visible in the counters.** If the screen was still, the number means nothing.
+
+So: re-sample once **while actively moving something on the phone** (scroll My Files, drag a finger), and read the fps off the mirror window's own readout at the same moment. Those two numbers together distinguish "link healthy, encoder starved" from "link parked". Without that, this sample only proves the interface wasn't suspended.
+
+One genuinely useful negative result: **the pacer did keep the link from parking**, which is the whole hypothesis from `acb28eb`. Neither counter went to zero with 30 Hz traffic. If the picture was still bad, the pacer is not the fix and the problem is upstream of the radio.
+
+## 2. The keep/drop rule (apply it yourself)
+
+- **Smooth for 2 minutes** → **keep the pacer for now, but do not change the code default.** It stays `false` in `FeatureFlags`, you keep `defaults write … -bool true` locally. Promote it to the default only after **two** more clean 2-minute hotspot runs *and* one 5 GHz run confirming no regression (`BUDGET 191–192`, fps 59–60 unchanged). Promoting on one run is how a flag becomes folklore.
+- **Still stalled** → **drop the pacer as a fix, move straight to R3–R6**, and ship the hotspot tier as a documented limit with the amber chip. Not another matrix. We have now tested: no-audio, zero capture threads, `--video-buffer=0/50`, camera, and a 30 Hz keep-alive. If none of them clean it, the remaining variable is the hotspot radio itself and no amount of app code will change it.
+- **Mixed (better but still micro-stalls)** → keep it on locally, do **not** promote, move to R3–R6. It is still a net positive for the link and costs 7.8 KB/s.
+
+Either way: **R3–R6 are not blocked by the pacer.** The pacer question and the drag work are independent; do not serialise them.
+
+## 3. The `display_id` fix — exact, and it is a blocker for R3
+
+`CAST_STATE.display_id = -1` at DeX start means `DragTargetPolicy.allowedOverlayDisplays` gets `-1` and falls back to default-only, so **DeX drag cannot work at all**. Fix it with no new `adb` round-trip:
+
+**3.1 One resolver, one query, one source of truth.** The `sed` already exists inline at `ScreenMirrorWindow.swift:845` inside `sendAndroidKeyEvent`. Lift it verbatim into:
+
+```swift
+// ScrcpyEnvironment
+static func resolveDeXDisplayId(adbPath: String, serial: String, timeoutSeconds: Double = 2.5) -> String?
+```
+
+Return the trimmed string or `nil`. Then have `sendAndroidKeyEvent` **call the helper** instead of keeping its own copy — do not leave two sed strings in the tree, that is how they drift.
+
+**3.2 When to resolve.** Not inside the preflight probe at `:237`: that runs *before* DeX desktop-mode staging, so the virtual display may not exist yet and you would cache a stale or absent id. Resolve:
+
+1. **after** DeX staging completes and `activeDexMode` becomes true, once;
+2. **before the first `CAST_STATE`** is sent, if still `nil`;
+3. **retry only while `nil`** (one attempt per cast start, plus one retry 3 s later) — `dumpsys window displays` is not free, and polling it is exactly the kind of background chatter that starts parking radios.
+
+**3.3 Invalidate on lifecycle events.** `cachedDexDisplayId` is already set to `nil` at `:1273` and `:1301` — keep those. Also invalidate on **DeX exit / cast stop**, since a re-started DeX gets a new display id and a stale one silently points `-d` and the overlay at the wrong screen.
+
+**3.4 Send it, and log it.** `CAST_STATE` carries `display_id` as an int; `-1` only when resolution genuinely failed (after both attempts). Log once per cast start:
+`deX display_id=2 source=resolved` or `display_id=-1 source=unresolved` — the second line is the one that tells you drag-from-DeX will refuse.
+
+**3.5 Do not** try to derive the id from `dumpsys display` (different format, and the `mDisplayId=` sed already works), and **do not** add a `settings get` or a periodic poll.
+
+## 4. Consequence for R3
+
+With `display_id` resolved, R3's gate gains one line: on the **first** DeX drag of a cast session, the log must show a non-`-1` `display_id` and `countSource` from that drag. If it still shows `-1`, the resolver is querying too early — not an R3 bug, and do not work around it inside R3.
+
+Everything else in `dca5db8` §4 and §5 stands. Order: `display_id` fix → R3 → R4 → R5 → R6, gates per commit.
