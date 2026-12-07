@@ -90,6 +90,13 @@ run_offline() {
   MAC_WARN="$(grep -c 'warning:' "$MAC_LOG" 2>/dev/null || true)"
   [ -z "$MAC_WARN" ] && MAC_WARN=0
 
+  # 3b. Cast mapping test suite + BUDGET < 208 guard
+  local CAST_TEST_LOG CAST_TEST_EC BUDGET_FAIL
+  CAST_TEST_LOG="$(mktemp)"
+  "$REPO_ROOT/tools/run_cast_mapping_tests.command" >"$CAST_TEST_LOG" 2>&1
+  CAST_TEST_EC=$?
+  BUDGET_FAIL="$(awk '/^BUDGET /{ if ($NF >= 208) print $0 }' "$CAST_TEST_LOG")"
+
   # 4. Static Security & Battery Burn-Down Metrics (Python 3 stdlib)
   local STATIC_METRICS
   STATIC_METRICS="$(python3 - "$REPO_ROOT" << 'PYEOF'
@@ -189,6 +196,12 @@ PYEOF
     echo "- **Android \`assembleDebug\`:** exit=\`$AND_EC\` (${AND_DUR}s)"
     echo "- **macOS Swift 6 Release:** exit=\`$MAC_EC\` (${MAC_DUR}s, warnings=\`$MAC_WARN\`)"
     echo "- **macOS \`codesign --verify --deep --strict\`:** exit=\`$SIGN_EC\`"
+    echo "- **Cast Mapping Tests (\`run_cast_mapping_tests.command\`):** exit=\`$CAST_TEST_EC\`"
+    echo ""
+    echo "## Cast Server Cmdline Budgets"
+    echo '```'
+    grep '^BUDGET ' "$CAST_TEST_LOG" || echo "NO_BUDGET_LINES"
+    echo '```'
     echo ""
     echo "## Git Status"
     echo '```'
@@ -213,8 +226,16 @@ PYEOF
     fi
   } > "$OUT"
 
-  rm -f "$AND_LOG" "$MAC_LOG"
+  rm -f "$AND_LOG" "$MAC_LOG" "$CAST_TEST_LOG"
   cat "$OUT"
+  if [ "$AND_EC" -ne 0 ] || [ "$MAC_EC" -ne 0 ] || [ "$SIGN_EC" -ne 0 ] || [ "$CAST_TEST_EC" -ne 0 ] || [ -n "$BUDGET_FAIL" ]; then
+    return 1
+  fi
+  local KILL_CNT
+  KILL_CNT="$(grep -c 'kill-server' "$OUT" 2>/dev/null || true)"
+  if echo "$STATIC_METRICS" | grep -q 'adb kill-server in macos/.*: `[1-9]'; then
+    return 1
+  fi
 }
 
 run_live() {
