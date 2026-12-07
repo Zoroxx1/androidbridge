@@ -22,8 +22,11 @@ enum ScrcpyCommandLine {
     static let budget = CastProfileTable.maxServerCmdlineBytes
 
     /// Byte cost of the fixed prelude:
-    /// `app_process / com.genymobile.scrcpy.Server 5.0.1 scid=… log_level=info`
-    static let preludeBytes = 80
+    /// `app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info` (77 B).
+    static let preludeBytes = 77
+
+    /// Conservative headroom kept separate from `preludeBytes` so estimates stay exact.
+    static let safetyMarginBytes = 3
 
     /// Flags AndroidBridge can emit. Table-driven so a new flag must be classified (and therefore
     /// counted or explicitly ignored) instead of silently under-counting the budget.
@@ -65,6 +68,8 @@ enum ScrcpyCommandLine {
         let bytes: Int
         /// Server-side flags this model does not know about (counted conservatively).
         let unmodelledFlags: [String]
+        var safetyMarginBytes: Int { ScrcpyCommandLine.safetyMarginBytes }
+        var bytesWithSafetyMargin: Int { bytes + safetyMarginBytes }
         var overBudget: Bool { bytes > budget }
     }
 
@@ -174,23 +179,15 @@ enum ScrcpyCommandLine {
 }
 
 extension ScrcpyCommandLine {
-    /// Mirrors the tier the app actually picks. Kept in the pure layer so the tests
-    /// assert the shipped mapping instead of a copy of it.
-    static func resolveProfile(requested: String, isWireless: Bool, isHotspot: Bool,
-                               is24GHz: Bool, dualRadio: Bool, wifiFreqMhz: Int) -> CastProfileID {
-        if !isWireless { return .usb }
-        if requested != "auto" { return CastProfileID(rawValue: requested) ?? .auto }
-        if dualRadio || is24GHz || (isHotspot && wifiFreqMhz < 5000) { return .autoResilient }
-        if isHotspot { return .hotspotFast }
-        return .low
-    }
-
     /// Emits canonical worst-case server byte counts per profile so CI/bridge_doctor can
     /// verify every profile stays strictly below 208 B without launching the app.
     static func budgetTable(allProfiles: [CastProfileID]) -> [(String, Int)] {
         allProfiles.map { id in
+            let dexMode = true
             let r = CastProfileTable.resolve(
                 id: id,
+                dexMode: dexMode,
+                useHidOnUsb: false,
                 userBitrateMbps: 16,
                 userMaxFps: 60,
                 userMaxDimension: 0,

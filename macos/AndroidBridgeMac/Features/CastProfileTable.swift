@@ -29,8 +29,10 @@ enum CastProfileID: String, CaseIterable, Sendable {
 
 struct CastProfileSpec: Sendable {
     let id: CastProfileID
-    /// `nil` = keep the user's bitrate exactly.
+    /// `nil` = keep the user's bitrate unless a floor raises it.
     let bitrateCapMbps: Int?
+    /// `nil` = never raise bitrate; set only where shipped behaviour enforces a floor (USB DeX).
+    let bitrateFloorMbps: Int?
     /// `nil` = keep the user's Mirror max dimension (0 = native).
     let mirrorDimensionCap: Int?
     let videoBufferMs: Int
@@ -50,16 +52,18 @@ enum CastProfileTable {
         CastProfileSpec(
             id: .auto,
             bitrateCapMbps: nil,
+            bitrateFloorMbps: nil,
             mirrorDimensionCap: nil,
             videoBufferMs: 0,
             audioBufferMs: 0,
             audioOutputBufferMs: 10,
             pickerTitle: "Auto (adapts to USB / 5 GHz / hotspot)",
-            summary: "Auto uses your bitrate and native resolution on USB and clean 5 GHz Wi-Fi, caps at 6 Mbps / 1920 px on a 5 GHz hotspot, and drops to 4 Mbps / 1600 px on 2.4 GHz or dual-radio links."
+            summary: "Auto uses your bitrate and native resolution on USB and clean 5 GHz Wi-Fi, caps at 4 Mbps / 1600 px on a 5 GHz hotspot, and drops to 4 Mbps / 1280 px on 2.4 GHz or dual-radio links."
         ),
         CastProfileSpec(
             id: .low,
             bitrateCapMbps: nil,
+            bitrateFloorMbps: nil,
             mirrorDimensionCap: nil,
             videoBufferMs: 0,
             audioBufferMs: 0,
@@ -70,26 +74,29 @@ enum CastProfileTable {
         CastProfileSpec(
             id: .balanced,
             bitrateCapMbps: 6,
+            bitrateFloorMbps: nil,
             mirrorDimensionCap: 1920,
             videoBufferMs: 0,
-            audioBufferMs: 50,
-            audioOutputBufferMs: 10,
+            audioBufferMs: 35,
+            audioOutputBufferMs: 15,
             pickerTitle: "5 GHz Wi-Fi Balanced (up to 6 Mbps, 1920 px cap, 0 ms video buffer)",
-            summary: "5 GHz Balanced caps bitrate at 6 Mbps and Mirror width at 1920 px, with a 50 ms audio buffer. It never raises your settings and never changes frame rate or DeX resolution."
+            summary: "5 GHz Balanced caps bitrate at 6 Mbps and Mirror width at 1920 px, with a 35 ms audio buffer. It never raises your settings and never changes frame rate or DeX resolution."
         ),
         CastProfileSpec(
             id: .hotspot,
             bitrateCapMbps: 4,
+            bitrateFloorMbps: nil,
             mirrorDimensionCap: 1600,
             videoBufferMs: 0,
             audioBufferMs: 50,
-            audioOutputBufferMs: 10,
+            audioOutputBufferMs: 15,
             pickerTitle: "Hotspot / 2.4 GHz Resilient (up to 4 Mbps, 1600 px cap, 0 ms video buffer)",
             summary: "Hotspot / 2.4 GHz Resilient caps bitrate at 4 Mbps and Mirror width at 1600 px, with a 50 ms audio buffer. Lower load without the 150 ms video delay that caused stalls."
         ),
         CastProfileSpec(
             id: .usb,
             bitrateCapMbps: nil,
+            bitrateFloorMbps: nil,
             mirrorDimensionCap: nil,
             videoBufferMs: 0,
             audioBufferMs: 0,
@@ -99,23 +106,25 @@ enum CastProfileTable {
         ),
         CastProfileSpec(
             id: .hotspotFast,
-            bitrateCapMbps: 6,
-            mirrorDimensionCap: 1920,
+            bitrateCapMbps: 4,
+            bitrateFloorMbps: nil,
+            mirrorDimensionCap: 1600,
             videoBufferMs: 0,
-            audioBufferMs: 50,
-            audioOutputBufferMs: 10,
+            audioBufferMs: 35,
+            audioOutputBufferMs: 15,
             pickerTitle: "5 GHz hotspot",
-            summary: "5 GHz hotspot: up to 6 Mbps, Mirror capped at 1920 px."
+            summary: "5 GHz hotspot: up to 4 Mbps, Mirror capped at 1600 px."
         ),
         CastProfileSpec(
             id: .autoResilient,
             bitrateCapMbps: 4,
-            mirrorDimensionCap: 1600,
+            bitrateFloorMbps: nil,
+            mirrorDimensionCap: 1280,
             videoBufferMs: 0,
             audioBufferMs: 50,
-            audioOutputBufferMs: 10,
+            audioOutputBufferMs: 15,
             pickerTitle: "2.4 GHz / dual-radio",
-            summary: "2.4 GHz or dual-radio: up to 4 Mbps, Mirror capped at 1600 px."
+            summary: "2.4 GHz or dual-radio: up to 4 Mbps, Mirror capped at 1280 px."
         ),
     ]
 
@@ -131,9 +140,12 @@ enum CastProfileTable {
     static func resolve(
         profile: String,
         transportIsWireless: Bool,
+        transport24GHz: Bool = false,
         dualRadioWarning: Bool,
         wifiFreqMhz: Int,
         mobileHotspot: Bool,
+        dexMode: Bool = false,
+        useHidOnUsb: Bool = false,
         userBitrateMbps: Int,
         userMaxFps: Int,
         userMaxDimension: Int,
@@ -144,7 +156,10 @@ enum CastProfileTable {
         if !transportIsWireless {
             id = .usb
         } else if profile == CastProfileID.auto.rawValue {
-            if dualRadioWarning || (mobileHotspot && wifiFreqMhz > 0 && wifiFreqMhz < 5000) || (wifiFreqMhz > 0 && wifiFreqMhz < 5000) {
+            if dualRadioWarning
+                || transport24GHz
+                || (mobileHotspot && wifiFreqMhz < 5000)
+                || (wifiFreqMhz > 0 && wifiFreqMhz < 5000) {
                 id = .autoResilient
             } else if mobileHotspot {
                 id = .hotspotFast
@@ -155,6 +170,8 @@ enum CastProfileTable {
             id = CastProfileID(rawValue: profile) ?? .auto
         }
         return resolve(id: id,
+                       dexMode: dexMode,
+                       useHidOnUsb: useHidOnUsb,
                        userBitrateMbps: userBitrateMbps,
                        userMaxFps: userMaxFps,
                        userMaxDimension: userMaxDimension,
@@ -164,6 +181,8 @@ enum CastProfileTable {
 
     static func resolve(
         id: CastProfileID,
+        dexMode: Bool = false,
+        useHidOnUsb: Bool = false,
         userBitrateMbps: Int,
         userMaxFps: Int,
         userMaxDimension: Int,
@@ -172,9 +191,19 @@ enum CastProfileTable {
     ) -> ResolvedCastProfile {
         let spec = spec(id)
         let safeUserBitrate = max(userBitrateMbps, 1)
-        let bitrate = spec.bitrateCapMbps.map { min(safeUserBitrate, $0) } ?? safeUserBitrate
+        // USB DeX in b5dea94 violates "presets only lower load" (8M when HID is enabled, max(user, 12) otherwise).
+        let effectiveFloor: Int? = (id == .usb && dexMode) ? (useHidOnUsb ? 8 : 12) : spec.bitrateFloorMbps
+        let effectiveCap: Int? = (id == .usb && dexMode && useHidOnUsb) ? 8 : spec.bitrateCapMbps
+        var bitrate = effectiveCap.map { min(safeUserBitrate, $0) } ?? safeUserBitrate
+        if let floor = effectiveFloor {
+            bitrate = max(bitrate, floor)
+        }
+        let sanitizedFps = min(max(userMaxFps, 0), 240)
+        let maxFps = (id == .usb && dexMode && sanitizedFps == 0) ? 60 : sanitizedFps
         let dimension: Int
-        if let cap = spec.mirrorDimensionCap {
+        if dexMode {
+            dimension = 0
+        } else if let cap = spec.mirrorDimensionCap {
             dimension = userMaxDimension > 0 ? min(userMaxDimension, cap) : cap
         } else {
             dimension = max(userMaxDimension, 0)
@@ -182,7 +211,7 @@ enum CastProfileTable {
         return ResolvedCastProfile(
             id: id,
             bitrateMbps: bitrate,
-            maxFps: min(max(userMaxFps, 0), 240),
+            maxFps: maxFps,
             maxSize: dimension,
             dexResolution: dexResolution,
             dexDpi: dexDpi,

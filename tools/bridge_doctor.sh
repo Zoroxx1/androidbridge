@@ -91,11 +91,12 @@ run_offline() {
   [ -z "$MAC_WARN" ] && MAC_WARN=0
 
   # 3b. Cast mapping test suite + BUDGET < 208 guard
-  local CAST_TEST_LOG CAST_TEST_EC BUDGET_FAIL
+  local CAST_TEST_LOG CAST_TEST_EC BUDGET_FAIL OVERFLOW_LINE
   CAST_TEST_LOG="$(mktemp)"
   "$REPO_ROOT/tools/run_cast_mapping_tests.command" >"$CAST_TEST_LOG" 2>&1
   CAST_TEST_EC=$?
   BUDGET_FAIL="$(awk '/^BUDGET /{ if ($NF >= 208) print $0 }' "$CAST_TEST_LOG")"
+  OVERFLOW_LINE="$(grep '^OVERFLOW_FALLBACK_COUNT = ' "$CAST_TEST_LOG" || true)"
 
   # 4. Static Security & Battery Burn-Down Metrics (Python 3 stdlib)
   local STATIC_METRICS
@@ -158,7 +159,7 @@ debt_vtdec = scan([r'VTDecompressionSessionDecodeFrame'], ['macos'])
 check_awdl_p2p = scan([r'includePeerToPeer\s*=\s*true'], ['macos'])
 check_kill_server = scan([r'kill-server'], ['macos'])
 check_hud_legacy = scan([r'CastControlsHUD|CGWindowListCopyWindowInfo'], ['macos/AndroidBridgeMac/Features/ScreenMirrorWindow.swift'])
-check_cmdline_guard = scan([r'estimateServerCmdlineBytes'], ['macos'])
+check_cmdline_guard = scan([r'ScrcpyCommandLine\.enforce'], ['macos'])
 check_audio_96k = scan([r'--audio-bit-rate=96K'], ['macos'])
 
 def fmt(name, arr):
@@ -228,7 +229,7 @@ PYEOF
 
   rm -f "$AND_LOG" "$MAC_LOG" "$CAST_TEST_LOG"
   cat "$OUT"
-  if [ "$AND_EC" -ne 0 ] || [ "$MAC_EC" -ne 0 ] || [ "$SIGN_EC" -ne 0 ] || [ "$CAST_TEST_EC" -ne 0 ] || [ -n "$BUDGET_FAIL" ]; then
+  if [ "$AND_EC" -ne 0 ] || [ "$MAC_EC" -ne 0 ] || [ "$SIGN_EC" -ne 0 ] || [ "$CAST_TEST_EC" -ne 0 ] || [ -n "$BUDGET_FAIL" ] || [ "$OVERFLOW_LINE" != "OVERFLOW_FALLBACK_COUNT = 0" ]; then
     return 1
   fi
   local KILL_CNT

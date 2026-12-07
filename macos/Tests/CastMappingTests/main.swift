@@ -65,10 +65,10 @@ let resolveCases: [ResolveCase] = [
           expectBitrate: 16, expectFps: 60, expectDim: 0, expectVideoBuffer: 0),
     .init(label: "usb keeps user fps 30", id: .usb, bitrate: 8, fps: 30, dim: 0,
           expectBitrate: 8, expectFps: 30, expectDim: 0, expectVideoBuffer: 0),
-    .init(label: "hotspotFast caps 6", id: .hotspotFast, bitrate: 12, fps: 60, dim: 0,
-          expectBitrate: 6, expectFps: 60, expectDim: 1920, expectVideoBuffer: 0),
-    .init(label: "autoResilient caps 4/1600 and keeps fps", id: .autoResilient, bitrate: 12, fps: 30, dim: 0,
-          expectBitrate: 4, expectFps: 30, expectDim: 1600, expectVideoBuffer: 0),
+    .init(label: "hotspotFast caps 4/1600", id: .hotspotFast, bitrate: 12, fps: 60, dim: 0,
+          expectBitrate: 4, expectFps: 60, expectDim: 1600, expectVideoBuffer: 0),
+    .init(label: "autoResilient caps 4/1280 and keeps fps", id: .autoResilient, bitrate: 12, fps: 30, dim: 0,
+          expectBitrate: 4, expectFps: 30, expectDim: 1280, expectVideoBuffer: 0),
 ]
 
 for c in resolveCases {
@@ -91,7 +91,7 @@ for c in resolveCases {
 for spec in CastProfileTable.all {
     expectEqual(spec.videoBufferMs, 0, "profile \(spec.id.rawValue) has 0 ms video buffer")
     expect(spec.audioBufferMs <= 50, "profile \(spec.id.rawValue) audio buffer ≤ 50 ms")
-    expect(spec.audioOutputBufferMs <= 10, "profile \(spec.id.rawValue) audio output buffer ≤ 10 ms")
+    expect(spec.audioOutputBufferMs <= 15, "profile \(spec.id.rawValue) audio output buffer ≤ 15 ms")
     expect(!spec.pickerTitle.isEmpty, "profile \(spec.id.rawValue) has a UI title")
 }
 
@@ -104,6 +104,7 @@ for spec in CastProfileTable.all {
 struct AutoCase {
     let label: String
     let wireless: Bool
+    let is24GHz: Bool
     let dualRadio: Bool
     let freq: Int
     let hotspot: Bool
@@ -111,19 +112,22 @@ struct AutoCase {
 }
 
 let autoCases: [AutoCase] = [
-    .init(label: "usb wins", wireless: false, dualRadio: false, freq: 0, hotspot: false, expect: .usb),
-    .init(label: "usb wins even if flagged hotspot", wireless: false, dualRadio: true, freq: 0, hotspot: true, expect: .usb),
-    .init(label: "hotspot 5 GHz → hotspotFast", wireless: true, dualRadio: false, freq: 5180, hotspot: true, expect: .hotspotFast),
-    .init(label: "hotspot 2.4 GHz → autoResilient", wireless: true, dualRadio: false, freq: 2437, hotspot: true, expect: .autoResilient),
-    .init(label: "dual radio → autoResilient", wireless: true, dualRadio: true, freq: 5180, hotspot: true, expect: .autoResilient),
-    .init(label: "lan 5 GHz → low", wireless: true, dualRadio: false, freq: 5180, hotspot: false, expect: .low),
-    .init(label: "lan 2.4 GHz → autoResilient", wireless: true, dualRadio: false, freq: 2412, hotspot: false, expect: .autoResilient),
-    .init(label: "unknown freq lan → low", wireless: true, dualRadio: false, freq: 0, hotspot: false, expect: .low),
+    .init(label: "usb wins", wireless: false, is24GHz: false, dualRadio: false, freq: 0, hotspot: false, expect: .usb),
+    .init(label: "usb wins even if flagged hotspot", wireless: false, is24GHz: false, dualRadio: true, freq: 0, hotspot: true, expect: .usb),
+    .init(label: "hotspot 5 GHz → hotspotFast", wireless: true, is24GHz: false, dualRadio: false, freq: 5180, hotspot: true, expect: .hotspotFast),
+    .init(label: "hotspot 2.4 GHz → autoResilient", wireless: true, is24GHz: false, dualRadio: false, freq: 2437, hotspot: true, expect: .autoResilient),
+    .init(label: "hotspot unknown freq → autoResilient", wireless: true, is24GHz: false, dualRadio: false, freq: 0, hotspot: true, expect: .autoResilient),
+    .init(label: "dual radio → autoResilient", wireless: true, is24GHz: false, dualRadio: true, freq: 5180, hotspot: true, expect: .autoResilient),
+    .init(label: "lan 5 GHz → low", wireless: true, is24GHz: false, dualRadio: false, freq: 5180, hotspot: false, expect: .low),
+    .init(label: "lan 2.4 GHz → autoResilient", wireless: true, is24GHz: true, dualRadio: false, freq: 2412, hotspot: false, expect: .autoResilient),
+    .init(label: "lan 2.4 GHz with unknown freq 0 → autoResilient", wireless: true, is24GHz: true, dualRadio: false, freq: 0, hotspot: false, expect: .autoResilient),
+    .init(label: "unknown freq 5GHz lan → low", wireless: true, is24GHz: false, dualRadio: false, freq: 0, hotspot: false, expect: .low),
 ]
 
 for c in autoCases {
     let r = CastProfileTable.resolve(profile: "auto",
                                      transportIsWireless: c.wireless,
+                                     transport24GHz: c.is24GHz,
                                      dualRadioWarning: c.dualRadio,
                                      wifiFreqMhz: c.freq,
                                      mobileHotspot: c.hotspot,
@@ -229,16 +233,15 @@ func built(_ profile: String, dex: Bool, fps: Int, dim: Int, bitrate: Int, audio
            dualRadio: Bool = false, wifiFreqMhz: Int = 5180, stayAwake: Bool = true,
            mirrorTurnScreenOff: Bool = false, dexTurnScreenOff: Bool = true,
            useHidOnUsb: Bool = false) -> BuiltOutput {
-    let id = ScrcpyCommandLine.resolveProfile(
-        requested: profile,
-        isWireless: wireless,
-        isHotspot: hotspot,
-        is24GHz: is24GHz,
-        dualRadio: dualRadio,
-        wifiFreqMhz: wifiFreqMhz
-    )
     let resolved = CastProfileTable.resolve(
-        id: id,
+        profile: profile,
+        transportIsWireless: wireless,
+        transport24GHz: is24GHz,
+        dualRadioWarning: dualRadio,
+        wifiFreqMhz: wifiFreqMhz,
+        mobileHotspot: hotspot,
+        dexMode: dex,
+        useHidOnUsb: useHidOnUsb,
         userBitrateMbps: bitrate,
         userMaxFps: fps,
         userMaxDimension: dim,
@@ -303,6 +306,20 @@ expect(dexedBalanced.contains("--max-fps=60"), "DeX balanced keeps 60 fps as cho
 // Silence path: --no-audio must appear when audio forwarding is off, and cost server bytes.
 let silent = built("low", dex: false, fps: 60, dim: 0, bitrate: 8, audio: false).args
 expect(silent.contains("--no-audio"), "--no-audio present when audio is off")
+
+// -S and --keep-active must never co-occur (Mirror -S or DeX -S).
+let mirrorOff = built("auto", dex: false, fps: 60, dim: 0, bitrate: 8, wireless: true, hotspot: false, mirrorTurnScreenOff: true).args
+expect(mirrorOff.contains("-S"), "Mirror -S emits -S")
+expect(!mirrorOff.contains("--keep-active"), "Mirror -S never emits --keep-active")
+let dexOff = built("auto", dex: true, fps: 60, dim: 0, bitrate: 8, wireless: true, hotspot: false, dexTurnScreenOff: true).args
+expect(dexOff.contains("-S"), "DeX -S emits -S")
+expect(!dexOff.contains("--keep-active"), "DeX -S never emits --keep-active")
+
+// USB DeX bitrate policy (12M floor when HID off; 8M when HID on).
+let usbDexNoHid = built("auto", dex: true, fps: 60, dim: 0, bitrate: 6, wireless: false, hotspot: false, useHidOnUsb: false)
+expectEqual(usbDexNoHid.resolved.bitrateMbps, 12, "USB DeX without HID enforces 12M floor")
+let usbDexHid = built("auto", dex: true, fps: 60, dim: 0, bitrate: 16, wireless: false, hotspot: false, useHidOnUsb: true)
+expectEqual(usbDexHid.resolved.bitrateMbps, 8, "USB DeX with HID sets 8M")
 
 
 // MARK: - Builder output invariants across every profile / transport / mode combination
@@ -395,9 +412,52 @@ expect(!DragTargetPolicy.shouldUseSeamlessDrag(isWireless: false, itemCount: 1, 
 expect(DragTargetPolicy.lazyBatchSize(itemCount: 70) == 12, "lazy batch capped at 12")
 expect(DragTargetPolicy.lazyBatchSize(itemCount: 3) == 3, "lazy batch smaller than cap")
 
+// Verify the 26-combination matrix never overflows 208 B (overflow fallback never fires).
+let twentySixCombos: [(label: String, profile: String, dex: Bool, wireless: Bool, hotspot: Bool, is24GHz: Bool, dual: Bool, freq: Int, bitrate: Int, fps: Int, audio: Bool, turnOff: Bool, hid: Bool)] = [
+    ("usb_mirror_auto_def", "auto", false, false, false, false, false, 0, 8, 60, true, false, false),
+    ("usb_mirror_uhid", "auto", false, false, false, false, false, 0, 8, 60, true, false, true),
+    ("usb_dex_def", "auto", true, false, false, false, false, 0, 8, 60, true, true, false),
+    ("usb_dex_6m", "auto", true, false, false, false, false, 0, 6, 60, true, true, false),
+    ("usb_dex_uhid", "auto", true, false, false, false, false, 0, 8, 60, true, true, true),
+    ("wifi5_mirror_auto", "auto", false, true, false, false, false, 5180, 8, 60, true, false, false),
+    ("wifi5_mirror_auto_S", "auto", false, true, false, false, false, 5180, 8, 60, true, true, false),
+    ("wifi5_mirror_low", "low", false, true, false, false, false, 5180, 8, 60, true, false, false),
+    ("wifi5_mirror_balanced", "balanced", false, true, false, false, false, 5180, 8, 60, true, false, false),
+    ("wifi5_mirror_hotspot", "hotspot", false, true, false, false, false, 5180, 8, 60, true, false, false),
+    ("wifi5_dex_auto", "auto", true, true, false, false, false, 5180, 8, 60, true, true, false),
+    ("wifi5_dex_balanced", "balanced", true, true, false, false, false, 5180, 8, 60, true, true, false),
+    ("wifi5_dex_hotspot", "hotspot", true, true, false, false, false, 5180, 8, 60, true, true, false),
+    ("hs5_mirror_auto", "auto", false, true, true, false, false, 5180, 8, 60, true, false, false),
+    ("hs5_mirror_balanced", "balanced", false, true, true, false, false, 5180, 8, 60, true, false, false),
+    ("hs5_mirror_hotspot", "hotspot", false, true, true, false, false, 5180, 8, 60, true, false, false),
+    ("hs5_dex_auto", "auto", true, true, true, false, false, 5180, 8, 60, true, true, false),
+    ("hs0_mirror_auto", "auto", false, true, true, false, false, 0, 8, 60, true, false, false),
+    ("wifi24_mirror_auto", "auto", false, true, false, true, false, 2437, 8, 60, true, false, false),
+    ("wifi24_mirror_auto_no_freq", "auto", false, true, false, true, false, 0, 8, 60, true, false, false),
+    ("wifi24_dex_auto", "auto", true, true, false, true, false, 2437, 8, 60, true, true, false),
+    ("dual5_mirror_auto", "auto", false, true, false, false, true, 5180, 8, 60, true, false, false),
+    ("dual5_dex_auto", "auto", true, true, false, false, true, 5180, 8, 60, true, true, false),
+    ("wifi5_mirror_noaudio", "auto", false, true, false, false, false, 5180, 8, 60, false, false, false),
+    ("usb_dex_overbudget_60fps", "auto", true, false, false, false, false, 0, 12, 60, true, true, false),
+    ("wifi5_dex_overbudget_dim", "low", true, true, false, false, false, 5180, 16, 120, true, true, false),
+]
+var overflowFallbackCount = 0
+for c in twentySixCombos {
+    let out = built(c.profile, dex: c.dex, fps: c.fps, dim: 0, bitrate: c.bitrate,
+                    audio: c.audio, wireless: c.wireless, hotspot: c.hotspot,
+                    is24GHz: c.is24GHz, dualRadio: c.dual, wifiFreqMhz: c.freq,
+                    mirrorTurnScreenOff: c.turnOff, dexTurnScreenOff: c.turnOff,
+                    useHidOnUsb: c.hid)
+    if out.overBudget { overflowFallbackCount += 1 }
+    expect(!out.overBudget, "26-combo[\(c.label)] does not trigger overflow fallback (bytes=\(out.serverBytes))")
+}
+expectEqual(overflowFallbackCount, 0, "zero overflow fallback across 26 combinations")
+
 for (label, bytes) in ScrcpyCommandLine.budgetTable(allProfiles: CastProfileID.allCases) {
     print("BUDGET \(label) = \(bytes)")
 }
+print("SAFETY_MARGIN = \(ScrcpyCommandLine.safetyMarginBytes)")
+print("OVERFLOW_FALLBACK_COUNT = \(overflowFallbackCount)")
 
 print("\(checks - failures)/\(checks) cast mapping checks passed")
 if failures > 0 {

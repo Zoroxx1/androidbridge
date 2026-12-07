@@ -444,109 +444,9 @@ enum ScrcpyEnvironment {
         return (String(data: d1, encoding: .utf8) ?? "") + (String(data: d2, encoding: .utf8) ?? "")
     }
 
-    /// Estimates the byte length of the `app_process` server command line that `scrcpy 5.0.1`
-    /// forwards to Android (Samsung Android 16/17 truncates `/proc/self/cmdline` past ~215 B).
-    /// Client-only flags (`--hwdec`, `--video-buffer`, `--audio-buffer`, `--audio-output-buffer`,
-    /// `--window-title`, `--push-target`, `--mouse-bind`, `-S`/`--turn-screen-off`,
-    /// `--mouse=uhid`, `--keyboard=uhid`) cost 0 server bytes.
-    static func estimateServerCmdlineBytes(_ args: [String]) -> Int {
-        // Exact base: `app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info` (77 B)
-        var bytes = "app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info".utf8.count
-        var idx = 0
-        func expandBitrate(_ raw: String) -> String {
-            let upper = raw.uppercased()
-            if upper.hasSuffix("M") {
-                return String(upper.dropLast()) + "000000"
-            }
-            if upper.hasSuffix("K") {
-                return String(upper.dropLast()) + "000"
-            }
-            return raw
-        }
-        while idx < args.count {
-            let a = args[idx]
-            func nextVal() -> String {
-                if idx + 1 < args.count {
-                    idx += 1
-                    return args[idx]
-                }
-                return ""
-            }
-            if a == "-b" || a == "--video-bit-rate" {
-                let v = expandBitrate(nextVal())
-                bytes += " video_bit_rate=\(v)".utf8.count
-            } else if a.hasPrefix("--video-bit-rate=") {
-                let v = expandBitrate(String(a.dropFirst("--video-bit-rate=".count)))
-                bytes += " video_bit_rate=\(v)".utf8.count
-            } else if a == "--max-fps" {
-                let v = nextVal()
-                bytes += " max_fps=\(v)".utf8.count
-            } else if a.hasPrefix("--max-fps=") {
-                let v = String(a.dropFirst("--max-fps=".count))
-                bytes += " max_fps=\(v)".utf8.count
-            } else if a == "-m" || a == "--max-size" {
-                let v = nextVal()
-                bytes += " max_size=\(v)".utf8.count
-            } else if a.hasPrefix("--max-size=") {
-                let v = String(a.dropFirst("--max-size=".count))
-                bytes += " max_size=\(v)".utf8.count
-            } else if a == "--new-display" {
-                bytes += " new_display=".utf8.count
-            } else if a.hasPrefix("--new-display=") {
-                let v = String(a.dropFirst("--new-display=".count))
-                bytes += " new_display=\(v)".utf8.count
-            } else if a == "--no-vd-destroy-content" {
-                bytes += " vd_destroy_content=false".utf8.count
-            } else if a == "--no-vd-system-decorations" {
-                bytes += " vd_system_decorations=false".utf8.count
-            } else if a == "--no-audio" {
-                bytes += " audio=false".utf8.count
-            } else if a == "--audio-bit-rate" {
-                let v = expandBitrate(nextVal())
-                bytes += " audio_bit_rate=\(v)".utf8.count
-            } else if a.hasPrefix("--audio-bit-rate=") {
-                let v = expandBitrate(String(a.dropFirst("--audio-bit-rate=".count)))
-                bytes += " audio_bit_rate=\(v)".utf8.count
-            } else if a.hasPrefix("--audio-codec=") {
-                let v = String(a.dropFirst("--audio-codec=".count))
-                bytes += " audio_codec=\(v)".utf8.count
-            } else if a == "--keep-active" {
-                bytes += " keep_active=true".utf8.count
-            } else if a == "-w" || a == "--stay-awake" {
-                bytes += " stay_awake=true".utf8.count
-            } else if a.hasPrefix("--video-codec=") {
-                let v = String(a.dropFirst("--video-codec=".count))
-                bytes += " video_codec=\(v)".utf8.count
-            } else if a.hasPrefix("--video-codec-options=") {
-                let v = String(a.dropFirst("--video-codec-options=".count))
-                bytes += " video_codec_options=\(v)".utf8.count
-            } else if a == "--display-id" {
-                let v = nextVal()
-                bytes += " display_id=\(v)".utf8.count
-            } else if a.hasPrefix("--display-id=") {
-                let v = String(a.dropFirst("--display-id=".count))
-                bytes += " display_id=\(v)".utf8.count
-            } else if a == "--no-power-on" {
-                bytes += " power_on=false".utf8.count
-            } else if a == "--power-off-on-close" {
-                bytes += " power_off_on_close=true".utf8.count
-            } else if a.hasPrefix("--screen-off-timeout=") {
-                let v = String(a.dropFirst("--screen-off-timeout=".count))
-                bytes += " screen_off_timeout=\(v)".utf8.count
-            } else if a == "--no-downsize-on-error" {
-                bytes += " downsize_on_error=false".utf8.count
-            } else if a == "--no-clipboard-autosync" {
-                bytes += " clipboard_autosync=false".utf8.count
-            } else if a == "--no-control" {
-                bytes += " control=false".utf8.count
-            }
-            idx += 1
-        }
-        return bytes
-    }
-
-    /// Builds the transport-adaptive `scrcpy 5.0.1` argument list and keeps `estimateServerCmdlineBytes < 208`
-    /// without ever dropping `--max-fps` or `--no-vd-destroy-content` or injecting video buffer lag.
+    /// Builds the transport-adaptive `scrcpy 5.0.1` argument list via `CastProfileTable` +
+    /// `ScrcpyCommandLine` without ever dropping `--max-fps`, `--no-vd-destroy-content`, or injecting
+    /// video buffer lag.
     static func buildArguments(
         serial: String,
         dexMode: Bool,
@@ -595,90 +495,32 @@ enum ScrcpyEnvironment {
             args.append("--no-audio")
         }
 
-        // Resolve effective wireless tier
-        let resolvedProfile: String
-        if !transport.isWireless {
-            resolvedProfile = "usb"
-        } else if profile == "auto" {
-            if dualRadioWarning || transport == .wifi24GHz || (transport == .mobileHotspot && wifiFreqMhz < 5000) {
-                resolvedProfile = "auto_resilient"
-            } else if transport == .mobileHotspot {
-                resolvedProfile = "hotspot_fast"
-            } else {
-                resolvedProfile = "low"
-            }
-        } else {
-            resolvedProfile = profile
-        }
-
-        let sanitizedBitrate = max(userBitrateMbps, 1)
-        var bitrateMbps: Int
-        var maxFps: Int
-        var maxSize: Int = 0
-        var audioBufferMs: Int = 0
-        var audioOutputBufferMs: Int = 10
-        let effectiveDexRes = dexResolution
-        let effectiveDexDpi = dexDpi
-
-        switch resolvedProfile {
-        case "usb":
-            bitrateMbps = dexMode ? (useHidOnUsb ? 8 : max(sanitizedBitrate, 12)) : sanitizedBitrate
-            maxFps = dexMode ? (userMaxFps > 0 ? userMaxFps : 60) : userMaxFps
-            maxSize = dexMode ? 0 : userMaxDimension
-            audioBufferMs = 0
-            audioOutputBufferMs = 10
-
-        case "low":
-            // Zero-Buffer Native (0 ms — Full user settings)
-            bitrateMbps = sanitizedBitrate
-            maxFps = userMaxFps
-            maxSize = dexMode ? 0 : userMaxDimension
-            audioBufferMs = 0
-            audioOutputBufferMs = 10
-
-        case "hotspot_fast":
-            // Auto on 5 GHz Mobile Hotspot: cap bitrate/resolution to curb TCP Send-Q backlog & heat
-            bitrateMbps = min(sanitizedBitrate, 4)
-            maxFps = userMaxFps
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
-            audioBufferMs = 35
-            audioOutputBufferMs = 15
-
-        case "balanced":
-            // 5 GHz Wi-Fi Balanced: 0 ms video buffer, <= 35 ms audio, preserve user FPS & DeX res/DPI
-            bitrateMbps = min(sanitizedBitrate, 6)
-            maxFps = userMaxFps
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1920) : 1920)
-            audioBufferMs = 35
-            audioOutputBufferMs = 15
-
-        case "auto_resilient":
-            // Auto on 2.4 GHz or Dual-Radio: 0 ms video buffer, 50 ms audio, <=4 Mbps / <=1280 px
-            bitrateMbps = min(sanitizedBitrate, 4)
-            maxFps = userMaxFps
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1280) : 1280)
-            audioBufferMs = 50
-            audioOutputBufferMs = 15
-
-        default:
-            // "hotspot" — Hotspot / 2.4 GHz Resilient: 0 ms video buffer, 50 ms audio, <=4 Mbps / <=1600 px
-            bitrateMbps = min(sanitizedBitrate, 4)
-            maxFps = userMaxFps
-            maxSize = dexMode ? 0 : (userMaxDimension > 0 ? min(userMaxDimension, 1600) : 1600)
-            audioBufferMs = 50
-            audioOutputBufferMs = 15
-        }
+        let resolved = CastProfileTable.resolve(
+            profile: profile,
+            transportIsWireless: transport.isWireless,
+            transport24GHz: transport == .wifi24GHz,
+            dualRadioWarning: dualRadioWarning,
+            wifiFreqMhz: wifiFreqMhz,
+            mobileHotspot: transport == .mobileHotspot,
+            dexMode: dexMode,
+            useHidOnUsb: useHidOnUsb,
+            userBitrateMbps: userBitrateMbps,
+            userMaxFps: userMaxFps,
+            userMaxDimension: userMaxDimension,
+            dexResolution: dexResolution,
+            dexDpi: dexDpi
+        )
 
         // Video bitrate (omit default 8M to save server cmdline bytes)
-        if bitrateMbps != 8 {
-            args.append(contentsOf: ["-b", "\(bitrateMbps)M"])
+        if resolved.bitrateMbps != 8 {
+            args.append(contentsOf: ["-b", "\(resolved.bitrateMbps)M"])
         }
-        if maxFps > 0 {
-            args.append("--max-fps=\(maxFps)")
+        if resolved.maxFps > 0 {
+            args.append("--max-fps=\(resolved.maxFps)")
         }
 
         if dexMode {
-            args.append("--new-display=\(effectiveDexRes)/\(effectiveDexDpi)")
+            args.append("--new-display=\(resolved.dexResolution)/\(resolved.dexDpi)")
             args.append("--no-vd-destroy-content")
             if dexTurnScreenOff {
                 args.append("-S")
@@ -692,8 +534,8 @@ enum ScrcpyEnvironment {
                 args.append("--mouse-bind=----:++++")
             }
         } else {
-            if maxSize > 0 {
-                args.append(contentsOf: ["-m", "\(maxSize)"])
+            if resolved.maxSize > 0 {
+                args.append(contentsOf: ["-m", "\(resolved.maxSize)"])
             }
             if mirrorTurnScreenOff {
                 args.append("-S")
@@ -708,30 +550,29 @@ enum ScrcpyEnvironment {
 
         // Client-only audio buffers (0 server bytes; video buffer is always 0 ms across all profiles)
         if audioForwarding {
-            if audioBufferMs > 0 {
-                args.append("--audio-buffer=\(audioBufferMs)")
+            if resolved.audioBufferMs > 0 {
+                args.append("--audio-buffer=\(resolved.audioBufferMs)")
             }
-            if audioOutputBufferMs > 0 {
-                args.append("--audio-output-buffer=\(audioOutputBufferMs)")
-            }
-        }
-
-        // Keep server cmdline < 208 B without ever dropping --max-fps or --no-vd-destroy-content
-        var serverBytes = estimateServerCmdlineBytes(args)
-        if serverBytes >= 208 {
-            if let idx = args.firstIndex(of: "--stay-awake") {
-                args.remove(at: idx)
-                serverBytes = estimateServerCmdlineBytes(args)
-            }
-        }
-        if serverBytes >= 208 {
-            if let idx = args.firstIndex(of: "--keep-active") {
-                args.remove(at: idx)
-                serverBytes = estimateServerCmdlineBytes(args)
+            if resolved.audioOutputBufferMs > 0 {
+                args.append("--audio-output-buffer=\(resolved.audioOutputBufferMs)")
             }
         }
 
-        return (args, serverBytes)
+        // Keep server cmdline < 208 B without ever dropping --max-fps or --no-vd-destroy-content.
+        // Zero-diff compat fallback logs loudly if triggered so any overflow cannot pass silently.
+        var enforced = ScrcpyCommandLine.enforce(args)
+        if enforced.overBudget, let idx = args.firstIndex(of: "--stay-awake") {
+            NSLog("AndroidBridge/ScreenMirrorWindow: overflow fallback dropped --stay-awake (bytes=%d >= 208)", enforced.bytes)
+            args.remove(at: idx)
+            enforced = ScrcpyCommandLine.enforce(args)
+        }
+        if enforced.overBudget, let idx = args.firstIndex(of: "--keep-active") {
+            NSLog("AndroidBridge/ScreenMirrorWindow: overflow fallback dropped --keep-active (bytes=%d >= 208)", enforced.bytes)
+            args.remove(at: idx)
+            enforced = ScrcpyCommandLine.enforce(args)
+        }
+
+        return (args, enforced.bytes)
     }
 
     private static func parseKV(_ text: String) -> [String: String] {
