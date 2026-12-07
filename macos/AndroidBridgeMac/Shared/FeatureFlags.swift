@@ -15,6 +15,7 @@ enum FeatureFlags {
     static let callMediaAutoPause = "flag_call_media_auto_pause"      // 3.2
     static let continuityDocScanner = "flag_continuity_doc_scanner"   // 3.3
     static let linkKeepAlive = "flag_link_keepalive"                  // 1.0
+    static let castPacer = "flag_cast_pacer"                          // 2.0 (30 Hz KPA0)
 
     static func isEnabled(_ key: String) -> Bool {
         UserDefaults.standard.bool(forKey: key)

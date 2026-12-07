@@ -435,6 +435,16 @@ class ConnectionManager(
         }
     }
 
+    override fun sendEphemeral(data: ByteArray) {
+        val conn = active ?: return
+        if (authenticated.get() && conn.isOpen) {
+            try {
+                conn.send(data)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     /** Broadcasts to every open socket; used for status frames during pairing. */
     fun broadcast(json: String) {
         server?.connections?.forEach { if (it.isOpen) it.send(json) }

@@ -286,7 +286,12 @@ final class ConnectionManager: ObservableObject {
     /// aggressive reconnect loops while scrcpy is actively streaming.
     func notifyAndSetCastActive(_ active: Bool, dexMode: Bool, isWireless: Bool) {
         if case .connected = state {
-            _ = send(type: .castState, fields: ["active": active, "dex": dexMode])
+            _ = send(type: .castState, fields: [
+                "active": active,
+                "dex": dexMode,
+                "isWireless": isWireless,
+                "pacerEnabled": FeatureFlags.isEnabled(FeatureFlags.castPacer),
+            ])
         }
         setCastActive(active, isWireless: isWireless)
         LinkKeepAlive.shared.setCastActive(active, isWireless: isWireless)

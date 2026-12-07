@@ -23,6 +23,7 @@ import android.util.Log
 import com.androidbridge.R
 import com.androidbridge.features.BatteryHandler
 import com.androidbridge.features.CallHandler
+import com.androidbridge.features.CastPacer
 import com.androidbridge.features.CameraStreamHandler
 import com.androidbridge.features.ClipboardHandler
 import com.androidbridge.features.ContactsHandler
@@ -131,6 +132,7 @@ class BridgeService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var mdns: MdnsManager
     private lateinit var connection: ConnectionManager
+    private val castPacer by lazy { CastPacer(connection) }
     private lateinit var webRtc: WebRtcManager
     private lateinit var sms: SmsHandler
     private lateinit var calls: CallHandler
@@ -540,6 +542,7 @@ class BridgeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        castPacer.stop()
         releaseExternalCastLocks()
         unregisterScrcpyDisplayWatcher()
         mainHandler.removeCallbacks(castWsDisconnectGraceTask)
@@ -741,8 +744,11 @@ class BridgeService : Service() {
             Packet.CAST_STATE -> {
                 val active = json.get("active")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                 val dex = json.get("dex")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                val isWireless = json.get("isWireless")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                val pacerEnabled = json.get("pacerEnabled")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                 mainHandler.removeCallbacks(castWsDisconnectGraceTask)
                 wsCastStateActive = active
+                castPacer.setCastActive(active, isWireless, pacerEnabled)
                 updateExternalCastActive(active || hasActiveScrcpyDisplay(), "ws_cast_state:dex=$dex")
             }
 

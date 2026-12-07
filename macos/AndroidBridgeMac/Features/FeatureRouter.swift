@@ -36,6 +36,7 @@ enum FeatureToggle {
 /// Splits every inbound frame between the feature handlers.
 enum FeatureRouter {
 
+    private static let castPacerMagic = Data([0x4B, 0x50, 0x41, 0x30]) // "KPA0"
     private static let mirrorAudioMagic = Data([0x41, 0x55, 0x44, 0x30]) // "AUD0"
     private static let webcamAudioMagic = Data([0x57, 0x43, 0x41, 0x30]) // "WCA0"
 
@@ -45,6 +46,9 @@ enum FeatureRouter {
             route(json)
         }
         ConnectionManager.shared.onBinary = { data in
+            if data.count >= 4, data.prefix(4) == castPacerMagic {
+                return
+            }
             if data.count > 4, data.prefix(4) == webcamAudioMagic {
                 WebcamReceiver.shared.receiveAudioFrame(Data(data.dropFirst(4)))
                 return

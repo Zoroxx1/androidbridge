@@ -96,6 +96,9 @@ object Packet {
 
         /** Sends one binary frame (file chunk or H.264 access unit). Safe from any thread. */
         fun sendBinary(data: ByteArray)
+
+        /** Sends one ephemeral binary frame without offline queuing or activity accounting. */
+        fun sendEphemeral(data: ByteArray) {}
     }
 
     /** Parses a frame, returning null instead of throwing on malformed input. */
