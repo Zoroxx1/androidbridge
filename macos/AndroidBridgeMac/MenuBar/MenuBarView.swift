@@ -253,13 +253,12 @@ struct MenuBarView: View {
                 Image(systemName: mirror.activeDexMode ? "desktopcomputer" : "iphone")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color(red: 0.0, green: 0.537, blue: 0.482))
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(mirror.activeDexMode ? "Samsung DeX Active" : "Screen Mirror Active")
                         .font(.system(size: 12, weight: .semibold))
                     if !mirror.activeTransportLabel.isEmpty {
-                        Text(mirror.activeTransportLabel)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                        CastTierChipView(rawLabel: mirror.activeTransportLabel)
+                            .fixedSize()
                     }
                 }
                 Spacer()

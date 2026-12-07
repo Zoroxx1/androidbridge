@@ -1373,6 +1373,7 @@ final class CastControlBar: NSObject {
     private var modeButton: NSButton?
     private var hidButton: NSButton?
     private var collapseButton: NSButton?
+    private var tierChip: CastTierChip?
     private var batteryLabel: NSTextField?
     private var batteryCancellables = Set<AnyCancellable>()
 
@@ -1380,7 +1381,7 @@ final class CastControlBar: NSObject {
     var currentScrcpyPID: pid_t { scrcpyPID }
     var currentSerial: String { serial }
 
-    private static let expandedWidth: CGFloat = 358
+    private static let expandedWidth: CGFloat = 428
     private static let collapsedWidth: CGFloat = 50
     private static let stripHeight: CGFloat = 24
     private static let idleAlpha: CGFloat = 0.62
@@ -2013,12 +2014,15 @@ final class CastControlBar: NSObject {
         batLabel.isHidden = true
         batteryLabel = batLabel
 
+        let chip = CastTierChip()
+        tierChip = chip
+
         actionButtons = [backBtn, homeBtn, recentsBtn, appsBtn, sendBtn, filesBtn, volDownBtn, volUpBtn, powerBtn, modeBtn, hidBtn]
         modeButton = modeBtn
         hidButton = hidBtn
         collapseButton = toggleBtn
 
-        let stack = NSStackView(views: [grab] + actionButtons + [batLabel, toggleBtn])
+        let stack = NSStackView(views: [grab] + actionButtons + [chip, batLabel, toggleBtn])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 1
@@ -2074,6 +2078,7 @@ final class CastControlBar: NSObject {
         hidButton?.contentTintColor = isHidMode ? .systemGreen : NSColor(white: 0.92, alpha: 1.0)
 
         for btn in actionButtons { btn.isHidden = isCollapsed }
+        tierChip?.forceHidden = isCollapsed
         updateBatteryBadge()
         if isCollapsed { batteryLabel?.isHidden = true }
 
