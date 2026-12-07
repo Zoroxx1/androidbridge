@@ -218,7 +218,7 @@ final class TransferEngine: @unchecked Sendable {
 
     // Drag bridge callbacks (Part 1)
     var onDragStarted: (@Sendable (_ dragId: String, _ mimeTypes: [String], _ estimatedCount: Int, _ dropNormX: Double, _ dropNormY: Double, _ displayId: Int, _ displayWidth: Int, _ displayHeight: Int) -> Void)?
-    var onDragPayload: (@Sendable (_ dragId: String, _ items: [AgentDragItem]) -> Void)?
+    var onDragPayload: (@Sendable (_ dragId: String, _ items: [AgentDragItem], _ countSource: String, _ found: Bool, _ reason: String, _ reportedCount: Int, _ resolvedCount: Int, _ folderCount: Int) -> Void)?
     var onDragEnded: (@Sendable (_ dragId: String, _ success: Bool) -> Void)?
     var onCaptureArmed: (@Sendable (_ dragId: String, _ armed: Bool) -> Void)?
     var onAgentStatus: (@Sendable (_ canDrawOverlays: Bool) -> Void)?
@@ -1238,6 +1238,12 @@ final class TransferEngine: @unchecked Sendable {
 
         case "drag_payload":
             let dragId = json["dragId"] as? String ?? ""
+            let found = (json["found"] as? Bool) ?? true
+            let reason = json["reason"] as? String ?? ""
+            let countSource = json["countSource"] as? String ?? "unknown"
+            let reportedCount = (json["reportedCount"] as? NSNumber)?.intValue ?? -1
+            let resolvedCount = (json["resolvedCount"] as? NSNumber)?.intValue ?? 0
+            let folderCount = (json["folderCount"] as? NSNumber)?.intValue ?? 0
             let rawItems = json["items"] as? [[String: Any]] ?? []
             let parsed = rawItems.map { item in
                 AgentDragItem(
@@ -1248,7 +1254,7 @@ final class TransferEngine: @unchecked Sendable {
                     isDir: (item["isDir"] as? Bool) ?? false
                 )
             }
-            onDragPayload?(dragId, parsed)
+            onDragPayload?(dragId, parsed, countSource, found, reason, reportedCount, resolvedCount, folderCount)
 
         case "drag_ended":
             let dragId = json["dragId"] as? String ?? ""

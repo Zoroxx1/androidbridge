@@ -164,9 +164,18 @@ final class DragBridgeController: NSObject {
                 }
             }
         }
-        TransferEngine.shared.onDragPayload = { dragId, items in
+        TransferEngine.shared.onDragPayload = { dragId, items, countSource, found, reason, reportedCount, resolvedCount, folderCount in
             Task { @MainActor in
-                DragBridgeController.shared.handleDragPayload(dragId: dragId, items: items)
+                DragBridgeController.shared.handleDragPayload(
+                    dragId: dragId,
+                    items: items,
+                    countSource: countSource,
+                    found: found,
+                    reason: reason,
+                    reportedCount: reportedCount,
+                    resolvedCount: resolvedCount,
+                    folderCount: folderCount
+                )
             }
         }
         TransferEngine.shared.onDragEnded = { dragId, success in
@@ -309,10 +318,60 @@ final class DragBridgeController: NSObject {
         performSyntheticScrcpyMouseUp()
     }
 
-    private func handleDragPayload(dragId: String, items: [AgentDragItem]) {
-        guard !items.isEmpty else { return }
+    private static func humanRefusalMessage(reason: String) -> String {
+        switch reason {
+        case "multi_folder":
+            return "Selection spans multiple folders — use Share → AndroidBridge on your phone"
+        case "folder_mismatch":
+            return "Partial folder selection cannot be dragged — use Share → AndroidBridge on your phone"
+        case "count_unknown":
+            return "Selection count unreadable — use Share → AndroidBridge on your phone"
+        case "too_many":
+            return "Selection exceeds 100,000 item cap — use Share → AndroidBridge on your phone"
+        default:
+            return "Drag selection unavailable — use Share → AndroidBridge on your phone"
+        }
+    }
+
+    private func handleDragPayload(
+        dragId: String,
+        items: [AgentDragItem],
+        countSource: String,
+        found: Bool,
+        reason: String,
+        reportedCount: Int,
+        resolvedCount: Int,
+        folderCount: Int
+    ) {
+        placeholderTimer?.invalidate()
+        placeholderTimer = nil
+        adbReleaseFallbackTimer?.invalidate()
+        adbReleaseFallbackTimer = nil
+        pendingSafetyCleanupTimer?.invalidate()
+        pendingSafetyCleanupTimer = nil
+
+        guard found, !items.isEmpty else {
+            let effectiveReason = reason.isEmpty ? "no_items" : reason
+            NSLog(
+                "[DragBridge] drag_settled dragId=%@ ok=0 fail=0 refused=%@ reported=%d resolved=%d folder=%d",
+                dragId,
+                effectiveReason,
+                reportedCount,
+                resolvedCount,
+                folderCount
+            )
+            ConnectionManager.shared.recordActivity(Self.humanRefusalMessage(reason: effectiveReason))
+            DragReadyChip.shared.hide()
+            activePendingDelegate?.cancel()
+            activePendingDelegate = nil
+            phoneDragActive = false
+            exitTriggered = false
+            cleanupDrag(dragId: dragId)
+            return
+        }
+
         dragPayloadReceivedForCurrentDrag = true
-        NSLog("[DragBridge] 6_drag_payload dragId=\(dragId) items=\(items.count)")
+        NSLog("[DragBridge] 6_drag_payload dragId=\(dragId) items=\(items.count) countSource=\(countSource)")
         latencyTracker.mark("drag_payload_received", detail: "items=\(items.count)")
         placeholderTimer?.invalidate()
         placeholderTimer = nil
@@ -1518,6 +1577,8 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
     private let onAllPromisesFinished: (@Sendable (String) -> Void)?
     private let lock = NSLock()
     private var remainingPromises: Int
+    private var okCount: Int = 0
+    private var failCount: Int = 0
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.qualityOfService = .userInitiated
@@ -1537,14 +1598,28 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
         self.onAllPromisesFinished = onAllPromisesFinished
     }
 
-    private func markPromiseFinished() {
-        guard let dragId, let callback = onAllPromisesFinished else { return }
+    private func markPromiseFinished(succeeded: Bool) {
         lock.lock()
+        if succeeded {
+            okCount += 1
+        } else {
+            failCount += 1
+        }
         remainingPromises -= 1
         let doneAll = remainingPromises <= 0
+        let ok = okCount
+        let fail = failCount
         lock.unlock()
         if doneAll {
-            callback(dragId)
+            NSLog("[DragBridge] drag_settled dragId=%@ ok=%d fail=%d", dragId ?? "none", ok, fail)
+            if fail > 0 {
+                Task { @MainActor in
+                    ConnectionManager.shared.recordActivity("Drag settled with \(fail) failed (\(ok) succeeded)")
+                }
+            }
+            if let dragId, let callback = onAllPromisesFinished {
+                callback(dragId)
+            }
         }
     }
 
@@ -1569,7 +1644,8 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
     ) {
         nonisolated(unsafe) let done = completionHandler
         if let dragItem = filePromiseProvider.userInfo as? AgentDragItem, let dragId {
-            if let cached = preStagedLookup?("\(dragId)#\(dragItem.index)"),
+            let key = DragTargetPolicy.promiseKey(dragId: dragId, index: dragItem.index)
+            if let cached = preStagedLookup?(key),
                FileManager.default.fileExists(atPath: cached.path) {
                 do {
                     if FileManager.default.fileExists(atPath: url.path) {
@@ -1577,7 +1653,7 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
                     }
                     try FileManager.default.moveItem(at: cached, to: url)
                     done(nil)
-                    markPromiseFinished()
+                    markPromiseFinished(succeeded: true)
                     return
                 } catch {
                     // Fall through to live fetch.
@@ -1590,7 +1666,7 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
                 to: url
             ) { [weak self] err in
                 done(err)
-                self?.markPromiseFinished()
+                self?.markPromiseFinished(succeeded: err == nil)
             }
             return
         }
@@ -1603,13 +1679,13 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
                 to: url
             ) { [weak self] err in
                 done(err)
-                self?.markPromiseFinished()
+                self?.markPromiseFinished(succeeded: err == nil)
             }
             return
         }
 
         done(NSError(domain: "AndroidBridge.Agent", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing promise metadata"]))
-        markPromiseFinished()
+        markPromiseFinished(succeeded: false)
     }
 }
 
