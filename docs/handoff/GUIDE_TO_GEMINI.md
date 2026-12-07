@@ -2370,3 +2370,106 @@ Decide, and I will spec whichever you pick:
 - **(c)** Whole-folder only (Tier 1), with a folder picker on the Mac side. Removes the accessibility dependency entirely at large N.
 
 My recommendation is **(a) now, (b) next** — (c) is a different product.
+# PHASE 3A-R — IMPLEMENTATION LOCK (final answer, no more design)
+
+Plan accepted: **(a) now, (b) next.** `0869148` §4 stands as the commit plan. **Read this section as the patch on top of it — it changes four things.** Anything not listed here is unchanged from `0869148`.
+
+## 1. Four corrections before you start (these will otherwise cost you a build)
+
+**1.1 The `handleResolvedFilesSend` signature is a RED HERRING — do not change it**
+
+I checked `13e9e89` directly. The declaration is already `(found:items:reason:)` (`DragBridgeController.swift:559`) and the only call site is already `(found:items:reason:)` (`TransferEngine.swift:1287-1291`). There is **no argument-order bug on `13e9e89`**. That error was introduced by the superseded `f33cfc8` work and disappears with the reset.
+
+So: **R4 does not touch `handleResolvedFilesSend`'s signature at all.** If your build complains about `reportedCount:` again, you are on the wrong base commit — stop and check `git log --oneline -3` before touching anything.
+
+**1.2 `TransferEngine` disambiguates drag vs path payloads by shape, and you must keep it**
+
+`TransferEngine.swift` around `:1265` builds `resolvedItems` from **either** a single-item payload (`path`/`name`) **or** an `items` array. R3 must therefore keep sending `path`/`name`/`size`/`isDir`/`mime` at the top level even in the refusal case, exactly as today. Do not "simplify" the payload — that branch is why Share → AndroidBridge and the single-file case keep working.
+
+**1.3 The pre-stage loop is our own `PreStageStore`, not `PendingDragPromiseDelegate`**
+
+`PendingDragPromiseDelegate.operationQueue` (`maxConcurrentOperationCount = 3`) is the *promise* queue. The thing R5 must bound is the `TransferEngine.fetch` loop in `handleDragPayload` (`:327-334`, `preStageMaxBytes = 25 MB`, no count cap). Two different queues; only the second is unbounded. Fix only the second.
+
+**1.4 `clipData` at `ACTION_DRAG_STARTED` may legitimately be null**
+
+Do not treat a null `clipData` as an error. `frozenCount` must degrade `header → clip → unknown` cleanly, and the log line must say which. This is expected on some One UI builds and is why the header read comes first.
+
+## 2. What "Tier 1 + 2" means in code — one function, five outcomes
+
+Everything reduces to a single decision function. Get this right and R2–R6 are mechanical.
+
+```swift
+enum DropDecision: Equatable, Sendable {
+    case ready(count: Int, source: CountSource)          // ship exactly this set
+    case readyFolder(count: Int)                          // whole folder == the selection
+    case refuse(RefusalReason)
+}
+enum RefusalReason: String, Equatable, Sendable {
+    case countUnknown, multiFolder, folderMismatch, tooMany, noItems
+}
+
+static func decideDrop(frozenCount: Int?,
+                       resolvedCount: Int,
+                       distinctParentFolders: Int,
+                       enumeratedCount: Int,
+                       hiddenExcluded: Bool,
+                       cap: Int = 100_000) -> DropDecision
+```
+
+Rules, in this order — first match wins:
+
+1. `resolvedCount == 0 && enumeratedCount == 0` → `.refuse(.noItems)`
+2. `frozenCount == nil` → `.refuse(.countUnknown)`
+3. `distinctParentFolders > 1` → `.refuse(.multiFolder)`
+4. `frozenCount! > cap || enumeratedCount > cap` → `.refuse(.tooMany)`
+5. `hiddenExcluded == false` → `.refuse(.folderMismatch)` (a hidden file makes the count a lie)
+6. `enumeratedCount == frozenCount!` → `.readyFolder(count:)` — Tier 1
+7. `resolvedCount == frozenCount!` → `.ready(count:, source:)` — Tier 2 via a complete accessibility read
+8. otherwise → `.refuse(.folderMismatch)`
+
+Note rule 6 before 7: an exact enumeration beats a partial tree read, because enumeration is authoritative at scale. And note there is **no `.partial`** — that is the entire point of the phase.
+
+`transferShape(count:)` from `0869148` §3.3 stays as-is: `≤500` → `.perItem`, `>500` → `.singleDirectory`.
+
+## 3. R3 payload contract (exact, so the phone and Mac cannot drift)
+
+`drag_payload`, success:
+
+```json
+{"type":"drag_payload","dragId":"…","tsMs":0,"countSource":"header|clip|folder_enumeration",
+ "items":[{"index":0,"name":"a.jpg","mime":"image/jpeg","size":123,"isDir":false,"path":"/sdcard/…/a.jpg"}]}
+```
+
+`drag_payload`, refusal (this is new — today there is no refusal shape):
+
+```json
+{"type":"drag_payload","dragId":"…","tsMs":0,"found":false,"reason":"folder_mismatch",
+ "reportedCount":3000,"resolvedCount":9,"folderCount":5000}
+```
+
+Mac side: `found == false` (or an absent `items` array) ⇒ `recordActivity` one line, `DragReadyChip.shared.hide()`, `cleanupDrag`, **return before any `fetch` or promise**. `reportedCount`/`resolvedCount`/`folderCount` go in the `NSLog` only — never in UI text.
+
+`drag_settled` stays exactly as `0869148` specifies: one line per drag, `ok=n fail=m`, emitted from the promise delegate on the last completion (or immediately on refusal with `ok=0 fail=0 refused=<reason>`).
+
+## 4. Order and gates (unchanged except R7 held)
+
+R1 → R2 → R3 → R4 → R5 → R6. **R7 is held for (b).** Do not build it, do not stub it.
+
+Build gate per commit (this is how you avoid a seven-commit broken branch):
+
+- after **R1**: `run_cast_mapping_tests.command` exit 0. Nothing else.
+- after **R2**: app launches, cast starts, **and a normal single click in Mirror still reaches the phone** (overlay still 1×1 idle). If a click is swallowed, stop — the overlay is arming when it should not.
+- after **R3**: log shows `countSource` and `reportedCount` on every drag; **no behaviour change yet** (R4 is what acts on it).
+- after **R4**: the refusal path works — 3,000-of-5,000 gives zero files and one line.
+- after **R5**: ≤500-item drop unchanged in feel; pre-stage count in the log ≤12.
+- after **R6**: >500 drop lands as one folder.
+
+Merge to `main` only after `0869148` §5 (checks 1–10) **plus** the DeX re-check from `b7ba8be` §3 check 3 (DeX alive 5 min, panel dark — you already proved it with `a288fb0`+`5f72ebb`, just confirm R2 did not disturb it).
+
+## 5. On (b), for planning only — do not start
+
+Bridge Select is one extra commit series, and its shape is already visible in the codebase: `offerSharedUrisToMac` (`BridgeAgentService.kt:911`) already resolves an arbitrary `List<Uri>` with no accessibility ceiling, and `MainActivity` already receives `ACTION_SEND_MULTIPLE`. (b) is therefore "trigger that path from a long-press in our overlay, with the exact selection the user made in My Files", not new plumbing. I will write it once (a) is verified live — not before, and not in parallel.
+
+## 6. Go
+
+`0869148` + this section is final. Fetch `origin/arena/194b995c-androidbridge`, implement R1–R6 on `phase3a-drag`, and report after each gate in §4 rather than at the end — if R2 breaks clicks I want to know before R3 exists.
