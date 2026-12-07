@@ -427,7 +427,7 @@ enum ScrcpyEnvironment {
             }
         }
 
-        // Client-only audio buffers (0 server bytes; video buffer is always 0 ms across all profiles)
+        // Client-only audio buffers (0 server bytes)
         if audioForwarding {
             if resolved.audioBufferMs > 0 {
                 args.append("--audio-buffer=\(resolved.audioBufferMs)")
@@ -435,6 +435,12 @@ enum ScrcpyEnvironment {
             if resolved.audioOutputBufferMs > 0 {
                 args.append("--audio-output-buffer=\(resolved.audioOutputBufferMs)")
             }
+        }
+
+        // Client-only flag: 0 server bytes, never touches the 208 B budget.
+        // Hotspot/2.4 GHz only: absorbs 30-50 ms jitter blips that 0 ms turns into visible stutter.
+        if transport.isWireless, (transport == .mobileHotspot || transport == .wifi24GHz) {
+            args.append("--video-buffer=50")
         }
 
         // Keep server cmdline < 208 B without ever dropping --max-fps or --no-vd-destroy-content.

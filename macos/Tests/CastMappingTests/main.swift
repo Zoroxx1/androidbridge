@@ -279,6 +279,9 @@ func built(_ profile: String, dex: Bool, fps: Int, dim: Int, bitrate: Int, audio
         args.append("--mouse-bind=----:++++")
     }
     if resolved.videoBufferMs > 0 { args.append("--video-buffer=\(resolved.videoBufferMs)") }
+    if wireless && (hotspot || is24GHz) {
+        args.append("--video-buffer=50")
+    }
     if audio {
         if resolved.audioBufferMs > 0 { args.append("--audio-buffer=\(resolved.audioBufferMs)") }
         if resolved.audioOutputBufferMs > 0 { args.append("--audio-output-buffer=\(resolved.audioOutputBufferMs)") }
@@ -292,7 +295,11 @@ expect(mirrored.contains("--max-fps=30"), "Mirror hotspot keeps the user's 30 fp
 expect(!mirrored.contains("--max-fps=60"), "Mirror hotspot no longer forces 60 fps")
 expect(mirrored.contains("-b") && mirrored.contains("4M"), "Mirror hotspot caps bitrate at 4M")
 expect(mirrored.contains("-m") && mirrored.contains("1600"), "Mirror hotspot caps dimension at 1600")
-expect(!mirrored.contains { $0.hasPrefix("--video-buffer") }, "Mirror hotspot emits no video buffer")
+expect(mirrored.contains("--video-buffer=50"), "Mirror hotspot emits client-only --video-buffer=50")
+let lan5GHz = built("auto", dex: false, fps: 60, dim: 0, bitrate: 8, wireless: true, hotspot: false, is24GHz: false).args
+expect(!lan5GHz.contains { $0.hasPrefix("--video-buffer") }, "5 GHz LAN emits no video buffer")
+let usbMirror = built("auto", dex: false, fps: 60, dim: 0, bitrate: 8, wireless: false, hotspot: false, is24GHz: false).args
+expect(!usbMirror.contains { $0.hasPrefix("--video-buffer") }, "USB emits no video buffer")
 
 let dexed = built("hotspot", dex: true, fps: 30, dim: 0, bitrate: 16).args
 expect(dexed.contains("--new-display=2560x1600/200"), "DeX keeps the user's resolution/DPI under hotspot preset")
@@ -344,7 +351,11 @@ for profile in profiles {
                     expect(!out.overBudget, "\(tag) fits the command budget")
                     expect(out.serverBytes < 208, "\(tag) bytes < 208 (got \(out.serverBytes))")
                     expect(out.args.contains("--max-fps=\(fps)"), "\(tag) keeps the user's fps")
-                    expect(!out.args.contains { $0.hasPrefix("--video-buffer") }, "\(tag) has no video buffer")
+                    if !t.wireless || (!t.hotspot && !is24) {
+                        expect(!out.args.contains { $0.hasPrefix("--video-buffer") }, "\(tag) has no video buffer")
+                    } else {
+                        expect(out.args.contains("--video-buffer=50"), "\(tag) has 50ms hotspot/2.4GHz video buffer")
+                    }
                     expect(out.resolved.maxFps == fps, "\(tag) resolved fps equals request")
                     if dex {
                         expect(out.args.contains("--new-display=2560x1600/200"), "\(tag) keeps DeX resolution/DPI")
