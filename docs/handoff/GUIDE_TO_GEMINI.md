@@ -1767,3 +1767,139 @@ If clean: one extra 60 s run with `flag_cast_pacer=false` and the buffer on, to 
 - If V4/V5/V7 from Phase 1 are still unrun, they do not block this — but they must be green before Phase 3 (drag) opens.
 
 Push only after step 6. If the 60 s run fails, push commits 7 and 7c (DeX fix + buffer) and leave 7b behind its flag, off.
+# BUILD PHASE 3A — drag correctness first: one completeness gate, one batch planner, one visible feedback rule
+
+Base: `origin/main` = **`13e9e89`** (`Perfect 2`). Read-only spec; no app code pushed by me. Nothing in this phase touches `scrcpy`, DeX, cast, `CastProfileTable`, `ScrcpyProcessGroup`, `AdbTransportCoordinator`, `CastPacer`, `CallHandler` or 1-click wireless.
+
+Phase 3A is deliberately **not** the "seamless Continuity" phase. Three things in the shipped drag path are wrong today, and building polish on top of them would make the bugs harder to see. 3A fixes the three, 3B adds the feel.
+
+## 0. What I verified on `13e9e89`
+
+- `DragTargetPolicy` is **fully tested but completely unused by product code.** `git grep DragTargetPolicy macos/` returns only `macos/Tests/CastMappingTests/main.swift`. The policy — overlay scoping, ACK gating, drop completeness, promise keys, seamless-drag gating, lazy batch size — is a spec sitting next to an implementation that ignores it.
+- `TransferEngine.fetch` is bounded by `transferSemaphore = DispatchSemaphore(value: 3)` (`TransferEngine.swift:63`). So "70 concurrent fetches" is already impossible at the transfer layer — the risk is elsewhere (see B2).
+- `DragBridgeController.handleDragPayload` (`:307`) pre-stages **every** item ≤ 25 MB with **no count limit** and waits only 220 ms before launching the session: `for item in items where !item.isDir && item.size > 0 && item.size <= preStageMaxBytes` (`:327-334`). A 70-item drop therefore enqueues up to 70 fetches; 3 run and 67 queue behind them, per drop.
+- Multi-selection resolution (`BridgeAgentService.kt:1515-1600`, `resolve_file_at_point`) infers the selection from accessibility, optionally expands a `selectAll`, and reports `found:true` with whatever it managed to resolve. **There is no completeness gate anywhere on the path**, which is exactly the 494-selected / 9-resolved problem from `8bdbd92`, and `SelectionGuard.kt` is (correctly) not on `main`.
+
+## 1. Task A1 — put `assessDrop` on the wire (phone side)
+
+The unit of truth becomes: **the phone states the total, the Mac verifies it.** Not "the phone resolved something".
+
+### 1.1 `DragTargetPolicy` gains one pure function
+
+```swift
+enum DropVerdict: Equatable, Sendable {
+    case complete            // resolved == reported, every item has identity + name
+    case partial(reported: Int, resolved: Int)
+    case unknown             // phone could not read a header count
+}
+
+static func verdict(reportedCount: Int?, described: [(hasUri: Bool, hasLocalPath: Bool, name: String)]) -> DropVerdict
+```
+
+Rules, all testable without a phone:
+
+- `reportedCount == nil` → `.unknown` (never silently `.complete`).
+- `reportedCount == 0` or `described.isEmpty` → `.unknown`, not `.complete`.
+- Some items lacking name or identity → `.partial`, even when counts match — a resolved-but-unnamed item cannot be promised reliably.
+- Exact equality of reported / described / with-identity → `.complete`.
+
+### 1.2 Phone reports the count it saw, and never claims completeness it cannot prove
+
+`BridgeAgentService.resolve_file_at_point` and `offerSharedUrisToMac` add two fields to `resolved_file_send`:
+
+```kotlin
+addProperty("reportedCount", reportedCount)   // from the accessibility header when known, else -1
+addProperty("countSource", countSource)       // "header" | "select_all" | "unknown"
+```
+
+- `reportedCount = -1` means "could not read a header" — **not** "unknown, assume fine". The Mac maps `-1` to `.unknown`.
+- `selectAll` expansion is the one case where a count can be inferred: after enumeration, `reportedCount = resolvedCount` and `countSource = "select_all"`, but only when the common-directory expansion actually succeeded. If enumeration returns null or files span multiple folders, `reportedCount = -2` (`countSource = "select_all_failed"`) and the Mac treats it as `.partial`, not `.complete`.
+
+### 1.3 The Mac decides, and says so in one line
+
+In `DragBridgeController.handleResolvedFilesSend` (`:559`) and in the `drag_payload` path (`:307`), before any promise is created:
+
+```swift
+switch DragTargetPolicy.verdict(reportedCount: reported, described: items.map { … }) {
+case .complete:            proceed
+case .partial(let r, let d): DragReadyChip shows "Only d of r items could be resolved — use Share → AndroidBridge on your phone to send all r"; no promises created
+case .unknown:             proceed, but the chip label says "N items (selection count unavailable)" and one NSLog records countSource
+}
+```
+
+Hard rule: **no `NSFilePromiseProvider` is ever created for a `.partial` drop.** A promise that later fails mid-`writePromiseTo` leaves a broken file in Finder, which is worse than a chip that never started. This closes the 494/9 class of bug structurally rather than by guard.
+
+**Not in scope:** improving accessibility enumeration itself. If the phone can only see 9 of 494 rows, we report that honestly. Better enumeration is a separate phase with its own measurements.
+
+## 2. Task A2 — one batch planner instead of 70 loose fetches
+
+Today pre-staging is "every item ≤ 25 MB, all at once". Replace with a plan the Mac computes once, verified by tests:
+
+```swift
+struct DragBatchPlan: Equatable, Sendable {
+    let preStageIndices: [Int]      // fetch immediately, before the session starts
+    let lazyIndices: [Int]          // promise-only; bytes stream on drop
+    let skipIndices: [Int]          // dirs and 0-byte items: promise metadata only
+    let estimatedPreStageBytes: Int64
+}
+
+static func planBatch(items: [(index: Int, size: Int64, isDir: Bool)],
+                      isWireless: Bool,
+                      maxPreStageCount: Int = 12,
+                      maxPreStageBytes: Int64 = 8 * 1024 * 1024) -> DragBatchPlan
+```
+
+Rules:
+
+- `lazyBatchSize` (already in the policy, capped at 12) sets `maxPreStageCount` for wireless; USB may pre-stage up to 24.
+- First-fit in **item order**, not size order, so the drag image order and the check list stay predictable.
+- The total pre-staged byte budget is **8 MB** — not 25 MB per file. Rationale: pre-staging exists to make the first 150 ms feel instant; it is not a mirroring strategy, and 70 files × 25 MB on a hotspot link is a self-inflicted stall.
+- `skipIndices` covers directories and 0-byte items: they get a promise with metadata and **no** fetch attempt, which removes the `isDir` special case from the hot loop.
+
+`handleDragPayload` becomes: build plan → stage only `preStageIndices` (bounded, semaphore already 3) → launch session → everything else is promise-only. The 220 ms wait becomes `min(220, 40 + 6 × preStageCount)` ms so a 1-item drag does not pay 220 ms for nothing and a 12-item drag is not cut off mid-first-item.
+
+## 3. Task A3 — one feedback rule, so "dropped" and "worked" are never ambiguous
+
+Apple-like is mostly about the drag *never lying*. Three states, one source of truth, no new window class:
+
+1. **Armed** — phone drag started, cursor still inside the Mirror window: `DragOverlayHost` on the allowed displays only, via `DragTargetPolicy.allowedOverlayDisplays` (this is the policy's first real use).
+2. **Accepted** — drop landed on the Mac side and a plan was built: chip shows `N items · pre-staging k` then collapses to `N items`. If `.partial`, the chip text is the partial message from A1.3 and the promises do not exist.
+3. **Settled** — the last promise resolved or failed: one `NSLog` line `drag_settled dragId=… ok=n fail=m` and the chip dismisses.
+
+The only new visible affordance: when a drop is `.partial` or a promise fails, the chip turns **amber** (same visual language as the CastTierChip hotspot tell) with the actionable text. No modal alert — the no-blocking-popup rule stands.
+
+## 4. Commits (each independently revertable, ~1 file each)
+
+| # | Commit | Files | Notes |
+|---|---|---|---|
+| A1a | `test(drag): verdict + batch plan policy` | `DragTargetPolicy.swift`, `macos/Tests/CastMappingTests/main.swift` | pure logic + tests only; `assessDrop` stays, `verdict`/`planBatch` added |
+| A1b | `feat(agent): report selection count and source` | `BridgeAgentService.kt` | `reportedCount`, `countSource`; no behaviour change unless Mac reads them |
+| A1c | `feat(drag): refuse incomplete drops on the Mac` | `DragBridgeController.swift` | the `.partial` gate + chip text; no promise created |
+| A2 | `perf(drag): plan pre-staging instead of staging everything` | `DragBridgeController.swift` | swap the 25 MB loop for `planBatch` output |
+| A3 | `feat(drag): overlay scope, amber feedback, settled log` | `ScreenMirrorWindow.swift`, `DragBridgeController.swift` | `allowedOverlayDisplays` + chip state + `drag_settled` |
+
+A1a must land before A1c so the gate has tests before it has an effect. A2 depends on A1a only.
+
+## 5. Verification (no matrices, ~25 minutes)
+
+| # | Check | Pass |
+|---|---|---|
+| D1 | `./tools/run_cast_mapping_tests.command` | exit 0, `OK`, count increases by the new verdict/plan cases, `BUDGET` unchanged 191–192 |
+| D2 | `./tools/bridge_doctor.sh --offline` | exit 0, no new warnings, `kill-server 0` |
+| D3 | **completeness honesty**: My Files with 70+ visible rows but ~9 accessible → drag → | chip shows the partial message, **zero promises**, no file appears in Finder; `NSLog` shows `verdict=partial reported=? resolved=?` |
+| D4 | **70-item drop** (all resolvable), wireless, Mirror and DeX | chip `70 items`; ≤12 pre-staged; Finder shows 70 promises; all 70 land; hashes of 3 sampled files match; `drag_settled ok=70 fail=0` |
+| D5 | **Cancel mid-drag** (Esc and drop-inside-window) | chip dismisses, no promise leaks, no staged files in the staging dir, no stray `fetch` on the phone |
+| D6 | **Duplicate names** (two `IMG_0001.jpg` in different folders) dropped together | 70 promises still independently addressable, both land in Finder without overwrite collision |
+| D7 | **Cast unaffected**: 60 s wireless Mirror, then a 10-item drag during the cast | video fps unaffected in the existing counter, no cast restart, no `ScrcpyProcessGroup` re-spawn |
+| D8 | **Share → AndroidBridge** still pops the chip; `DragOverlayHost`/`DragReadyChip`/`CastControlBar` unchanged in feel | pass |
+
+D3 is the one that matters most: it is the only check that proves we now *refuse* instead of silently shipping 9 files out of 494.
+
+## 6. Explicitly deferred to 3B (do not build in 3A)
+
+- Any change to how accessibility enumerates rows (needs its own measurements).
+- Drag *into* the phone window (Mac → phone drop target) beyond what exists today.
+- Progress UI beyond the existing `NSProgress` publishing.
+- Folder-splitting or archive-on-the-fly for >100-item drops.
+
+Phase 3B opens after D1–D8 are green, and it will start from the now-tested `planBatch` and `verdict`, not from a rewrite of `DragBridgeController`.
