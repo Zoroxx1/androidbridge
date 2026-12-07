@@ -357,9 +357,10 @@ enum ScrcpyEnvironment {
             if !transport.isWireless {
                 // Keep USB scrcpy path untouched
                 args.append("--stay-awake")
-            } else if !effectiveTurnScreenOff {
+            } else if dexMode || !effectiveTurnScreenOff {
                 // Wireless on battery ignores --stay-awake; --keep-active prevents screen timeout / DOZE.
-                // When -S (--turn-screen-off) is requested, omit --keep-active so physical screen stays off.
+                // Lever 1 (ce5519d): keep --keep-active on wireless DeX even when -S is set so the
+                // virtual display stays alive when the phone screen is turned off.
                 args.append("--keep-active")
             }
         }
