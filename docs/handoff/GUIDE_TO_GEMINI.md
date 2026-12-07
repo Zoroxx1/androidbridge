@@ -1437,3 +1437,76 @@ Commit 2 is the only risky one; if the argv diff shows any difference on `b5dea9
 | V8 | `codesign --verify --deep --strict`, LC_RPATH intact | exit 0 |
 
 That is Phase 1. Phase 2 (bidirectional drag, 70+ files, alongside scrcpy) stays unwritten until V1–V8 are green — and it will build on `DragTargetPolicy`, which ships in task 1 as pure logic with tests already written.
+
+---
+
+# BUILD PHASE 1 — Commit 2 decision: neither option as written. Split V3 into behaviour and bytes.
+
+Answer first: **Option 2 for behaviour. Then one live measurement before any byte budget changes. And the wifi24 branch is a real bug in the ported `resolve`, not a taste question.**
+
+## 1. Why "match `b5dea94` byte-for-byte" is not "adopt the old table"
+
+Option 1 is not a refactor, it is a **cast re-tune wearing a refactor's clothes**. Requiring a re-measurement of the exact thing we just spent thirty runs on, to save nothing. Reject it as the default. But Option 2 as you stated it is also wrong in one respect: it would bake the *byte counts* into the table permanently, and the byte counts are not behaviour — they are a model, and we now know one model is wrong.
+
+So: **behaviour must be identical; the estimator must be correct; and correctness is decided by measurement, not by preferring `77` or `80`.**
+
+### 1.1 The `+3 B` is not a tie — `b5dea94` is under-counting
+
+Both estimators model the string scrcpy hands to `app_process`. That string starts with `app_process` (12 B) then ` / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info` (65 B). **77 B total, not 80.** I checked the literal:
+
+```
+len("app_process / com.genymobile.scrcpy.Server 5.0.1 scid=00000000 log_level=info") == 77
+```
+
+`ScrcpyCommandLine.preludeBytes = 80` over-counts by 3. That is conservative (it will never let an over-long line through) but it corrupts V3: those 10 "identical args, +3 B" rows are not real differences, they are a constant offset from the ported constant. **Set `preludeBytes = 77`** so the model matches the live estimator, and keep a separate `safetyMarginBytes = 8` if you want the conservative headroom — reported distinctly in the `BUDGET` line, never folded into the estimate.
+
+Counter-risk worth one line in the file: the real value includes `scid=` which scrcpy randomises, and `log_level` which can change with verbosity, so the model is only exact at `log_level=info` + 8-hex scid. That is what the app emits; note it and move on. **Do not change the 208 threshold.** It is not derived from the 77/80 split — it is a separate claim about `/proc/self/cmdline` truncation on Samsung, and it has 11–14 B of slack even at true 77 + worst-case args.
+
+### 1.2 The 16 argv diffs: 1 is a bug, 10 are taste, 5 are policy
+
+**Bug (fix in the ported table, this is the only actual defect):**
+`CastProfileTable.resolve` drops `.wifi24GHz` when `wifiFreqMhz == 0`, because the condition reads `(mobileHotspot && wifiFreqMhz > 0 && …)` and then a bare `(wifiFreqMhz > 0 && wifiFreqMhz < 5000)`, with no `transportIs24GHz` input at all. Live `b5dea94` checks `transport == .wifi24GHz` and does not require a frequency. Consequence: an identified 2.4 GHz link with an unknown frequency silently gets the **native, uncapped** profile — exactly the opposite of the profile's whole purpose.
+
+This bug is also why the tests pass while the code is wrong: `ScrcpyCommandLine.resolveProfile` (my test helper) *does* take `is24GHz`, so the suite validates the helper instead of the shipped function. **Fix `resolve` to take an explicit `transport24GHz: Bool` and test the shipped function, not the helper.** That vacuous-test hole is mine — `resolveProfile` should be deleted and the test should call `CastProfileTable.resolve` directly.
+
+**Taste (10 rows, keep `b5dea94`, do not litigate):**
+`hotspotFast` `6M/1920` vs `4M/1600`; `autoResilient` `1600` vs `1280`; audio `50/10` vs `35/15` or `50/15`; the USB-DeX `max(bitrate, 12)` bump. Commit 2 is a guard-rail refactor; its contract is **zero behaviour change**. Any of these changes the picture on a link where we have zero clean measurements. Adopt `2718009`'s numbers later, if ever, as their own one-line commit with its own before/after.
+
+**Policy you must not miss — the table cannot express two live behaviours at all:**
+
+1. **USB DeX bitrate floor.** `b5dea94` (line ~630) does `bitrateMbps = dexMode ? (useHidOnUsb ? 8 : max(sanitizedBitrate, 12)) : sanitizedBitrate` — a *raise*, keyed on `useHidOnUsb`. `CastProfileSpec` has `bitrateCapMbps` only (a `min`), and `useHidOnUsb` is not a resolve parameter. Either add `bitrateFloorMbps: Int?` + `useHidOnUsb: Bool` to `resolve`, or accept the change. My recommendation: **add the field**, it is three lines, and it keeps the promise. (It also documents that `buildArguments` genuinely violates its own "a preset may only lower load" rule on USB DeX — worth a comment.)
+2. **`-S` ⇒ no `--keep-active`.** The `stayAwake` branch (578–585) only appends `--keep-active` when *not* `effectiveTurnScreenOff`. That lives in the emitter, not the profile. Commit 2 must keep it in `buildArguments` and out of the table — if it moves into the resolved profile, `-S` sessions start poking the panel awake. Add a test asserting `-S` and `--keep-active` never co-occur.
+3. **The 208-B overflow fallback.** `buildArguments` (723–735) drops `--stay-awake` then `--keep-active` to fit. That is *silent* flag loss of exactly the class the table exists to prevent, and `ScrcpyCommandLine.enforce` deliberately refuses to do it. Keep the behaviour for Commit 2 (zero-diff contract), but emit one `NSLog` when it fires and add a doctor check that it never fires in the 26-combination sweep. Then remove it in a later commit once a real overflow is proven impossible.
+
+## 2. Revised Commit 2 contract
+
+1. `ScrcpyCommandLine.preludeBytes = 77` (model fix), plus `safetyMarginBytes` reported separately.
+2. `CastProfileTable` values **rewritten to `b5dea94`'s live behaviour**, including `bitrateFloorMbps`/`useHidOnUsb` and a `transport24GHz` input, with the `resolveProfile` helper deleted so tests exercise the shipped path.
+3. **V3 becomes an equality gate, not a diff review:** `0/26` argv differences **and** `0` byte-estimate differences, printed as `V3 identical=26/26 bytes_identical=26/26`.
+4. `-S`/`--keep-active` exclusion test, and the overflow-fallback `NSLog` + doctor assertion.
+5. Any behaviour legitimately not yet expressible in the table (there should be none after 1–2) is a **stop-and-report**, not a silent adoption.
+
+If V3 then shows a residual diff, it is a modelling gap and I want the two argv lines side by side — not a decision about which table is nicer.
+
+## 3. The byte question is still open, and it is a measurement, not a preference
+
+Once V3 is green at 77 B, one question remains: **is the 208 threshold safe, or was the old under-count hiding an overflow risk?**
+
+Do **one** cast launch and read what the phone actually received — a single check, not a matrix:
+
+```
+adb shell 'for p in $(pgrep -f "[c]om.genymobile.scrcpy.Server"); do tr "\0" "\n" < /proc/$p/cmdline | head -20; done'
+```
+
+Compare that token list, character for character, to what `ScrcpyCommandLine.estimate` models, and record `wc -c < /proc/$p/cmdline` (the true NUL-separated length, which is the number Samsung truncates). If the true length is under 208 for every profile including `-S` + `--push-target` + DeX, the `BUDGET` print becomes a **regression guard only** and nobody thinks about it again. If any profile is over, that is a live bug in `b5dea94` today and it outranks every refactor in this phase.
+
+## 4. What to do now, in order
+
+1. Fix `preludeBytes` → `77`; delete `resolveProfile`; make the tests call `CastProfileTable.resolve`.
+2. Rewrite the table to `b5dea94` behaviour + `bitrateFloorMbps`/`useHidOnUsb` + `transport24GHz`; fix the 2.4 GHz-without-freq bug properly (a transport flag, not a frequency inference).
+3. V1 `1755/1755` (update the case table where the new inputs change `built()`), V2 doctor exit 0.
+4. V3 → `identical=26/26`, `bytes_identical=26/26`.
+5. The one `/proc/$pid/cmdline` read above; paste the true byte lengths per profile.
+6. Then Commit 2 lands. Commits 3–5 unchanged from `7b7f592` §6.
+
+Do not proceed to Commit 3 on a V3 that is green only because the estimator was adjusted to agree with itself. Step 5 is the line that makes the byte guard mean something.
