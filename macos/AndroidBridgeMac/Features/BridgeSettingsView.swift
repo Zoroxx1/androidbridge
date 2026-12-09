@@ -3,6 +3,7 @@ import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General"
+    case appearance = "Appearance & Layout"
     case features = "Features"
     case mirrorDex = "Mirror & DeX"
     case dragDrop = "Drag & Drop"
@@ -18,6 +19,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: return "gearshape"
+        case .appearance: return "paintbrush.fill"
         case .features: return "switch.2"
         case .mirrorDex: return "iphone.and.arrow.forward"
         case .dragDrop: return "hand.draw"
@@ -33,6 +35,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var badgeColor: Color {
         switch self {
         case .general: return .gray
+        case .appearance: return ABDesignTokens.Colors.plum
         case .features: return ABDesignTokens.Colors.brandTeal
         case .mirrorDex: return ABDesignTokens.Colors.indigo
         case .dragDrop: return ABDesignTokens.Colors.cobalt
@@ -101,6 +104,7 @@ struct BridgeSettingsView: View {
     @ObservedObject private var settings = BridgeSettingsStore.shared
     @ObservedObject private var battery = BatteryStore.shared
     @ObservedObject private var connection = ConnectionManager.shared
+    @ObservedObject private var appearance = ABAppearance.shared
 
     var body: some View {
         NavigationSplitView {
@@ -121,7 +125,9 @@ struct BridgeSettingsView: View {
                 .tag(tab)
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 185, ideal: 200, max: 230)
+            .scrollContentBackground(.hidden)
+            .background(Color.clear)
+            .navigationSplitViewColumnWidth(min: 185, ideal: 205, max: 235)
         } detail: {
             VStack(alignment: .leading, spacing: 0) {
                 ScrollView {
@@ -134,6 +140,8 @@ struct BridgeSettingsView: View {
                     .padding(22)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollContentBackground(.hidden)
+                .background(Color.clear)
                 .abLiquidGlassWindow()
 
                 if !settings.statusBanner.isEmpty {
@@ -148,16 +156,13 @@ struct BridgeSettingsView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                    )
+                    .abSurfaceCard(cornerRadius: 10)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
                 }
             }
         }
+        .tint(appearance.effectiveAccentColor)
         .frame(minWidth: 680, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
     }
 
@@ -165,6 +170,7 @@ struct BridgeSettingsView: View {
     private func tabContent(_ tab: SettingsTab) -> some View {
         switch tab {
         case .general: generalTab
+        case .appearance: appearanceTab
         case .features: featuresTab
         case .mirrorDex: mirrorDexTab
         case .dragDrop: dragDropTab
@@ -739,5 +745,635 @@ struct BridgeSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .abSurfaceCard(cornerRadius: 14)
         }
+    }
+
+    // MARK: 1b. Appearance & Layout
+    private var appearanceTab: some View {
+        AppearanceAndLayoutTabView(appearance: appearance)
+    }
+}
+
+private enum BentoPreviewSection: String {
+    case primary
+    case quad
+    case dock
+}
+
+@MainActor
+private final class AppearancePreviewDragState: ObservableObject {
+    @Published var targetedSection: BentoPreviewSection?
+    @Published var targetedTile: BentoTile?
+    @Published var targetedHiddenTray = false
+}
+
+@MainActor
+private struct AppearanceAndLayoutTabView: View {
+    @ObservedObject var appearance: ABAppearance
+    @StateObject private var dragState = AppearancePreviewDragState()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            appearanceSection
+            layoutSection
+            footerSection
+        }
+    }
+
+    private var appearanceSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Appearance")
+                .font(.headline)
+
+            HStack {
+                Text("Mode")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 90, alignment: .leading)
+                Picker("Mode", selection: $appearance.mode) {
+                    ForEach(AppearanceMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            HStack {
+                Text("Accent")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 90, alignment: .leading)
+                HStack(spacing: 10) {
+                    ForEach(AccentPreset.allCases) { preset in
+                        accentSwatch(preset)
+                    }
+                }
+                Spacer()
+            }
+
+            HStack {
+                Text("Glass style")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 90, alignment: .leading)
+                Picker("Glass style", selection: $appearance.glassIntensity) {
+                    ForEach(GlassIntensity.allCases) { style in
+                        Text(style.rawValue).tag(style)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            Text(glassStyleCaption)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .abSurfaceCard(cornerRadius: ABRadius.card)
+    }
+
+    private var glassStyleCaption: String {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+            return "macOS Reduce Transparency or Increase Contrast is enabled, so windows automatically use Solid mode."
+        }
+        switch appearance.glassIntensity {
+        case .solid:
+            return "Solid uses a higher-contrast backing for maximum legibility over busy wallpapers."
+        case .liquid:
+            return "Liquid matches macOS Control Center clarity with balanced luminous surfaces (recommended)."
+        case .water:
+            return "Water lowers surface fills for an ultra-transparent floating glass pane."
+        }
+    }
+
+    private func accentSwatch(_ preset: AccentPreset) -> some View {
+        let isSelected = appearance.accentPreset == preset
+        return Button {
+            appearance.accentPreset = preset
+        } label: {
+            ZStack {
+                if let color = preset.color {
+                    Circle().fill(color)
+                } else {
+                    Circle().fill(
+                        AngularGradient(
+                            colors: [
+                                ABDesignTokens.Colors.brandTeal,
+                                ABDesignTokens.Colors.cobalt,
+                                ABDesignTokens.Colors.plum,
+                                ABDesignTokens.Colors.emerald,
+                                ABDesignTokens.Colors.brandTeal
+                            ],
+                            center: .center
+                        )
+                    )
+                }
+                if isSelected {
+                    Circle()
+                        .strokeBorder(Color.white, lineWidth: 2)
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(width: 22, height: 22)
+        }
+        .buttonStyle(.plain)
+        .help(preset.rawValue)
+        .accessibilityLabel("\(preset.rawValue) accent")
+    }
+
+    private var layoutSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Menu Bar Popover Layout")
+                    .font(.headline)
+                Spacer()
+                Button("Reset to Default") {
+                    appearance.resetLayout()
+                }
+                .controlSize(.small)
+                .disabled(appearance.layout == .default)
+            }
+
+            Toggle("Show device & battery hero card", isOn: $appearance.layout.hero)
+            Toggle("Show wireless ADB quick row", isOn: $appearance.layout.adbRow)
+
+            Text("Drag tiles inside the live 372 pt preview below to reorder slots or drag to Hidden Tiles.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack {
+                Spacer()
+                livePopoverPreview
+                Spacer()
+            }
+            .padding(.vertical, 4)
+
+            hiddenTilesTray
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .abSurfaceCard(cornerRadius: ABRadius.card)
+    }
+
+    private var livePopoverPreview: some View {
+        VStack(spacing: ABSpace.s) {
+            if appearance.layout.hero {
+                HStack(spacing: ABSpace.xs) {
+                    Circle()
+                        .fill(ABDesignTokens.Colors.emerald)
+                        .frame(width: 8, height: 8)
+                    Text("Galaxy S24 · Connected")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text("85%")
+                        .font(.system(size: 11, weight: .bold).monospacedDigit())
+                        .foregroundStyle(ABDesignTokens.Colors.emerald)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .abSurfaceCard(cornerRadius: ABRadius.card)
+            }
+
+            previewDropGroup(
+                title: "Featured Row (up to 2)",
+                section: .primary,
+                tiles: appearance.layout.primary,
+                columns: 2,
+                tileHeight: 50
+            )
+
+            previewDropGroup(
+                title: "Main Grid (up to 4)",
+                section: .quad,
+                tiles: appearance.layout.quad,
+                columns: 2,
+                tileHeight: 46
+            )
+
+            previewDropGroup(
+                title: "Utility Dock (up to 3)",
+                section: .dock,
+                tiles: appearance.layout.dock,
+                columns: 3,
+                tileHeight: 34
+            )
+
+            if appearance.layout.adbRow {
+                HStack(spacing: 6) {
+                    Image(systemName: "wifi")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ABDesignTokens.Colors.cyanTeal)
+                    Text("Wireless ADB Row")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .abSurfaceCard(cornerRadius: ABRadius.control)
+            }
+
+            HStack(spacing: 6) {
+                let actions = appearance.layout.footer
+                ForEach(actions.prefix(3)) { action in
+                    Image(systemName: action.symbol)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .abSurfaceCard(cornerRadius: 6)
+                }
+                Spacer()
+                ForEach(actions.filter { $0 == .unpair || $0 == .quit }) { action in
+                    Group {
+                        if appearance.layout.footerIconsOnly {
+                            Image(systemName: action.symbol)
+                                .font(.system(size: 10.5, weight: .semibold))
+                        } else {
+                            Text(action.title)
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                    }
+                    .foregroundStyle(action == .quit ? .red : .orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .abSurfaceCard(cornerRadius: 6)
+                }
+            }
+            .padding(.top, 2)
+        }
+        .padding(ABSpace.s)
+        .frame(width: 372)
+        .background(
+            RoundedRectangle(cornerRadius: ABRadius.window, style: .continuous)
+                .fill(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier))
+        )
+        .rimHighlight(ABRadius.window, topOpacity: 0.24)
+    }
+
+    private func previewDropGroup(
+        title: String,
+        section: BentoPreviewSection,
+        tiles: [BentoTile],
+        columns: Int,
+        tileHeight: CGFloat
+    ) -> some View {
+        let gridColumns = Array(repeating: GridItem(.flexible(), spacing: ABSpace.xs), count: columns)
+        let isTargeted = dragState.targetedSection == section
+
+        return VStack(alignment: .leading, spacing: 5) {
+            if tiles.isEmpty {
+                Text("Drop a tile here (\(title))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .abSurfaceCard(cornerRadius: ABRadius.control)
+            } else {
+                LazyVGrid(columns: gridColumns, spacing: ABSpace.xs) {
+                    ForEach(tiles) { tile in
+                        previewTileCard(tile: tile, section: section, height: tileHeight)
+                    }
+                }
+            }
+        }
+        .padding(4)
+        .background(
+            RoundedRectangle(cornerRadius: ABRadius.card, style: .continuous)
+                .strokeBorder(
+                    isTargeted ? appearance.effectiveAccentColor : Color.clear,
+                    style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
+                )
+        )
+        .dropDestination(for: String.self) { items, _ in
+            guard let raw = items.first, let source = BentoTile(rawValue: raw) else { return false }
+            return moveTile(source, toSection: section, targetTile: nil)
+        } isTargeted: { targeted in
+            dragState.targetedSection = targeted ? section : (dragState.targetedSection == section ? nil : dragState.targetedSection)
+        }
+    }
+
+    private func previewTileCard(tile: BentoTile, section: BentoPreviewSection, height: CGFloat) -> some View {
+        let radius = section == .dock ? ABRadius.control : ABRadius.card
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let hue = tile.accent
+        let mult = appearance.surfaceOpacityMultiplier
+        let isHovered = dragState.targetedTile == tile
+
+        return HStack(spacing: 6) {
+            Image(systemName: tile.symbol)
+                .font(.system(size: section == .dock ? 11 : 13, weight: .semibold))
+                .foregroundStyle(hue)
+            Text(tile.title)
+                .font(.system(size: section == .dock ? 10.5 : 11.5, weight: .semibold))
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            Button {
+                hideTile(tile)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Hide \(tile.title)")
+        }
+        .padding(.horizontal, 9)
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .background(
+            ZStack {
+                shape.fill(Color.white.opacity(ABSurface.card * mult))
+                shape.fill(
+                    LinearGradient(
+                        colors: [hue.opacity(0.28 * mult), hue.opacity(0.14 * mult)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                if isHovered {
+                    shape.strokeBorder(appearance.effectiveAccentColor, lineWidth: 1.5)
+                }
+            }
+        )
+        .rimHighlight(radius)
+        .draggable(tile.rawValue)
+        .dropDestination(for: String.self) { items, _ in
+            guard let raw = items.first, let source = BentoTile(rawValue: raw) else { return false }
+            return moveTile(source, toSection: section, targetTile: tile)
+        } isTargeted: { targeted in
+            dragState.targetedTile = targeted ? tile : (dragState.targetedTile == tile ? nil : dragState.targetedTile)
+        }
+    }
+
+    private var hiddenTilesTray: some View {
+        let hidden = appearance.layout.hiddenTiles
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Hidden Tiles (drag into preview or click + to restore)")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            if hidden.isEmpty {
+                Text("Drop a tile here to hide it from the popover.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6)], spacing: 6) {
+                    ForEach(hidden) { tile in
+                        HStack(spacing: 5) {
+                            Image(systemName: tile.symbol)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(tile.accent)
+                            Text(tile.title)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Button {
+                                restoreTile(tile)
+                            } label: {
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Show \(tile.title)")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .abSurfaceCard(cornerRadius: 8)
+                        .draggable(tile.rawValue)
+                    }
+                }
+                .padding(6)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
+                .fill(Color.white.opacity(ABSurface.chrome * appearance.surfaceOpacityMultiplier))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
+                        .strokeBorder(
+                            dragState.targetedHiddenTray ? appearance.effectiveAccentColor : Color.white.opacity(ABSurface.separator),
+                            style: dragState.targetedHiddenTray ? StrokeStyle(lineWidth: 1.5, dash: [4, 3]) : StrokeStyle(lineWidth: 0.75)
+                        )
+                )
+        )
+        .dropDestination(for: String.self) { items, _ in
+            guard let raw = items.first, let source = BentoTile(rawValue: raw) else { return false }
+            hideTile(source)
+            return true
+        } isTargeted: { targeted in
+            dragState.targetedHiddenTray = targeted
+        }
+    }
+
+    private var footerSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Footer Actions")
+                .font(.headline)
+
+            Toggle("Icons only for Unpair & Quit", isOn: $appearance.layout.footerIconsOnly)
+
+            let ordered = orderedFooterActions()
+            VStack(spacing: 6) {
+                ForEach(ordered) { action in
+                    let isVisible = appearance.layout.footer.contains(action)
+                    HStack(spacing: 10) {
+                        Toggle(isOn: Binding(
+                            get: { isVisible },
+                            set: { toggleFooterAction(action, enabled: $0) }
+                        )) {
+                            HStack(spacing: 7) {
+                                Image(systemName: action.symbol)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(width: 16)
+                                    .foregroundStyle(action == .quit ? .red : (action == .unpair ? .orange : .secondary))
+                                Text(action.title)
+                                    .font(.callout)
+                            }
+                        }
+                        Spacer()
+                        if isVisible, let idx = appearance.layout.footer.firstIndex(of: action) {
+                            HStack(spacing: 4) {
+                                Button {
+                                    moveFooterAction(at: idx, delta: -1)
+                                } label: {
+                                    Image(systemName: "chevron.up")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(idx == 0)
+
+                                Button {
+                                    moveFooterAction(at: idx, delta: 1)
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(idx == appearance.layout.footer.count - 1)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .abSurfaceCard(cornerRadius: 8)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .abSurfaceCard(cornerRadius: ABRadius.card)
+    }
+
+    // MARK: Layout Mutation Helpers
+    private func capacity(for section: BentoPreviewSection) -> Int {
+        switch section {
+        case .primary: return 2
+        case .quad: return 4
+        case .dock: return 3
+        }
+    }
+
+    private func tiles(in section: BentoPreviewSection, layout: BentoLayout) -> [BentoTile] {
+        switch section {
+        case .primary: return layout.primary
+        case .quad: return layout.quad
+        case .dock: return layout.dock
+        }
+    }
+
+    private func setTiles(_ tiles: [BentoTile], in section: BentoPreviewSection, layout: inout BentoLayout) {
+        switch section {
+        case .primary: layout.primary = tiles
+        case .quad: layout.quad = tiles
+        case .dock: layout.dock = tiles
+        }
+    }
+
+    private func section(containing tile: BentoTile, layout: BentoLayout) -> (BentoPreviewSection, Int)? {
+        if let idx = layout.primary.firstIndex(of: tile) { return (.primary, idx) }
+        if let idx = layout.quad.firstIndex(of: tile) { return (.quad, idx) }
+        if let idx = layout.dock.firstIndex(of: tile) { return (.dock, idx) }
+        return nil
+    }
+
+    @discardableResult
+    private func moveTile(_ source: BentoTile, toSection targetSection: BentoPreviewSection, targetTile: BentoTile?) -> Bool {
+        if source == targetTile { return false }
+        var next = appearance.layout
+        let origin = section(containing: source, layout: next)
+        let originalTargetIdx = targetTile.flatMap { tiles(in: targetSection, layout: next).firstIndex(of: $0) }
+
+        if let origin {
+            var originList = tiles(in: origin.0, layout: next)
+            originList.remove(at: origin.1)
+            setTiles(originList, in: origin.0, layout: &next)
+        }
+
+        var destList = tiles(in: targetSection, layout: next)
+        let cap = capacity(for: targetSection)
+
+        if let originalTargetIdx {
+            if origin?.0 == targetSection {
+                let insertIdx = min(originalTargetIdx, destList.count)
+                destList.insert(source, at: insertIdx)
+                setTiles(destList, in: targetSection, layout: &next)
+            } else if destList.count >= cap {
+                let replaceIdx = min(originalTargetIdx, destList.count - 1)
+                let displaced = destList[replaceIdx]
+                destList[replaceIdx] = source
+                setTiles(destList, in: targetSection, layout: &next)
+                if let origin {
+                    var originList = tiles(in: origin.0, layout: next)
+                    originList.insert(displaced, at: min(origin.1, originList.count))
+                    setTiles(originList, in: origin.0, layout: &next)
+                }
+            } else {
+                destList.insert(source, at: min(originalTargetIdx, destList.count))
+                setTiles(destList, in: targetSection, layout: &next)
+            }
+        } else {
+            if destList.count < cap {
+                destList.append(source)
+                setTiles(destList, in: targetSection, layout: &next)
+            } else if let displaced = destList.last {
+                destList[destList.count - 1] = source
+                setTiles(destList, in: targetSection, layout: &next)
+                if let origin {
+                    var originList = tiles(in: origin.0, layout: next)
+                    originList.insert(displaced, at: min(origin.1, originList.count))
+                    setTiles(originList, in: origin.0, layout: &next)
+                }
+            }
+        }
+
+        if source == .wirelessAdb && next.adbRow {
+            next.adbRow = false
+        }
+        appearance.layout = next
+        return true
+    }
+
+    private func hideTile(_ tile: BentoTile) {
+        var next = appearance.layout
+        next.primary.removeAll { $0 == tile }
+        next.quad.removeAll { $0 == tile }
+        next.dock.removeAll { $0 == tile }
+        if tile == .wirelessAdb {
+            next.adbRow = false
+        }
+        appearance.layout = next
+    }
+
+    private func restoreTile(_ tile: BentoTile) {
+        if tile == .wirelessAdb {
+            appearance.layout.adbRow = true
+            return
+        }
+        var next = appearance.layout
+        if next.dock.count < 3 {
+            next.dock.append(tile)
+        } else if next.quad.count < 4 {
+            next.quad.append(tile)
+        } else if next.primary.count < 2 {
+            next.primary.append(tile)
+        } else {
+            next.dock[next.dock.count - 1] = tile
+        }
+        appearance.layout = next
+    }
+
+    private func orderedFooterActions() -> [FooterAction] {
+        let visible = appearance.layout.footer
+        let hidden = FooterAction.allCases.filter { !visible.contains($0) }
+        return visible + hidden
+    }
+
+    private func toggleFooterAction(_ action: FooterAction, enabled: Bool) {
+        var next = appearance.layout.footer
+        if enabled {
+            if !next.contains(action) { next.append(action) }
+        } else {
+            next.removeAll { $0 == action }
+        }
+        appearance.layout.footer = next
+    }
+
+    private func moveFooterAction(at index: Int, delta: Int) {
+        var next = appearance.layout.footer
+        let target = index + delta
+        guard next.indices.contains(index), next.indices.contains(target) else { return }
+        next.swapAt(index, target)
+        appearance.layout.footer = next
     }
 }
