@@ -2890,3 +2890,262 @@ Gate: with Buds multipointed to both, take a SIM call → Mac audio ducks to spe
 ## 6. The one thing that would make it truly seamless, and why we should not do it
 
 Samsung's real "auto switch" needs the **Samsung account + SmartThings/Easy Bluetooth** path and works only between Samsung devices. Third-party apps cannot join it. Anything we ship must be built on CoreAudio on the Mac and `BluetoothSco` on the phone — which is what §5 does. If the user wants the Apple-grade version, the only reliable route is to **make the Mac a softphone** (Route A/B in `d87736a`): then the call *is* on the Mac, the Buds stay with the Mac, and there is no handoff to get wrong. Worth saying plainly, because it is the same advice as the call-audio answer and it will come up again.
+# PHASE 4 — F3 → F7 specs (locked decisions: NLS granted, Quit red / Unpair amber)
+
+Confirmed and folded in:
+
+- **NLS granted** → F5a's answered-vs-dialing detection is the **primary** path, not a fallback. The 8 s timeout stays only as a safety net for when InCallUI posts nothing.
+- **Quit = red, Unpair = amber** → this is what F1 should already be showing; if F1 used yellow for Quit, fix it in F2's follow-up commit, not later.
+- **Manifest additions** needed by the items below are listed in §0 because three later commits are blocked without them.
+
+## 0. Manifest / permission pre-work (add now, needed by F3–F5)
+
+```xml
+<!-- F4: NetworkCallback for reconnect + boot restart -->
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+<!-- F5c: SCO routing for VoIP calls; runtime permission, request with the Calls feature -->
+<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+```
+
+`ACCESS_NETWORK_STATE` is normal-level (no prompt). `RECEIVE_BOOT_COMPLETED` is normal-level. `BLUETOOTH_CONNECT` is **runtime** on API 31+ — request it in the same flow that enables Calls, never at launch, and behave correctly when denied (SCO routing off, relay still allowed over speaker).
+
+Verify `ACCESS_NETWORK_STATE` is not already present before adding — a duplicate `<uses-permission>` is harmless but noisy.
+
+## 1. F3 — Send Tab: stable signature + AX capture (do this before F4)
+
+### 1.1 The `-1743` root cause is the ad-hoc signature, and the fix is one identity
+
+TCC keys Automation/Accessibility grants on **(bundle id + code signature)**. Ad-hoc signed builds (`codesign -s -`) get a fresh CDHash every build, so every rebuild looks like a new app and the grant is gone.
+
+Fix, once:
+
+```bash
+# 1. Is there already a usable identity?
+security find-identity -v -p codesigning
+
+# 2. If not, make a self-signed code-signing cert (no Developer Program needed)
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -keyout ab-local.key -out ab-local.crt \
+  -subj "/CN=AndroidBridge Local Dev" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=critical,codeSigning"
+security import ab-local.crt -k ~/Library/Keychains/login.keychain-db -T /usr/bin/codesign
+security import ab-local.key -k ~/Library/Keychains/login.keychain-db -T /usr/bin/codesign
+# then in Keychain Access: the cert → Trust → Code Signing: Always Trust
+```
+
+Then sign every build with it:
+
+```bash
+codesign --force --deep --sign "AndroidBridge Local Dev" \
+  --options runtime --timestamp=none \
+  "/path/to/AndroidBridge.app"
+```
+
+**Where this must live so it survives rebuilds:** `xcodegen` regenerates `Info.plist`/project files, so put it in `project.yml` — `settings.base.CODE_SIGN_IDENTITY: AndroidBridge Local Dev`, `CODE_SIGN_STYLE: Manual`, `DEVELOPMENT_TEAM: ""`. Otherwise every `xcodegen generate` silently reverts to ad-hoc and the flakiness returns.
+
+**Gate:** build twice in a row, `codesign -dvv` must show the **same** `CDHash`-stable identity (Authority line, not the individual CDHash), and the Automation prompt must not reappear. Also confirm Accessibility stays granted after a rebuild — that is the one that actually breaks the event tap.
+
+### 1.2 URL capture via Accessibility (no AppleScript, works on Firefox)
+
+New `Features/BrowserURLCapture.swift`:
+
+```swift
+struct CapturedTab { let url: URL; let bundleID: String; let method: Method
+    enum Method: String { case ax, script, title } }
+
+static func capture(bundleID: String, pid: pid_t) -> CapturedTab?
+```
+
+- `AXUIElementSetMessagingTimeout(app, 2.0)` first — without it a hung browser freezes the caller for 6 s.
+- Walk: app → `kAXFocusedWindowAttribute` → breadth-first for `kAXRoleAttribute == "AXWebArea"` → read `kAXURLAttribute`; also try `kAXDocumentAttribute` on the **window** (Safari and Chrome expose the document URL there, which is cheaper than the tree walk).
+- `kAXURLAttribute` comes back as `CFURL` *or* `String` depending on the app — handle both, and strip a trailing `#fragment` only if the URL has no other content.
+- Bounds: depth ≤ 40, visited nodes ≤ 4000, 2 s total budget. If exceeded, return `nil` — never hang the menu action.
+- Run on a background queue; the AX calls are synchronous IPC.
+
+**Bundle ids to add to the capture list** (keep the AppleScript list as fallback):
+
+```
+org.mozilla.firefox
+org.mozilla.firefoxdevelopernightly
+app.zen-browser.zen
+com.brave.Browser.beta / .nightly
+com.google.Chrome.beta / .canary
+```
+
+### 1.3 Attempt order (replaces the current AppleScript-first loop)
+
+1. frontmost app, if it is a known browser → **AX**;
+2. `lastActiveBrowserBundleID` → **AX**;
+3. any running known browser → **AX**;
+4. the same three, in order, via **AppleScript** (existing scripts; moved off the main thread — `executeAndReturnError` blocks);
+5. **window title** of the frontmost browser: strip ` - Mozilla Firefox`, ` - Google Chrome`, `and N other tabs`, ` | <site>`; require the remainder to parse as an `http(s)` URL with a dot in the host;
+6. fail loudly with the existing activity line — never open a search engine.
+
+Drop the "open Automation settings" deep link when the failure came from AX (Accessibility, not Automation) — instead name **Privacy & Security › Accessibility**, since that is the pane that actually needs the grant.
+
+### 1.4 Delivery order is backwards today
+
+Current: `if adbOnline { am start }` else WS. Flip it:
+
+1. `ConnectionManager.send(type: .handoffToAndroid, fields: ["url":…, "source":"mac"])` → if it returns `true`, done (instant, no adb, no TCC, works while casting);
+2. else if `hasActiveDevice` → `am start` **with `-d <displayId>`** in DeX (we resolve it in the `display_id` work) and `--user 0`;
+3. else the existing offline message.
+
+Also single-quote-escape stays — that part is correct and load-bearing (SEC-02).
+
+## 2. F4 — Reconnect (Mac persistence first, then Android network callbacks)
+
+### 2.1 Mac: persist the endpoint (small, high value)
+
+```swift
+struct CachedEndpoint: Codable { let host: String; let port: Int; let name: String
+                                 let lastSeen: Date; let pairedAt: Date }
+// UserDefaults key: "ab.lastEndpoint.v1"  (do NOT reuse phoneNameKey)
+```
+
+- Write on every successful handshake (`pair_ok`/first `status`), and on socket open.
+- Seed `endpoint` in `init` **before** mDNS resolves, so the first attempt is immediate instead of waiting for discovery.
+- Clear on `unpair()`.
+
+### 2.2 Mac: triggers + honest backoff
+
+- Triggers: `NSWorkspace.didWakeNotification`, `screensDidWakeNotification`, `NSApplication.didBecomeActiveNotification`, `NWPathMonitor` `.satisfied` transitions, and mDNS re-resolve. All funnel into one `attemptReconnect(reason:)` that debounces 2 s.
+- Backoff: `retries < 12 ? 1.5 s : 10 s` — **cap 10, not 20**, with ±20 % jitter, and **reset the counter** on any inbound packet, not just on connect. 20 s is what makes it feel dead.
+- A user-initiated `Reconnect` (the new menu button) must **cancel the timer and fire immediately**, and reset the counter.
+- Add `pollStatus()` every 20 s **only while `state != .connected`** and only when an endpoint is cached: one `link_ping`, and if no `link_pong` in 5 s, treat as disconnected. This is what makes the menu bar stop lying.
+
+### 2.3 Android: the phone must know the link died
+
+The phone is the **server** (`:8765`), so "reconnect" means: rebind the listener, re-register NSD, and re-arm foreground behaviour.
+
+```kotlin
+cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+    override fun onAvailable(network: Network) { restartBridgeTransport(reason = "net-available") }
+    override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) { ... }
+    override fun onLost(network: Network) { pauseTransport(reason = "net-lost") }
+})
+```
+
+- `restartBridgeTransport()`: acquire a `PARTIAL_WAKE_LOCK` for **15 s only**, verify the WS listener is bound (rebind if not), re-register `NsdServiceInfo` (NSD registration **does** survive network changes unreliably — always re-register), then release.
+- `pauseTransport()`: stop retrying immediately instead of burning attempts against a dead interface.
+- **`BOOT_COMPLETED` receiver** → if any of SMS/Calls/Notifications were enabled at last shutdown (persist the tri-state), start `BridgeService`. Today a reboot leaves the service down until the app is opened, which is the single biggest "I had to touch my phone" cause.
+- Persistent notification gains a **Reconnect** action that calls the same `restartBridgeTransport()`.
+- **Do not** silently request `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`. Offer it in Settings with a one-line explanation; silent requests are a Play policy problem and users rightly distrust them. Note Samsung additionally kills background sockets aggressively — mention "Battery → Unrestricted" in that same row.
+
+## 3. F5 — Calls: phases, cleanup, watchdog (NLS is primary)
+
+### 3.1 Phase model, one field, backwards compatible
+
+`CALL_STATE` keeps `"state"` and gains `"phase"`:
+
+```kotlin
+enum class CallPhase { IDLE, RINGING, DIALING, ACTIVE, HELD }
+```
+
+- `onCallOffhook` → emit `phase = "dialing"` (never `"active"`).
+- NLS promotes to `ACTIVE`: watch `com.samsung.android.incallui`, `com.android.dialer`, `com.google.android.dialer`; a `CATEGORY_CALL` notification that is ongoing **and** (`extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER)` on API 29+ **or** `when` advancing between notifications) ⇒ `ACTIVE`.
+- Demote to `HELD` when the InCallUI notification loses the chronometer but the call is still OFFHOOK.
+- `ACTIVE → IDLE` on `CALL_STATE_IDLE`, `PHONE_STATE` idle, **or** the InCallUI notification disappearing *and* `TelephonyManager.callState == IDLE` on re-query.
+- Mac timer: `.dialing` shows a static `0:00` with a grey label, `.active` starts `CallState.shared.timer`. Only `.active` counts as "in a call" for the audio handoff in `cf97fde`.
+- Safety net: OFFHOOK with no promotion for 8 s → `ACTIVE`, log `call_phase source=timeout`.
+- **Log every transition** `call_phase from=… to=… source=nls|state|timeout` — this is what makes the next bug report one line instead of a matrix.
+
+### 3.2 Stuck banner / stuck timer
+
+- Persist the notification id (`call-<UUID>`) on `CallState`; `handleCallEnded()` calls `removeDeliveredNotifications(withIdentifiers:)` **and** `removePendingNotificationRequests(withIdentifiers:)`, then sets `.idle`. If F1 deleted any identifiers, this is the one place they must come back — keep the id, it costs nothing and it is the whole fix.
+- Clear on **any** transition to `.idle`, not only on `call_ended`.
+- **Watchdog:** phone sends `call_state` every 5 s while `phase != IDLE`; Mac forces `.idle` after 15 s of silence and logs `call_watchdog fired`. This kills the whole class of "stuck", not one instance.
+
+### 3.3 VoIP two-way audio (F5d in `d87736a`)
+
+Unchanged, and NLS being granted makes the gate cheap: InCallUI notification present ⇒ telephony ⇒ relay stays off and the Mac shows "Mic unavailable during SIM call". Otherwise relay on with Opus + 60 ms jitter buffer.
+
+## 4. F6 — SMS: threads, unread, honest truncation
+
+### 4.1 Schema
+
+`queryBox` projection: `_ID, THREAD_ID, ADDRESS, BODY, DATE, READ, TYPE`.
+Frames: `sms_history` gains `message_id, thread_id, read, direction`; new `sms_threads`, `sms_read_state`, `sms_truncated`, `sms_mark_read`.
+`Packet.kt`: five constants; existing frames keep their shape (additive only).
+
+### 4.2 Paging, because 500-per-box silently truncates
+
+Replace "500 newest per box" with:
+
+1. `sms_threads` first: one query over `content://mms-sms/conversations` for `thread_id, snippet, date, message_count, read`;
+2. messages loaded **per thread** on demand: `WHERE thread_id = ? ORDER BY date DESC LIMIT 50 OFFSET n`;
+3. when `OFFSET + 50 >= message_count`, emit `sms_truncated {thread_id, shown, total}`.
+
+Group by `thread_id`, never by address — group MMS has multiple senders per thread and address-keying splits conversations.
+
+### 4.3 Read state, and the honest limit
+
+- **Reading** works: `READ` + `THREAD_ID` with `READ_SMS`.
+- **Live updates:** register a `ContentObserver` on `content://sms` and emit `sms_read_state {thread_id, read}` on change. That is what makes the Mac's red dots truthful without polling.
+- **Writing** stays impossible for a non-default SMS app (`ContentResolver.update()` returns **0 rows, no exception**). So:
+  - "Mark all as read" = **delegated**: `Intent.ACTION_VIEW` on `content://mms-sms/conversations/<thread_id>` (per unread thread, sequentially with a short delay), then re-query and push `sms_read_state`.
+  - One busy thread ⇒ one intent. Many ⇒ show a chooser sheet listing them, not 40 intents fired at once.
+  - Log `sms_mark_read outcome=delegated|blocked` so it is never a silent no-op.
+  - Never claim success from the Mac side; the checkmark follows the phone's re-query.
+
+### 4.4 The UI (Apple Messages layout, glass on chrome only)
+
+- Three-pane: thread list (`sms_threads`) → conversation → composer. Unread dot (7 pt, red) + `.bold()` body on `read == false && direction == "in"`; unread count in the thread row only.
+- Day dividers from local `Calendar.startOfDay`, `pinnedViews: [.sectionHeaders]`. Group consecutive same-sender bubbles within 2 min; tail on the last only; timestamp only under the group.
+- Bubbles solid (`UnevenRoundedRectangle`, max 72 % width); **composer, toolbar and send button** get `.glassEffect(.regular.interactive(), in: .capsule)`. Bubbles stay opaque — glass bubbles are illegible over photos, and Apple's own aren't glass.
+- Fail-safe rendering: an empty `body` after trim renders as an attachment placeholder, not a blank bubble (MMS bodies are empty by design).
+
+## 5. F7 — Liquid Glass: one blur per stack
+
+### 5.1 The actual defect
+
+`LiquidGlassStyle.swift:108` and `:240` put `NSVisualEffectView(material: .underWindowBackground)` behind the glass. Glass samples what is behind it; blur behind glass produces grey mush and no amount of `tintColor` recovers it.
+
+### 5.2 Window backdrop (macOS 26+)
+
+```swift
+window.isOpaque = false
+window.backgroundColor = .clear
+window.hasShadow = true
+window.titlebarAppearsTransparent = true
+window.titleVisibility = .hidden
+window.styleMask.insert(.fullSizeContentView)
+// root
+let glass = NSGlassEffectView(frame: window.contentLayoutRect)
+glass.cornerRadius = 0            // let the window's clip do the rounding
+glass.contentView = hostingView   // SwiftUI content lives INSIDE the glass
+window.contentView = glass
+```
+
+Keep `NSVisualEffectView` **only** in the `< macOS 26` branch. One blur, one layer, window clear.
+
+### 5.3 Rules, in priority order
+
+1. **Never** glass on top of glass. Nested `.glassEffect` = double sample = the current look.
+2. Glass is for **chrome**: title bars, toolbars, composer, buttons, popover shell, HUD panels. Content (message bubbles, file rows, card bodies) stays solid/semi-opaque.
+3. `interactive: true` on **controls** only; `false` on containers, backdrops and the popover shell (interactive containers add tracking areas and swallow hover — your current split is correct, do not "fix" it).
+4. Wrap sibling glass in **`GlassEffectContainer(spacing:)`** so adjacent shapes merge; without it each chip gets its own halo.
+5. **Mirror/DeX surfaces: no glass at all.** Video under a glass window is a compositing cost and looks wrong; keep those solid black. Same for the webcam feed.
+6. Honour `NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency` → swap glass for `NSColor.windowBackgroundColor` in the **same** commit. Same for "Increase Contrast".
+7. Third-party Liquid Glass libraries: **no**. They reimplement the material and cannot track parallax, lensing, Reduce Transparency, or the next macOS release.
+
+### 5.4 Commits and gates
+
+1. `feat(ui): clear window backdrop + NSGlassEffectView root` (macOS 26 branch only)
+2. `feat(ui): GlassEffectContainer for grouped controls`
+3. `fix(ui): reduce-transparency + increase-contrast fallbacks`
+4. `chore(ui): interactive audit` — assert control-by-control
+
+Gate: idle CPU **< 3 %** with the menu bar popover closed, no GPU regression in Instruments when scrolling the SMS list, and Reduce Transparency on ⇒ **zero** glass surfaces remain (verify by screenshot diff, not by eye).
+
+## 6. Where the earlier "cleanup" items land
+
+You asked whether the leftovers can be folded in now or later. Split them:
+
+**Now (blocking or nearly free):** the three manifest permissions in §0; `Packet.kt` constants; `NSAppleScript` moved off the main thread (F3 touches that file anyway); delete the dead `Restart` path completely once `Reconnect` exists; the two sed copies of the DeX `display_id` query collapsed into `resolveDeXDisplayId` (that one belongs with the drag work, not here).
+
+**Later, as one dedicated `chore(build): cleanup` commit after F7:** unused imports, the orphaned `NSVisualEffectView` helpers if the 26-only path lands cleanly, duplicate window-configuration code between `configureStandardWindow` and `register` (they currently set `collectionBehavior` twice — F2 should have collapsed them; if not, do it there), and any `@available` branches left unreachable once the minimum target is raised.
+
+Rationale for splitting: cleanup commits that ride along with behaviour fixes make a bisect useless. One `chore` commit at the end costs nothing and keeps F3–F7 revertable individually.
