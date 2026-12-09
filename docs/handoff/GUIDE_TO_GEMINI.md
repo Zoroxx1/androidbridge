@@ -2753,3 +2753,80 @@ Do them in this order — each one is independently revertable, and the early on
 Report per step, and for F2 specifically: open each window type while Safari is full-screen and tell me whether the Space holds. That single test decides whether the AppKit pattern is right, and everything in F7 is wasted effort if it is wrong.
 
 One thing I need from you before F5: **is `NotificationListenerService` currently granted and enabled?** The answered-vs-dialing heuristic depends on it, and if it is off the fallback is the 8 s guess.
+# PHASE 4 — CALL AUDIO, FINAL: how to actually get Apple-grade two-way audio (three routes, one recommendation)
+
+You said "any technique, clever engineering". So here is the full sweep — including the four clever things that do not work, so nobody spends a week on them — and then the three routes that *do*.
+
+## The wall, stated precisely
+
+To put a **SIM call's far end** into the Mac you need one of these to give you the downlink audio. All are closed on retail Android:
+
+| Technique | Why it fails |
+|---|---|
+| `MediaRecorder.AudioSource.VOICE_CALL` / `VOICE_DOWNLINK` | `CAPTURE_AUDIO_OUTPUT` — signature permission, system apps only |
+| `AudioPlaybackCapture` (API 29+) | explicitly excludes `USAGE_VOICE_COMMUNICATION`; and InCallUI denies `ALLOW_CAPTURE_BY_*` anyway |
+| Mac as Bluetooth HFP sink | HFP is Classic profile; CoreBluetooth is BLE-only, no public AG/HF API on macOS |
+| Self-managed `ConnectionService` | owns audio only for calls *it* places — it cannot adopt a SIM call |
+| Samsung "Call & text on other devices" | gated on Samsung account + SmartThings internals |
+| Root + Magisk audio module | works, but out of bounds for this project and voids Knox/security |
+
+Capture `VOICE_COMMUNICATION` and you get **the phone's mic**, i.e. the user's own voice — which is why wiring `startAudio()` today would be actively worse than nothing. That is not a bug, it is the permission model.
+
+**Therefore: do not try to extract the call. Move the call to somewhere we own the audio.** Three ways, in order of how much I recommend them.
+
+## Route A — VoIP-first (free, no permissions, ships first)
+
+For WhatsApp / Signal / Telegram / Meet / any VoIP app, the audio is ordinary app audio on `MODE_IN_COMMUNICATION`. Capture is legal, full duplex, both directions. **The existing 16 kHz relay works here today** — it is simply never started.
+
+What to build:
+- Gate: relay enabled **only** when the active call is not telephony. Detect Samsung InCallUI presence via the `NotificationListenerService` (same signal as F5a) → telephony ⇒ relay off, Mac shows "Mic unavailable during SIM call".
+- Wire `startAudio()` on accept and on dial-out for VoIP calls (the missing call sites you found).
+- **Quality, and this is what makes it feel Apple instead of walkie-talkie:**
+  - **Opus, not raw PCM.** 16 kHz mono PCM is 32 KB/s per direction and glitches on any hiccup. Opus @ 24 kbps ≈ 3 KB/s with FEC and PLC — an order of magnitude more robust. Android `MediaCodec` encoder + `AVAudioConverter`/`AudioToolbox` on the Mac; both ship in the OS, no dependency.
+  - **Jitter buffer.** Target 60 ms, adaptive 40–120 ms, drop-oldest on overrun, PLC on underrun. Without this, a 20 ms frame cadence over WebSocket always eventually clicks.
+  - **Sequence numbers + timestamps** on the binary frame header. Current frames are headerless PCM — no way to detect loss or reorder.
+  - **AEC on the phone** (already enabled) **and** a Mac-side echo guard: mute the Mac mic while the Mac speaker is active is *not* needed if AEC is good; keep phone AEC on and add Mac-side `AVAudioUnitEQ` high-pass at 120 Hz to kill room rumble.
+  - **Clock drift:** fixed 20 ms cadence drifts against the Mac's output clock; the jitter buffer handles it, do not resample per-frame.
+- UI: ring on Mac, accept/decline, mute, hold where the app supports it, DTMF where supported, live call timer, "audio on Mac" chip. That is the Continuity feel, and it is achievable **today**.
+
+**Ship Route A.** It is the only route with zero cost, zero permissions, and no new hardware.
+
+## Route B — keep the carrier number, via SIP forwarding (works, costs ~$1–3/mo + minutes)
+
+If the requirement is "my real phone number rings on my Mac", the trick is to stop trying to read the SIM call and instead **make the call arrive as VoIP**:
+
+1. User gets a SIP/VoIP number (any provider: Twilio, Telnyx, local SIP trunk).
+2. When "Calls on Mac" is on, the app enables **conditional call forwarding** on the SIM to that SIP number (we can set it from the app with a `*21*<number>#`–style MMI code via `TelecomManager.placeCall`, or guide the user to it).
+3. Our app registers the SIP trunk (WebRTC/PJSIP in-process) so the forwarded call arrives as **app audio** — Route A's pipeline, with the carrier number.
+4. Outgoing: place via SIP with the SIM number as caller-ID (needs provider support for verified caller-ID; most offer it).
+5. Turn forwarding off when the Mac disconnects — and **that must be bulletproof**, because leaving it on silently sends calls to voicemail when the Mac is off. Fail-safe: verify forwarding state on every reconnect and clear it on `onDestroy`.
+
+Cost and caveats: forwarding is charged by your carrier, and there is one ring of delay. But it is genuinely Continuity-grade, requires no root, no signature permission, and no hardware.
+
+## Route C — hardware HFP bridge (real SIM audio, no permissions, ~$5–15)
+
+The only way to get **true far-end audio of a real SIM call** without root. Exploit the one channel Android *does* allow: **Bluetooth SCO**. Android will happily route a cellular call's audio to a paired HFP headset. So build/use a device that presents as an HFP **headset** to the phone and forwards the PCM to the Mac over Wi-Fi:
+
+- Board: ESP32 (ESP-ADF has an HFP HF example) or a BM83/CSR-based "Bluetooth audio receiver" module with a PCM/I2S out.
+- Firmware: HFP HF ↔ Wi-Fi/UDP with a tiny framed protocol; ~50 lines beyond the vendor example.
+- Phone sees an ordinary headset; call audio (both directions) goes over SCO to the dongle; dongle forwards to the Mac; our app only has to add a second audio source on the Mac side.
+
+No root, no signature permission, real number, real far-end audio, works on any Android. Downside: it is hardware, and it is the only route where we cannot fix a user's problem with a software update.
+
+## Recommendation
+
+1. **Route A now** — it is the Apple-like experience for the calls people actually make on a Mac, and it is two call sites plus Opus and a jitter buffer.
+2. **Route B** if the SIM number is a hard requirement and a small monthly fee is acceptable. Offer it as a *setting*, clearly priced, with forwarding auto-revert.
+3. **Route C** only if both the SIM number and zero monthly cost are hard requirements — then it is one dongle per user, and we document which one.
+4. **Never** ship a "Mac call audio" toggle that silently captures the phone mic during a SIM call. That is worse than no feature, and it would be the one thing users would call a bug forever.
+
+## Commit plan for Route A (F5d, after F5a/F5b)
+
+| # | Commit | Scope |
+|---|---|---|
+| 1 | `feat(call): gate audio relay to non-telephony calls` | InCallUI detection via NLS; `startAudio()` on accept and dial-out; Mac shows mic-unavailable reason during SIM calls |
+| 2 | `feat(call): Opus + framed audio packets` | replace raw PCM with Opus 16 kHz @ 24 kbps, `[seq][ts][len]` header, `Packet.AUDIO_START` unchanged |
+| 3 | `feat(call): jitter buffer 60 ms adaptive 40–120` | Mac-side, PLC on underrun, drop-oldest on overrun |
+| 4 | `feat(call): Continuity-style call UI` | ring/accept/decline/mute/timer/audio-on-Mac chip; no new window class (an `NSPanel`, per §2) |
+
+Gate: a 5-minute WhatsApp/Signal call with audio in both directions, no clicks, no drift, and **during an active Mirror cast** — if the cast fps drops or the audio gaps, the frame pacing is wrong (Opus should make this *better* than today, not worse).
