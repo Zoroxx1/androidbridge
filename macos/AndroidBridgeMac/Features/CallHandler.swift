@@ -708,6 +708,7 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         tabView.addTabViewItem(contactsTab)
         tabView.addTabViewItem(keypadTab)
 
+        LiquidGlassAppKit.configureGlassWindowAppearance(p)
         p.contentView = LiquidGlassAppKit.makeWindowBackground(frame: initialRect, contentView: tabView)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             p,

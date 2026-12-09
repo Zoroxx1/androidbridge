@@ -500,13 +500,13 @@ final class NotificationsPanel: NSObject {
     }
 
     private func buildWindow() {
-        let hosting = NSHostingController(rootView: NotificationsCenterView())
-        hosting.sizingOptions = [.minSize]
-        let win = NSPanel(contentViewController: hosting)
+        let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: NotificationsCenterView())
+        let win = NSPanel(contentViewController: controller)
         win.title = "Notifications"
         win.styleMask = [.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = false
+        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
             autosaveName: "ABNotificationsWindow",

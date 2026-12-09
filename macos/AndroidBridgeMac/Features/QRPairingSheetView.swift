@@ -426,13 +426,14 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
             AppVisibilityCoordinator.shared.presentWindow(existing)
             return
         }
-        let hosting = NSHostingController(rootView: QRPairingSheetView { [weak self] in
+        let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: QRPairingSheetView { [weak self] in
             self?.window?.close()
         })
-        let win = NSWindow(contentViewController: hosting)
+        let win = NSWindow(contentViewController: controller)
         win.title = "Pair via QR Code"
         win.titlebarAppearsTransparent = true
         win.delegate = self
+        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
             autosaveName: "ABQRPairingWindow",

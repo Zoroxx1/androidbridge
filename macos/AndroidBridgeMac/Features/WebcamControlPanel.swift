@@ -305,6 +305,7 @@ final class WebcamControlPanel: NSObject {
             glassControlsCard.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor, constant: -14),
         ])
 
+        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         win.contentView = LiquidGlassAppKit.makeWindowBackground(frame: initialRect, contentView: contentHost)
         AppVisibilityCoordinator.shared.register(
             win,

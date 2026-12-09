@@ -425,11 +425,11 @@ final class SmsWindow {
 
     func show() {
         if window == nil {
-            let hosting = NSHostingController(rootView: SmsView())
-            hosting.sizingOptions = [.minSize]
-            let newWindow = NSWindow(contentViewController: hosting)
+            let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: SmsView())
+            let newWindow = NSWindow(contentViewController: controller)
             newWindow.title = "Messages"
             newWindow.titlebarAppearsTransparent = true
+            LiquidGlassAppKit.configureGlassWindowAppearance(newWindow)
             AppVisibilityCoordinator.shared.configureStandardWindow(
                 newWindow,
                 autosaveName: "ABSmsWindow",

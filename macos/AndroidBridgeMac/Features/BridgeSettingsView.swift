@@ -52,12 +52,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
 
         let rootView = BridgeSettingsView(nav: navState)
-        let hosting = NSHostingController(rootView: rootView)
-        hosting.sizingOptions = [.minSize]
-        let win = NSWindow(contentViewController: hosting)
+        let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: rootView)
+        let win = NSWindow(contentViewController: controller)
         win.title = "AndroidBridge Settings"
         win.titlebarAppearsTransparent = true
         win.delegate = self
+        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
             autosaveName: "ABSettingsWindow",

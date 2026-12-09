@@ -116,10 +116,15 @@ private struct LiquidGlassWindowVisualEffect: NSViewRepresentable {
 
 struct LiquidGlassWindowBackdropModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        if reduceTransparency {
+        if reduceTransparency || contrast == .increased {
             content.background(Color(nsColor: .windowBackgroundColor))
+        } else if #available(macOS 26.0, *) {
+            // macOS 26+ windows host SwiftUI content inside a single `NSGlassEffectView` root
+            // (and `NSPopover` supplies its own shell) — never stack `NSVisualEffectView` behind glass.
+            content
         } else {
             content.background(
                 ZStack {
@@ -220,10 +225,13 @@ enum LiquidGlassAppKit {
         return vev
     }
 
-    /// Creates a standard behind-window Liquid Glass vibrancy backdrop for AppKit `NSWindow`s
-    /// (never used over live video surfaces).
+    /// Creates a behind-window Liquid Glass root view for AppKit `NSWindow`s:
+    /// `NSGlassEffectView` on macOS 26+, `NSVisualEffectView` ONLY on macOS 15, or solid
+    /// `NSColor.windowBackgroundColor` when Reduce Transparency / Increase Contrast is enabled.
+    /// Never used over live video surfaces (Mirror / DeX / Webcam Feed).
     static func makeWindowBackground(frame: NSRect, contentView innerContent: NSView? = nil) -> NSView {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         if reduce {
             let plain = NSView(frame: frame)
             plain.wantsLayer = true
@@ -236,6 +244,18 @@ enum LiquidGlassAppKit {
             }
             return plain
         }
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: frame)
+            glass.style = .regular
+            glass.cornerRadius = 0
+            glass.autoresizingMask = [.width, .height]
+            if let innerContent {
+                innerContent.frame = glass.bounds
+                innerContent.autoresizingMask = [.width, .height]
+                glass.contentView = innerContent
+            }
+            return glass
+        }
         let vev = NSVisualEffectView(frame: frame)
         vev.material = .underWindowBackground
         vev.blendingMode = .behindWindow
@@ -247,6 +267,52 @@ enum LiquidGlassAppKit {
             vev.addSubview(innerContent)
         }
         return vev
+    }
+
+    static func configureGlassWindowAppearance(_ window: NSWindow) {
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        if !reduce, #available(macOS 26.0, *) {
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.hasShadow = true
+        } else if reduce {
+            window.isOpaque = true
+            window.backgroundColor = .windowBackgroundColor
+        }
+    }
+
+    static func applyGlassWindowRoot(to window: NSWindow, contentView innerContent: NSView) {
+        configureGlassWindowAppearance(window)
+        let frame = window.contentView?.bounds ?? window.frame
+        window.contentView = makeWindowBackground(frame: frame, contentView: innerContent)
+    }
+
+    static func makeGlassWindowController<Content: View>(rootView: Content) -> NSViewController {
+        GlassHostingContainerController(rootView: rootView)
+    }
+}
+
+@MainActor
+private final class GlassHostingContainerController<Content: View>: NSViewController {
+    private let hosting: NSHostingController<Content>
+
+    init(rootView: Content) {
+        let hc = NSHostingController(rootView: rootView)
+        hc.sizingOptions = [.minSize]
+        self.hosting = hc
+        super.init(nibName: nil, bundle: nil)
+        addChild(hc)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        self.view = LiquidGlassAppKit.makeWindowBackground(
+            frame: NSRect(x: 0, y: 0, width: 640, height: 480),
+            contentView: hosting.view
+        )
     }
 }
 

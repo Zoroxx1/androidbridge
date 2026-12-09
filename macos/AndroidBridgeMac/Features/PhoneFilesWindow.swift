@@ -395,7 +395,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             progressBar.widthAnchor.constraint(equalToConstant: 150),
         ])
 
-        win.contentView = root
+        LiquidGlassAppKit.applyGlassWindowRoot(to: win, contentView: root)
     }
 
     // ------------------------------------------------------------- Directory & Search
