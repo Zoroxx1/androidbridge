@@ -3545,3 +3545,188 @@ That single change is most of the "flat vs luminous" gap on the popover, and it 
 **Gate for P2c, and it is the one that matters:** with the window inactive and a photo wallpaper behind, you must be able to **read wallpaper detail through the window body**. If you cannot, the fill is still there — run the audit again rather than adding more glass on top. That is the mistake that got us here.
 
 **Gate for P5:** screenshot the Keypad next to Apple's Phone app at the same window size. Digits round, no box around the number, one Call capsule, no ghost behind it.
+# PHASE 5S — "liquid, not frosty", the popover defects, and a real Appearance & Layout customiser
+
+Screenshots: popover at `2.42.34`, Messages over wallpaper at `3.08.32`. Both are diagnostic.
+
+## 1. Why it reads frosty — four opacity sources stacked, and only one of them is the glass
+
+"Frosty" is not a glass setting. It is what you get when the blur has **nothing legible behind it** because we keep pouring translucent white on top. In the Messages screenshot the window body is a flat lavender-grey with zero wallpaper detail. Count the layers:
+
+| Layer | Current | Effect |
+|---|---|---|
+| `NSGlassEffectView` blur | system radius, not tunable | gives the frost texture |
+| `ABSurface.chrome` on the root hosting view | white 0.045 | milks it |
+| card fills (`ABSurface.card`) | white 0.055 | milks it again |
+| `List`/`ScrollView` default background | `controlBackgroundColor` | opaque in dark mode |
+
+Three of those four are ours and all three are removable. The system blur is the only one you cannot dial, so **the transparency knob is the content fills plus `tintColor`, never the blur.**
+
+### 1.1 The target, stated numerically so it is testable
+
+Apple's own materials land at roughly: window body **0.70–0.75** effective opacity over the desktop; sidebars **0.60**; HUD glass **0.45**. You want "a bit more transparent than Mac UI, but not odd" — that is **0.55–0.60 for window bodies**, walls of glass never below 0.45, content cards 0.65 so text stays legible.
+
+Gate: screenshot a fixed window region and the same wallpaper pixels beside it, sample three RGB points, and the window must be **within 45–60 % of the wallpaper's luminance**, not the current ~12 %. If it is still ~12 %, a fill is still winning — run `auditLayers` from `e0090db` §1.1 rather than adding more glass.
+
+### 1.2 The three changes that produce "liquid"
+
+**(a) `style = .clear` for window roots, `.regular` for chrome only.**
+
+```swift
+let glass = NSGlassEffectView(frame: window.contentLayoutRect)
+glass.style = .clear                 // window body: closest to water
+glass.cornerRadius = ABRadius.window
+
+// and a whisper of tint so it reads as *our* surface, not raw wallpaper
+glass.tintColor = NSColor(name: nil) { appearance in
+    appearance.isDark
+        ? NSColor.white.withAlphaComponent(0.030)      // lift, don't milk
+        : NSColor.black.withAlphaComponent(0.012)       // settle, don't grey
+}
+```
+
+`.clear` over `.regular` is the single biggest step, and it is one word. If `.clear` is unavailable in your SDK, emulate it: keep `.regular` and set `tintColor` to the wallpaper's *average* colour at 4 % — but try `.clear` first.
+
+**(b) Delete the root fill. The hosting view must be transparent.**
+
+```swift
+hostingView.wantsLayer = true
+hostingView.layer?.backgroundColor = .clear        // was ABSurface.chrome
+hostingView.layer?.isOpaque = false
+```
+
+`ABSurface.chrome` moves from "behind the glass" to "inside cards only". That is the difference between a window and a card, and right now we have neither.
+
+**(c) Kill the scroll/list background everywhere.**
+
+```swift
+List { … }.scrollContentBackground(.hidden)
+ScrollView { … }.background(Color.clear)
+NSScrollView: hasVerticalScroller = true, drawsBackground = false, backgroundColor = .clear
+```
+
+AppKit's `NSScrollView` defaults to `drawsBackground = true` with `controlBackgroundColor`. Any window that still looks opaque after (a) and (b) has this.
+
+### 1.3 New surface scale, replacing `ABSurface`
+
+```swift
+enum ABSurface {
+    // opacity ladder — the ONLY knob for "frostiness"
+    static let glassTint   = 0.030      // window root tint (see 1.2a)
+    static let chrome      = 0.020      // toolbars inside the window
+    static let card        = 0.040      // cards on glass
+    static let cardHover   = 0.065
+    static let cardActive  = 0.085
+    static let content     = 0.30       // dense text areas: OVER glass, never opaque
+    static let separator   = 0.080      // 1 px hairlines, never .separatorColor
+}
+```
+
+Rules that follow: no value above 0.30 anywhere on a window; `content` is for message bodies and file grids only; `separatorColor` is banned (it is opaque and shows as a hard line on glass — use the 0.08 white hairline).
+
+### 1.4 Glass intensity as a user setting, not a constant
+
+Three presets, default **Liquid**:
+
+| Preset | root style | tint | fills | looks like |
+|---|---|---|---|---|
+| **Solid** | none (plain `NSView` + `windowBackgroundColor`) | — | 0.85 | classic Mac window, maximum legibility |
+| **Liquid** *(default)* | `.clear` | 0.030 | above | slightly airier than system |
+| **Water** | `.clear` | 0.010 | ×0.6 | maximum wallpaper show-through, for demo screenshots |
+
+Same enum drives the Reduce Transparency override (§Phase 5 P9) — if the accessibility flag is on, everything renders as **Solid** regardless of the user's choice. That is correct behaviour, not a bug.
+
+## 2. Popover defects, straight off screenshot `2.42.34`
+
+Numbered because each is a separate commit-sized fix.
+
+**2.1 Footer truncation is now worse — `Setti…`, `Pair…`, `Rec…`.** My earlier "shorten the labels" advice was wrong: `Pair QR` → `Pair…` means the *available width shrank*, not the label. Cause: five buttons + five paddings + two spacers in 372 − 2×14 pt, with `HStack` distributing by intrinsic size and every label `.lineLimit(1)`. Fix structurally:
+
+```
+[ ⚙ ] [ qrcode ] [ ↻ ]         [ Unpair ]  [ Quit ]
+  28pt   28pt   28pt              text        text
+```
+
+Three icon-only buttons (`.help("Settings…")` for tooltips, which is Mac-correct), then `Divider()` at 0.08 white and 12 pt vertical inset, then the two destructive text buttons. Total ≈ 300 pt at 12 pt text — comfortable, no ellipses possible because nothing can shrink. `Reconnect` in particular must be **icon + tooltip**; a truncated verb is the worst of both.
+
+**2.2 `Connect Wireless ADB` row: the `USB → Wi-Fi` chip is clipped and overlaps.** It is a trailing `Capsule` label inside a row whose leading text is unbounded. Two fixes, apply both: give the chip `.layoutPriority(1)` **and** make the row's leading text `.lineLimit(1).truncationMode(.tail)` so it degrades instead of the chip; better still, **delete the chip** — it carries no state, it is decoration. Keep `wifi` + `Connect Wireless ADB` + a trailing `chevron.right` when it opens a sheet.
+
+**2.3 Battery ring overlaps the hero card's edge and the 95 % label sits outside the ring.** In `2.42.34` the ring straddles the card boundary (it looks like a lollipop hanging off the right edge). Fix: the ring is a **48 pt** view inside the hero card with 12 pt trailing padding, `strokeBorder` not `stroke` (so the 4 pt arc stays inside bounds), and the percentage label 11 pt **centred inside** the ring, not beside it. Card height then drives the ring size — do not hardcode it.
+
+**2.4 Hero subtitle wraps to two lines and centres oddly.** `Notification · Google · just now` is long. `.lineLimit(1)`, `.truncationMode(.middle)` and drop the `just now` relative suffix when the line is tight — or show `Notification · Google` and put the age in the header row next to `Connected`. Relative timestamps belong in one place per screen.
+
+**2.5 Alerts badge escapes its tile.** The red `1` sits half outside the tile's rounded rect and half over the tile above. Fix: badge as an overlay **inside** the tile's clip shape, inset 6 pt from top-trailing, `Capsule()` 16 pt min width, `.font(.caption2.weight(.bold))`, and `.zIndex(1)` *inside* the tile rather than above it.
+
+**2.6 Tile fills are still flat.** From `e0090db` §2.6 — but with the numbers now: `LinearGradient([hue.opacity(0.30), hue.opacity(0.16)])` over `ABSurface.card`, `RimHighlight(ABRadius.card)` on top. On `2.42.34` the green Mirror tile is at roughly 0.85 alpha, so it reads as plastic; 0.30 reads as Control Center.
+
+**2.7 Tile label hierarchy is inconsistent.** Mirror/DeX have two lines (`Screen Mirror` + `Live Display`), the 4-up have one. Either give all 4-up tiles a subtitle (they qualify: `Messages` + message count, `Calls` + last call, `Webcam` + resolution) or drop the 2-up subtitles. Pick **add subtitles** — it uses space you already have and it is what Control Center does.
+
+**2.8 No focus ring on open** (from `5c6b975` §3 item 2) — still worth verifying after the footer rebuild, since a new button order changes the initial first responder.
+
+## 3. Appearance & Layout customiser (new Settings tab)
+
+This is a real feature and the model must be settled before any UI, because layout state is user data.
+
+### 3.1 Data model
+
+```swift
+enum BentoTile: String, Codable, CaseIterable {
+    case mirror, dex, messages, alerts, calls, webcam, files, sendFile, sendTab, wirelessAdb
+}
+enum FooterAction: String, Codable, CaseIterable {
+    case settings, pairQR, reconnect, unpair, quit
+}
+struct BentoLayout: Codable, Equatable {
+    var hero: Bool = true                       // hero card can be hidden entirely
+    var primary: [BentoTile] = [.mirror, .dex]              // 2-up
+    var quad:    [BentoTile] = [.messages, .alerts, .calls, .webcam]  // 4-up
+    var dock:    [BentoTile] = [.files, .sendFile, .sendTab]          // 3-up
+    var adbRow:  Bool = true
+    var footer:  [FooterAction] = [.settings, .pairQR, .reconnect, .unpair, .quit]
+    var footerIconsOnly: Bool = false           // force icon mode for narrow setups
+}
+```
+
+- Persist as JSON under `ab.bentoLayout.v1`. **Absent key ⇒ exactly today's layout**, so existing users see no change.
+- Cap sizes (2 / 4 / 3) but allow swap and hide: a tile dragged out of a slot leaves an empty slot, which renders as a **dashed placeholder in edit mode only** and is invisible in normal use.
+- `wirelessAdb` in a grid slot is legal; `hero` off moves the ring into the footer.
+
+### 3.2 Settings › "Appearance & Layout" tab
+
+Three sections, no new window:
+
+1. **Appearance** — `System / Light / Dark` segmented (`window.appearance = nil / .aqua / .darkAqua`), **Accent** colour well (`NSColor.controlAccentColor` override via `.tint()`), and **Glass** = the three presets from §1.4. All three apply live via a single `ABAppearance.shared` observable object, so no relaunch.
+2. **Layout** — a live 372 pt **preview** of the popover that you drag tiles around in, using `.draggable(tile.rawValue)` + `.dropDestination(for: String.self)`. Reordering *in the preview*, not on the real popover — the popover is a transient surface and SwiftUI drag inside an `NSPopover` is unreliable (the popover closes on drag-out). Below the preview: `Reset to Default`. Footer editor: a list of the five actions with a drag handle, checkmarks to hide, and the `Icons only` toggle.
+3. **Behaviour** — existing toggles stay where they are; do not merge them into this tab (they are not appearance).
+
+### 3.3 What must NOT be customisable, and why
+
+- **No free-form pixel positioning.** A `BentoLayout` of arbitrary rectangles means every future tile has to defend against every overlap; slots are what keeps Control Center's grid looking like Control Center's grid.
+- **No per-tile colour picker.** Hue per tile is what makes the grid read as a system; a user-picked palette is how this becomes a dashboard from 2009. Accent colour is the one global knob.
+- **No glass-blur radius.** Not exposed by the OS, and faking it means a custom shader that breaks on the next release.
+
+If the user later wants more, the honest next step is **slot count** (a 2-up/4-up/6-up density choice), not free positioning.
+
+## 4. Messages window corrections visible in screenshot `3.08.32`
+
+- **Sidebar selection is full-row saturated blue** — that is `List`'s default accent selection on an opaque row. Fix: `.listRowBackground(ABSurface.cardHover)` with a 2 pt accent leading bar and `.tint(.clear)` on the `List` selection, exactly like Finder's source list.
+- **Sidebar is opaque.** It is `#2A2A2E`-ish solid. `NSVisualEffectView(material: .sidebar)` (the one allowed second blur) or, inside the glass root, `ABSurface.content` at 0.30 with the row fills removed.
+- **`To:` band is a separate grey stripe across the full width**, including over the sidebar. It should span only the conversation column, and on glass it should be a single 0.02 chrome row, not a stripe with its own background.
+- **`New Chat` is a full button in that stripe.** Move to a `square.and.pencil` in the window toolbar (trailing) — Apple Messages does exactly this — and the stripe loses its only reason to exist as a bar.
+- **Title `Messages` is centred and visible.** That is `titleVisibility` not applied here (`5c6b975` §1.2 P2d). Either hide it (content header carries the name) or keep it and remove the content header duplicate. **Not both.**
+- **Red dots on historical bubbles** — still the F6 data gap (`e0090db` §2.3). Until `READ` exists: no dots. The screenshot shows a dot on `Hi` from Yesterday, which is precisely the "trains you to ignore the indicator" case.
+- Bubbles: currently `#2A2A2E` flat with 14 pt radius. On glass they need `ABSurface.card` + `RimHighlight(12)`; incoming and outgoing should differ **only** by tint hue at low alpha (accent 0.14 for out, 0.04 white for in), not by fill colour, otherwise the window looks like two themes.
+
+## 5. Commit order
+
+| # | Commit | Gate |
+|---|---|---|
+| S1 | `feat(ui): ABSurface opacity ladder + clear root` | wallpaper luminance through window 45–60 %, `auditLayers` clean |
+| S2 | `feat(ui): glass style .clear + tint, Liquid default` | side-by-side with Control Center, same desktop photo, no grey cast |
+| S3 | `fix(menu): icon footer, ADB row, ring, badge, tile gradients` | zero `…` at 372 pt; badge inside tile; ring centred in card |
+| S4 | `feat(settings): ABAppearance (appearance/accent/glass)` | light↔dark↔system live, no relaunch, Reduce Transparency forces Solid |
+| S5 | `feat(settings): Bento layout editor with live preview` | reorder → popover reflects it instantly; reset works; missing key = today's layout |
+| S6 | `fix(messages): selection, sidebar, To-row, title dedupe` | no full-row blue; one title; **no dots** until F6 |
+| S7 | `chore(ui): banned-token grep` | no `.controlBackgroundColor`, `#18181A`, `.separatorColor`, or fill > 0.30 on any window |
+
+**One gate deserves emphasis:** S1 and S2 must be verified by **pixel sampling, not by eye** — "looks more liquid" is the judgement that got us three frosty revisions. Sample the same wallpaper coordinate inside and outside the window; 45–60 % luminance transfer is the pass condition, and it is a number you can put in a commit message.
