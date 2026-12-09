@@ -3149,3 +3149,245 @@ You asked whether the leftovers can be folded in now or later. Split them:
 **Later, as one dedicated `chore(build): cleanup` commit after F7:** unused imports, the orphaned `NSVisualEffectView` helpers if the 26-only path lands cleanly, duplicate window-configuration code between `configureStandardWindow` and `register` (they currently set `collectionBehavior` twice — F2 should have collapsed them; if not, do it there), and any `@available` branches left unreachable once the minimum target is raised.
 
 Rationale for splitting: cleanup commits that ride along with behaviour fixes make a bisect useless. One `chore` commit at the end costs nothing and keeps F3–F7 revertable individually.
+# PHASE 5 — flagship polish: design system, the chrome artifact's real cause, and a window-by-window spec
+
+## 0. Base note (read first, it affects line numbers only)
+
+`08ac313` is **not reachable from this sandbox** — `git fetch origin` brings only `origin/main` (`13e9e89`) and `arena/194b995c-androidbridge`. So every line reference below is against `13e9e89`. The *patterns* are what matter and they exist in your Bento tree too; treat line numbers as "search for this symbol", not "go to this line". I am **not** reverting Bento — the 372 pt popover, Hero+Battery ring, 2-up Mirror/DeX, 4-up Continuity, 3-up Workspace dock and the Android Bento Continuity Dashboard all stay as they are.
+
+## 1. Root causes — three, and two of them are single lines
+
+### 1.1 The muddy look: the glass has blur behind it, in every window
+
+Verified in `LiquidGlassStyle.swift`:
+
+- `:240` `makeWindowBackground` has **no macOS 26 branch at all** — it always returns `NSVisualEffectView(material: .underWindowBackground)`. So every window is already a full-size blur.
+- `:225` `makeWindowBackground` is what `Calls`, `Messages`, `Webcam`, `Phone Files` and `Settings` all call.
+- `:194` the glass branch *does* exist in `makeGlassBackground`, but when both are used, glass samples the vibrancy view behind it → grey mush, no refraction, no luminosity.
+
+**Fix:** `NSGlassEffectView` as the **root**, window clear, no vibrancy anywhere on 26+. Exact AppKit in §2.2. On macOS 26 the vibrancy path must be *unreachable*, not merely deprioritised — so `makeWindowBackground` gets a `#available(macOS 26.0, *)` branch that returns glass, and the `NSVisualEffectView` code moves under `else`.
+
+### 1.2 Hollow traffic lights + double-stroked title: the windows are not key
+
+This is **not** a glass bug, and it is a direct consequence of the F2 change. `.nonactivatingPanel` + `becomesKeyOnlyIfNeeded = true` means those windows **never become key**, and AppKit draws **inactive** traffic lights — which are precisely the hollow-outline glyphs you are seeing. The "double-stroke" title is the same cause: an inactive window draws its title with the dimmed/inactive glyph pass while the glass underneath provides a second edge, and with `titlebarAppearsTransparent = true` there is no separator to hide it.
+
+So the fix is a **classification rule**, not a cosmetic one:
+
+| Window | Class | Why |
+|---|---|---|
+| Mirror, SMS, Phone Files, Settings, Calls, Webcam **feed** | real `NSWindow`, `.titled` + `.fullSizeContentView` | user interacts for minutes; must be key, must have real traffic lights |
+| Call HUD, DragReadyChip, CastControlBar, Webcam **control panel** | `NSPanel`, `.nonactivatingPanel`, `becomesKeyOnlyIfNeeded` | floats over full-screen apps, must not steal focus |
+
+If a window needs the full traffic-light set, it is **not** a panel. Anything left on `.nonactivatingPanel` that shows a titlebar must be given `.hudWindow`-style chrome with **no** traffic lights (`styleMask` without `.closable`) so the artifact cannot appear.
+
+Plus three concrete chrome fixes for the real windows:
+
+```swift
+window.titlebarAppearsTransparent = true
+window.titleVisibility = .hidden          // we draw no title text ourselves
+window.titlebarSeparatorStyle = .none     // kills the 1px seam over glass
+window.styleMask.insert(.fullSizeContentView)
+window.isMovableByWindowBackground = true
+window.appearance = nil                   // inherit; never force .darkAqua on a glass window
+```
+
+`titleVisibility = .hidden` is deliberate: Drawer-style titles over glass are what produce the double-stroke. Put the window name in the **content** header (§1.3) instead.
+
+Also: any custom `NSView` used as `contentView` must override `var isOpaque: Bool { false }` and **not** call `super.draw` with a background fill. A `draw(_:)` that fills `bounds` is the third cause of a ghosted title, because it paints over the titlebar area on `fullSizeContentView` windows.
+
+### 1.3 What "luminous refractive" actually consists of
+
+Control Center looks the way it does because of four things, in this order. Skipping any one of them gives "flat frosted":
+
+1. **Something with contrast behind the glass.** Over a plain desktop, glass looks like fog. Control Center is over a wallpaper. So: our windows need either a wallpaper-visible backdrop (`window.backgroundColor = .clear` + no opaque root fill) **or** a deliberate tint layer (`NSColor.controlAccentColor` at 2–4 % over a gradient) so the glass has something to refract. Do not "solve" muddiness with more opacity — that is what makes it look like a grey card.
+2. **A specular rim.** 0.5–0.75 pt inner stroke, white at 0.22–0.30, brightest at the top edge, fading to 0 at the bottom. This single line is most of the perceived "Apple" quality.
+3. **Correct corner geometry.** Concentric: outer 16, cards 12, inner controls 8. Mixed radii are the second-biggest "not Apple" tell.
+4. **Restraint.** Glass on chrome only. Cards, lists, bubbles, sidebars get *material fills*, not glass.
+
+## 2. Design system first — one file, then every window conforms
+
+Do this as commit 1 of the phase, or the twelve window fixes will each invent their own numbers.
+
+**New `Shared/ABTheme.swift`** (SwiftUI + AppKit, no dependency):
+
+```swift
+enum ABRadius { static let window: CGFloat = 16; static let card: CGFloat = 12
+                static let control: CGFloat = 8;  static let pill: CGFloat = 999 }
+
+enum ABSpace { static let xxs: CGFloat = 4; static let xs: CGFloat = 8
+               static let s: CGFloat = 12;  static let m: CGFloat = 16
+               static let l: CGFloat = 20;  static let xl: CGFloat = 28 }
+
+enum ABSurface {                        // L0 clear · L1 glass · L2 material · L3 solid
+    static let window  = Color.clear
+    static let chrome  = Color.white.opacity(0.045)   // behind glass, adds body
+    static let card    = Color.white.opacity(0.055)
+    static let cardHover = Color.white.opacity(0.085)
+    static let content = Color(nsColor: .textBackgroundColor).opacity(0.55)  // NEVER .controlBackgroundColor
+}
+```
+
+**Type ramp** — do not hand-set sizes: `.largeTitle` (window header), `.title2` (card header), `.body` (rows), `.callout` (metadata), `.caption2` (timestamps). SF Pro *Rounded* only in the numeric keypad and the battery ring; everywhere else default SF.
+
+**`RimHighlight`** — the §1.3 item 2, as a reusable modifier:
+
+```swift
+struct RimHighlight: ViewModifier {
+    var radius: CGFloat = ABRadius.card
+    func body(content: Content) -> some View {
+        content.overlay {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.04)],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+}
+```
+
+**Banned tokens** (grep for these before the phase is done): `.controlBackgroundColor` inside cards/lists/sidebars, `#18181A` / `Color(red: 0.09, green: 0.09, blue: 0.10)` as a card fill, `.windowBackgroundColor` under a glass root, `NSVisualEffectView` on the 26 path, `cornerRadius` values outside `ABRadius`, `padding` values outside `ABSpace`.
+
+### 2.2 Window root, exactly
+
+```swift
+guard #available(macOS 26.0, *) else { /* existing vibrancy path */ }
+
+window.isOpaque = false
+window.backgroundColor = .clear
+window.hasShadow = true
+
+let glass = NSGlassEffectView(frame: window.contentLayoutRect)
+glass.style = .regular
+glass.cornerRadius = ABRadius.window       // square-ish corners read as "card", not "window"
+glass.autoresizingMask = [.width, .height]
+
+let host = NSHostingView(rootView: RootBentoView().background(ABSurface.chrome).rimHighlight(ABRadius.window))
+glass.contentView = host                      // SwiftUI lives INSIDE the glass
+window.contentView = glass
+```
+
+Rules: **one** `NSGlassEffectView` per window (nested glass = the current look), `window.contentView = glass` (not `glass` inside a content view that itself has a background), and `contentLayoutRect` — not `bounds` — so the titlebar area is included on `fullSizeContentView` windows. Setting `cornerRadius` on the glass *and* the window's layer is a double border; only the glass gets it.
+
+## 3. Menu bar popover (keep the Bento layout)
+
+Structure unchanged: 372 pt, Hero + Battery ring, 2-up Mirror/DeX, 4-up Continuity, 3-up Workspace dock. Six fixes:
+
+1. **Zero truncation.** Every label in `bottomRow` and every card: `.lineLimit(1)` + `.fixedSize(horizontal: true, vertical: false)`. Then give the row `.frame(maxWidth: .infinity)` and `HStack(spacing: ABSpace.xs)`; if the five buttons exceed 372 − 2×16, **drop the text to icon-only for the two middle ones** rather than shrinking type. Never let SwiftUI invent `...` — a truncated "Reconn…" looks broken in a flagship popover.
+2. **No blue focus ring on open.** Cause: the popover's first key-view candidate becomes first responder. Fix both layers — `NSApp.keyWindow?.initialFirstResponder = nil` before `show(relativeTo:)`, and on the SwiftUI controls `.focusEffectDisabled()` (macOS 14+) with `NSView.focusRingType = .none` on any wrapped AppKit control.
+3. **Battery ring** — 2 pt track at 12 % white, 4 pt progress arc, `.round` caps, no glow, number `.title3` `.monospacedDigit()`. Charging = bolt glyph inside, not a colour change.
+4. **2-up / 4-up / 3-up tiles** — all get `ABSurface.card` + `RimHighlight(ABRadius.card)`; hover raises to `cardHover` over 120 ms `.easeOut`; pressed scales to 0.98 and drops the rim to 0.18. No blue tint on press — Apple's own tiles dim, they do not fill.
+5. **Footer** — Quit `Color(nsColor: .systemRed)` (confirmed), Unpair `.systemOrange` (confirmed), and both at 0.9 opacity until hover (destructive actions should not be the loudest thing in the popover).
+6. **One glass container** around the whole popover body (`GlassEffectContainer(spacing: ABSpace.s)`), `interactive: false` on the container, `interactive: true` on the tiles. Your existing split is right; do not "fix" it.
+
+## 4. Notifications window
+
+**4.1 The header wrapping is a layout-priority bug, not a font bug.** `Muted (4)` breaking to one character per line means the pill got a width of ~1 glyph: an `HStack` with a flexible `Spacer` and no `layoutPriority` inside a fixed-width header. Fix with a real component:
+
+```swift
+struct PillBar<Content: View>: View {
+    var body: some View {
+        HStack(spacing: ABSpace.xs) { Content() }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)   // refuse to shrink
+    }
+}
+// each pill
+Button { } label: { Label("Muted (4)", systemImage: "bell.slash").labelStyle(.titleAndIcon) }
+    .buttonStyle(.plain)
+    .padding(.horizontal, ABSpace.s).padding(.vertical, ABSpace.xxs)
+    .background(ABSurface.card, in: Capsule())
+    .rimHighlight(ABRadius.pill)
+    .lineLimit(1).fixedSize()
+```
+
+Then the header is `HStack { Text("Notifications").font(.title2); Spacer(minLength: ABSpace.s); PillBar { … } }` with `.layoutPriority(1)` on the `PillBar`. If the pills still cannot fit, move `Clear All` into an overflow `Menu` — again, never shrink type.
+
+**4.2 Cards.** App-icon frame: 28×28, `ABRadius.control`, app icon inset 3 pt, 0.5 pt white 0.10 stroke — the icons currently float without a plate, which is why the grid looks uneven. Text: title `.callout.weight(.semibold)` line 1, body `.callout` 2 lines, both `.truncationMode(.tail)`; timestamp `.caption2` top-aligned right with `.monospacedDigit()` so the column is a straight edge. Action pills: same `PillBar` component, `interactive: true`, and **no** glass on the card body itself — the card is `ABSurface.card`, the pills are the only glass.
+
+## 5. Calls window (DialerPanel)
+
+**5.1 The dark box behind the segmented control is `NSTabView`.** It draws its own bezel and background and clips the SwiftUI segmented control inside it. Delete the `NSTabView` entirely:
+
+```swift
+Picker("", selection: $tab) {
+    Text("Recents").tag(Tab.recents); Text("Contacts").tag(Tab.contacts); Text("Keypad").tag(Tab.keypad)
+}.pickerStyle(.segmented).labelsHidden()
+
+Group {
+    switch tab { case .recents: RecentsList(); case .contacts: ContactsList(); case .keypad: Keypad() }
+}
+```
+
+No `TabView`, no `.tabViewStyle(.automatic)` — one `Picker` + `switch` gives the Apple segmented look with no bezel.
+
+**5.2 Keypad, Apple Phone proportions.** Grid 3×4, key 68 pt diameter, `HStack/VStack` spacing 14, digit `.system(size: 28, weight: .regular, design: .rounded)`, sub-letters `.system(size: 9, weight: .semibold)` tracking +0.8 in `ABSurface.card`-lighter colour. Key background: `Circle().fill(ABSurface.card)` + `RimHighlight(ABRadius.pill)`; pressed = 0.92 scale + `cardHover` for 90 ms; **no** `.buttonStyle(.bordered)`.
+
+Number display: `.system(size: 34, weight: .light, design: .rounded)`, `.monospacedDigit()`, `minHeight: 44`, `.lineLimit(1)`, `.minimumScaleFactor(0.6)` — borderless, no field bezel, no underline.
+
+Call button: `Capsule()` 56 pt tall, `.systemGreen` at 0.85, white glyph, `RimHighlight(ABRadius.pill)`. **Do not use `NSButton`** — the `NSButton` `.rounded` bezel is the "double-bezel artifact": the system bezel plus our background layer. Anywhere you see that artifact in the app, the fix is the same: `buttonStyle(.plain)` + custom background, or an `NSButton` with `isBordered = false` and a custom layer.
+
+## 6. Webcam control panel
+
+**6.1 Collapse-to-right-half is a missing trailing constraint.** The `NSStackView` is laid out with `alignment = .trailing` and no `trailingAnchor`, so it sizes to its intrinsic width and pins right. Fix in the panel's `configure()`:
+
+```swift
+stack.orientation = .horizontal
+stack.alignment = .centerY
+stack.distribution = .fillEqually      // every segment same width, always
+stack.spacing = ABSpace.xxs
+stack.translatesAutoresizingMaskIntoConstraints = false
+NSLayoutConstraint.activate([
+    stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: ABSpace.s),
+    stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -ABSpace.s),
+])
+```
+
+`fillEqually` is the important part: `Rear | Front | Tele` must never distribute unevenly by label length. Same for `⚡ Fast | HD | FHD` and `🔦 Torch | 🎤 Mic`. Use SF Symbols (`bolt.fill`, `rear.camera`, `camera.macro`, `light.max`, `mic.fill`) instead of emoji — emoji is the single most "not macOS" element on that panel.
+
+**6.2 Double bezel** on `Open Feed Window` / `Stop Webcam`: same rule as §5.2 — `isBordered = false`, custom `NSView` background with `ABSurface.card` + rim layer. Also give the primary action a `.controlAccentColor` fill at 0.85 while the secondary stays card-coloured, so the hierarchy is visible without a bezel.
+
+## 7. Messages and Phone Files
+
+**7.1 Messages.** The "red dot on every historical bubble" is a data bug, not a styling bug: the view is inferring unread from `direction == "in"` because `read` does not exist yet. It cannot be fixed in the view — it needs F6's `READ` column, `sms_threads`, and the `ContentObserver`. Sequence it **after** F6, and until then render **no dots at all** (an absent dot is honest; a dot on every bubble trains the user to ignore the indicator).
+
+Per-thread vs global unread: the sidebar badge is `Σ unread_count` **from `sms_threads`**, the thread row badge is that thread's `unread_count`, and the window title shows the global total. Three numbers, one source, never computed from the visible list.
+
+Compose header: `To:` label `.callout` secondary, recipient field borderless with chips (`Capsule` + `ABSurface.card`), `return` commits a chip, no bezel. Input bar: `Capsule` glass, `interactive: true`, trailing send arrow (`.arrow.up.circle.fill`, accent) disabled at 0.35 opacity when empty; **iMessage/SMS** indicated by a `Menu` on the send button (chevron), not a segmented control — Apple's own uses a long-press sheet.
+
+**7.2 Phone Files.** Three distinct defects:
+
+- Near-black grid: a hardcoded `#18181A`/`.controlBackgroundColor` fill on the content area. Replace with `ABSurface.content` (0.55 textBackground overlay) — it must read as *translucent*, so background luminance shows through.
+- Flat grey sidebar: it is currently an opaque fill. Finder-grade is one allowed `NSVisualEffectView(material: .sidebar, blendingMode: .behindWindow)` **on the sidebar only**, plus `.listStyle(.sidebar)` and `.scrollContentBackground(.hidden)`. That is a second blur next to the window glass — legal, because the sidebar is visually separate chrome; it is the only exception to §2's one-blur rule.
+- Sharp blue `sdcard` outline: that is the *focus ring* on the volume row, not a border. Kill it with `.focusEffectDisabled()` + `focusRingType = .none` on the row, and show selection with `ABSurface.cardHover` + a 2 pt accent leading bar, the way Finder does in a source list.
+
+Breadcrumb path bar: new `PathBar` view — 24 pt tall, `ABSpace.xs` gaps, chevron separators `.foregroundStyle(.tertiary)`, current segment `.semibold`, clickable ancestors, `ABSurface.chrome` behind, **no** glass (it is content chrome, and glass-on-glass is the whole problem). Unified toolbar: `NSToolbar` with `.unifiedCompact`, items `[back, forward, | , view toggle, | , search, upload]`, all SF Symbols at `.regular` weight.
+
+## 8. Control bars over live video — the one hard rule
+
+The video surface must stay **100 % crisp**. That means:
+
+- The control bar is a **sibling** of the video view in a container `NSView`, never an ancestor. Glass anywhere in the video's view hierarchy silently re-samples the layer.
+- `videoView.layer?.backgroundColor = NSColor.black.cgColor`, `videoView.wantsLayer = true`, and **no** `masksToBounds` change on any ancestor.
+- The bar itself: `NSPanel` (per §1.2) + `NSGlassEffectView(style: .regular)` capsule, `cornerRadius = height/2`, `RimHighlight`, and `.glassEffect(.regular.interactive())` only on the buttons *inside* it via a `GlassEffectContainer(spacing: 6)`.
+- Auto-hide on 2 s idle, fade 180 ms, reappear on mouse-move within the window — Control Center's own bar behaves this way and it is what keeps the image unobstructed.
+- Never apply `.opacity` < 1 to the video view to "let glass show through".
+
+## 9. Commit order and gates
+
+| # | Commit | Gate |
+|---|---|---|
+| P1 | `feat(ui): ABTheme tokens + RimHighlight` | builds; no visual change; banned-token grep returns only pre-existing hits |
+| P2 | `fix(chrome): window classification + glass root + traffic-light fix` | open all six windows: solid traffic lights, **no** double-stroked title, no titlebar seam |
+| P3 | `fix(menu): popover truncation + focus ring` | 372 pt popover, zero `…` in any label, no blue ring on open |
+| P4 | `fix(notifications): PillBar + card polish` | all three header pills single-line at min window width |
+| P5 | `fix(calls): replace NSTabView + Apple keypad` | no dark bezel behind segments; keypad matches Phone at 100 %/125 % scaling |
+| P6 | `fix(webcam): stack constraints + SF Symbols` | three rows span full card width at every window size |
+| P7 | `fix(files): translucent sidebar + PathBar + focus ring` | no near-black grid, no blue outline, breadcrumb navigates |
+| P8 | `feat(ui): control bar glass` | video pixel-crisp (screenshot diff of a static frame), idle CPU < 3 % |
+| P9 | `fix(messages): unread from sms_threads` | **only after F6**; before that, no dots |
+
+**Global gates:** Reduce Transparency on ⇒ every window falls back to solid `windowBackgroundColor` (screenshot diff, not eyeball); Light **and** Dark both checked (`window.appearance = nil` means we inherit); idle CPU < 3 %; no window shows `...` at its minimum size.
+
+**GitHub:** all of the above lands as docs in this file on `arena/194b995c-androidbridge`; implementation is yours on `phase3a-drag`. I will keep pushing spec updates here after each of your reports — tell me which of P2/P3 you want tightened first once you see the traffic-light result, because that one line (panel vs window) decides whether §1.2 is right.
