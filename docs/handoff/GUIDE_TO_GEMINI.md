@@ -3391,3 +3391,157 @@ The video surface must stay **100 % crisp**. That means:
 **Global gates:** Reduce Transparency on ⇒ every window falls back to solid `windowBackgroundColor` (screenshot diff, not eyeball); Light **and** Dark both checked (`window.appearance = nil` means we inherit); idle CPU < 3 %; no window shows `...` at its minimum size.
 
 **GitHub:** all of the above lands as docs in this file on `arena/194b995c-androidbridge`; implementation is yours on `phase3a-drag`. I will keep pushing spec updates here after each of your reports — tell me which of P2/P3 you want tightened first once you see the traffic-light result, because that one line (panel vs window) decides whether §1.2 is right.
+# PHASE 5R — post-screenshot triage: what the twelve screenshots prove, and why only the chrome fix landed
+
+Your screenshots are more useful than any code I could guess at, because they settle three questions. Read §1 first — it changes the order of P3–P9.
+
+## 1. Three findings that override the earlier spec
+
+### 1.1 Finding A — the glass root is not the problem any more. Something paints black on top of it.
+
+Look at screenshot 12 (`2.28.17`): the Notifications window over the wallpaper shows a **faint blue bloom at the top edge and nothing else**. That is a vibrancy/glass layer *existing* and being covered by an opaque dark fill from the SwiftUI content upward. If the root were still plain `NSVisualEffectView`, you would see the wallpaper smeared across the whole surface, as in the Calls window. You do not. So P2's root change reached the window, and **the content is opaque**.
+
+Ranked causes, check in this order — the first one is almost certainly it:
+
+1. **A root-level fill.** Something in the SwiftUI tree does `.background(Color(nsColor: .windowBackgroundColor))`, `.background(.black)`, or `ZStack { Color.black; content }`. In dark mode that is exactly this near-black. Grep: `grep -rn "\.background(Color\|\.background(\.black\|Color(nsColor: \.windowBackgroundColor)\|NSColor.black" macos/`.
+2. **`NSHostingView` background.** `hostingView.wantsLayer = true; layer?.backgroundColor = ...` — or the hosting view being placed inside an `NSView` whose layer is opaque (including the old `makeWindowBackground` container still wrapping it).
+3. **Window appearance forced.** `window.appearance = NSAppearance(named: .darkAqua)` makes every translucent material composite against a dark backdrop. We set `appearance = nil` in P2; verify it did not get re-set per window controller.
+4. **`.controlBackgroundColor` on a list/scroll view.** `List`/`ScrollView` on macOS paints `controlBackgroundColor` by default — needs `.scrollContentBackground(.hidden)`.
+
+**Instrument it in one commit** instead of guessing. Add to `LiquidGlassStyle.swift`:
+
+```swift
+#if DEBUG
+static func auditLayers(_ root: NSView, tag: String, depth: Int = 0) {
+    guard depth < 12 else { return }
+    let bg = (root.layer?.backgroundColor).map { "\($0)" } ?? "nil"
+    NSLog("ABLAYER \(tag) \(String(repeating: "  ", count: depth))\(type(of: root)) opaque=\(root.isOpaque) bg=\(bg) alpha=\(root.alphaValue)")
+    root.subviews.forEach { auditLayers($0, tag: tag, depth: depth + 1) }
+}
+#endif
+```
+
+Call it in each window controller's `viewDidAppear`. The first `opaque=true` or non-clear `bg=` line **is** your bug, and you will have it in one run rather than nine edits.
+
+### 1.2 Finding B — the pills are not failing `fixedSize`. They are being given one glyph of width.
+
+`M/ut/e/d/(4/)` wrapped *per character* with the icon **above** the text means the label is a **vertical stack inside a ~14 pt wide button**. `fixedSize` cannot help — it would only make the overflow worse. Three causes produce exactly this width:
+
+1. a leftover `.frame(width: 28)` / `.frame(maxWidth: 28)` from an icon-only state on the pill (most likely — the icon sits above the text in both pills);
+2. an `NSButton` with `translatesAutoresizingMaskIntoConstraints = false`, no width constraint, and `preferredMaxLayoutWidth` unset (AppKit resolves internal constraint ambiguity by collapsing to minimum);
+3. the pill inside `ViewThatFits`/`HStack` with `Spacer()` **inside** the capsule.
+
+The fix is structural, not a modifier:
+
+```swift
+private struct Pill: View {
+    let title: String, symbol: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {                     // HORIZONTAL, icon left
+                Image(systemName: symbol)
+                Text(title).lineLimit(1)
+            }
+            .font(.callout)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .background(ABSurface.card, in: Capsule())
+        .rimHighlight(ABRadius.pill)
+        .fixedSize()                                  // size to content, no shrink
+        .layoutPriority(1)                            // refuse to be squeezed
+    }
+}
+
+// header
+HStack(alignment: .firstTextBaseline, spacing: ABSpace.s) {
+    Text("Phone Notifications").font(.title3.weight(.semibold))
+    Text("\(total)").font(.callout).foregroundStyle(.secondary)
+    Spacer(minLength: ABSpace.m)                      // Spacer OUTSIDE the pills
+    PillBar { Pill(title: "Muted (\(muted))", symbol: "bell.slash", action: mute)
+              Pill(title: "Sync", symbol: "arrow.triangle.2.circlepath", action: sync)
+              Pill(title: "Clear All", symbol: "trash", action: clear) }
+}
+```
+
+If they still overflow at the window's minimum width, **drop the symbols**, then move `Clear All` into a `Menu`. Never let it wrap.
+
+### 1.3 Finding C — the doubled title is *our own* title drawn over AppKit's
+
+`Calls`, `Messages`, `Webcam` still show the outline-plus-fill title. In screenshot 1 you can see `Notifications` rendered as a dimmed ghost **and** `Calls` rendered as a bright outlined glyph pair — those are two different drawing passes on the same string. So `titleVisibility` did not take effect for those three windows (probably set before the window was created, or reset by a later `styleMask` assignment), and something in the content draws a title with a stroke/shadow.
+
+Rules, both needed:
+
+- Set `titleVisibility = .hidden` **after** the final `styleMask`/`collectionBehavior` assignment — `styleMask` changes reset titlebar configuration.
+- Delete any custom window-title `Text` (and any `.shadow`/`.stroke` on it). Put the name in the **content header, 8 pt below the traffic lights**: `.font(.title3.weight(.semibold))` at left, no stroke, no shadow.
+
+## 2. Window by window, keyed to your screenshots
+
+### 2.1 Calls (1, 2, 6, 7) — four separate defects
+
+- **The dark box is not the window and not the glass.** It is `NSTabView`: a black rounded rect starting just under the titlebar, full width, with the segmented control drawn *inside its tab strip area*, overlapping our header. The fix from §5.1 is right (`Picker` + `switch`), and it must be applied by **deleting** the `NSTabView`, not by hiding its background (`tabView.drawsBackground = false` still reserves the strip height and still draws the bezel).
+- **Segmented control position.** Once the `NSTabView` is gone, the `Picker` sits in the content header row, `.controlSize(.large)`, `.frame(maxWidth: 260)`, **centred**. Apple puts it centred under the title, not full width.
+- **Keypad (screenshot 7).** Digits are 48×30 rounded rects with no sub-letters, and `Enter number` is a **bordered monospaced text field** — that is a raw `NSTextField(textFieldStyle: .bezeled)` inside an `NSStackView`, not SwiftUI. Rebuild per §5.2: 68 pt circles, digit 28 pt `.rounded`, sub-letters 9 pt tracking +0.8, spacing 14, borderless number display `.system(size: 34, weight: .light, design: .rounded)`, `.monospacedDigit()`. Suggested sub-letter map: `2 ABC · 3 DEF · 4 GHI · 5 JKL · 6 MNO · 7 PQRS · 8 TUV · 9 WXYZ · 0 + · * , · # ;`.
+- **The double bezel, and the ghost button.** Screenshot 7 shows a green `Call` capsule with a rim **and a second, fainter green rounded rect extending below it** — that is two views: an `NSButton` with a system bezel *plus* a custom background layer. Same for `Stop Webcam` (screenshot 8). Universal fix: `isBordered = false`, `bezelStyle = .regularSquare` is not enough — set `button.bezelStyle` untouched but ensure the button has **no** `wantsLayer` background of its own; the fill belongs to a sibling `NSView` behind it, inset by 0, or to a SwiftUI wrapper. One background per button, and it is not the system's.
+- Recents rows: avatar 40 pt, name `.body.weight(.semibold)`, meta `.callout` secondary, glyph 16 pt in a 22 pt tinted circle. Current rows are close; only the vertical rhythm is off (row height 52 → 60).
+
+### 2.2 Notifications (3) — after the pill fix
+
+- Card: 28 pt icon plate at 0.10 white stroke; title `.callout.weight(.semibold)`; body `.callout` secondary, **2 lines**; timestamp `.caption2` right, `.monospacedDigit()`, top-aligned. Current card puts `Open` under the text at full-width-left — make it a trailing pill on the same baseline as the timestamp, so the card reads: icon · [title/body] · [time · actions].
+- The `1h` + three glyphs row (`bell.slash`, `xmark`) is correct in spirit; give it `.controlSize(.small)` and 8 pt spacing so it stops looking like two groups.
+
+### 2.3 Messages (5) — do not restyle until F6
+
+Screenshot 5 confirms exactly the predicted data bug: red dots on **historical** bubbles ("Hi" from Yesterday has a dot). Two things to change **now**, both cheap:
+
+- **Remove the dots entirely** until `READ` exists. An absent dot is honest.
+- **Fix the count shown.** `Unread (115)` in the thread header is the *global* total; the row badge is `4`. Until `sms_threads` exists, hide the header count and keep the row badge, so the numbers cannot disagree.
+- Layout that should land with the redesign: sidebar 260 pt fixed, thread header 44 pt with avatar-less name+number stack, `New Chat` moves from a full-width button to a `square.and.pencil` toolbar glyph, day separators `.caption2.weight(.semibold)` in a capsule at 0.10 white, input bar capsule with the send arrow inline (screenshot shows it as a separate trailing circle — merge it into the capsule).
+
+### 2.4 Phone Files (4, 10) — the flat grid is a hardcoded fill
+
+- **Near-black grid:** a literal opaque fill on the content area. Replace with `ABSurface.content` and, critically, `.scrollContentBackground(.hidden)` on the `List`/`LazyVGrid` container — without that, AppKit's scroll background paints `controlBackgroundColor` **on top of** your translucent fill and you will keep seeing black no matter what colour you set.
+- **Grey sidebar:** becomes `NSVisualEffectView(material: .sidebar, blendingMode: .behindWindow)` — allowed, and the only second blur in the app (§7.2 of Phase 5).
+- **Blue `sdcard` outline (screenshot 4, 10):** this is the **focus ring** on the breadcrumb's first segment, not a border — it appears on window activation and follows the first responder. `.focusable(false)` on the breadcrumb segments and `NSView.focusRingType = .none` on any AppKit wrapper. Selection = 2 pt accent leading bar + `cardHover`.
+- Toolbar: the `Sort: Date` popup and the search field currently use system bezels that read as grey slabs on glass. `Sort` → `.borderless` `Menu` with a chevron; search → `.searchable`-style capsule with `searchable` background hidden.
+
+### 2.5 Webcam (8) — the alignment fix is `fillEqually`, and the emoji is the tell
+
+Confirmed: all four control rows hug the right half. The screenshot also shows why — each row is an `NSStackView` sized to intrinsic width and pinned trailing. §6.1's constraint set plus `distribution = .fillEqually` fixes all four rows at once, because `fillEqually` forces every segment to equal width regardless of label length.
+
+Also from the screenshot: `Rear | Front | Tele` and `Fast | HD | FHD` are drawn as **system segmented controls with visible bezels inside a card that also has a bezel** — two borders again. Use custom pill segments (`Capsule` per segment in a `Capsule` track), matching the popover's 2-up/3-up tiles. And replace `⚡ 🔦 🎤` with `bolt.fill`, `light.max`, `mic.fill`.
+
+### 2.6 Menu bar popover (9) — truncation confirmed, and one design note
+
+- `Setti…`, `Reco…` on the bottom row: the five buttons are in an `HStack` with equal-flex behaviour. Fix: drop the ellipses **by shortening the labels**, not by shrinking: `Settings…` → gear glyph only, `Reconnect` → `arrow.clockwise` glyph only, keeping `Pair QR`, `Unpair`, `Quit` as text. Five text buttons cannot fit 372 − 32 pt at `.callout`; four text + two glyphs can, comfortably.
+- Design note, since you asked for Control Center parity: the tiles are **flat saturated fills** (`#0E7C6B`, `#1E5BAA`, `#C25A18`…). Control Center's tiles are translucent *tints over glass* — same hue, ~0.22–0.30 alpha, white glyph, rim highlight. Concretely:
+
+```swift
+tile.fill = LinearGradient(
+    colors: [hue.opacity(0.34), hue.opacity(0.22)],
+    startPoint: .top, endPoint: .bottom)
+// over ABSurface.card, with RimHighlight(ABRadius.card)
+```
+
+That single change is most of the "flat vs luminous" gap on the popover, and it keeps your Bento colour coding intact.
+
+## 3. Revised order (do not batch these)
+
+| # | Commit | Why here |
+|---|---|---|
+| P2b | `debug(ui): auditLayers instrumentation` | one run tells you why every window is black; do this first |
+| P2c | `fix(ui): remove root opaque fills + scrollContentBackground` | the actual "muddy" fix |
+| P2d | `fix(chrome): titleVisibility after styleMask, delete custom titles` | kills the double-stroke for Calls/Messages/Webcam |
+| P3 | `fix(menu): short labels + no focus ring` | independent, 20 minutes |
+| P4 | `fix(notifications): Pill structural rewrite` | independent of glass |
+| P5 | `fix(calls): delete NSTabView, keypad rebuild, one-background buttons` | biggest visible win |
+| P6 | `fix(webcam): fillEqually + pill segments + SF Symbols` | depends on P2c for legibility |
+| P7 | `fix(files): scrollContentBackground, sidebar material, focus rings` | depends on P2c |
+| P8 | `feat(ui): control bar glass` | last |
+| P9 | Messages | blocked on F6 |
+
+**Gate for P2c, and it is the one that matters:** with the window inactive and a photo wallpaper behind, you must be able to **read wallpaper detail through the window body**. If you cannot, the fill is still there — run the audit again rather than adding more glass on top. That is the mistake that got us here.
+
+**Gate for P5:** screenshot the Keypad next to Apple's Phone app at the same window size. Digits round, no box around the number, one Call capsule, no ghost behind it.
