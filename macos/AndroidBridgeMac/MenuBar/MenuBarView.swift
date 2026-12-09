@@ -454,7 +454,7 @@ struct MenuBarView: View {
             .frame(minWidth: 80, maxWidth: .infinity)
             .frame(height: 44)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .abLiquidGlass(cornerRadius: 10, tint: color.opacity(0.75), interactive: false)
+            .abLiquidGlass(cornerRadius: 10, tint: color.opacity(0.75), interactive: true)
         }
         .buttonStyle(.plain)
     }
@@ -491,7 +491,7 @@ struct MenuBarView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 30)
                 .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .abLiquidGlass(cornerRadius: 8, tint: Color(red: 0.0, green: 0.48, blue: 0.52).opacity(0.78), interactive: false)
+                .abLiquidGlass(cornerRadius: 8, tint: Color(red: 0.0, green: 0.48, blue: 0.52).opacity(0.78), interactive: true)
             }
             .buttonStyle(.plain)
             .disabled(mirror.isEnablingWirelessAdb)
@@ -593,7 +593,7 @@ struct MenuBarView: View {
                 .padding(.vertical, 5)
                 .frame(maxWidth: .infinity)
                 .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .abLiquidGlass(cornerRadius: 7, tint: tint?.opacity(0.22), interactive: false)
+                .abLiquidGlass(cornerRadius: 7, tint: tint?.opacity(0.22), interactive: true)
         }
         .buttonStyle(.plain)
     }

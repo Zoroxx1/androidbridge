@@ -20,15 +20,27 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
     func body(content: Content) -> some View {
         let highContrast = reduceTransparency || contrast == .increased
         if highContrast {
-            let fill = tint?.opacity(0.85) ?? Color(nsColor: .controlBackgroundColor)
+            let baseFill = Color(nsColor: .windowBackgroundColor)
             if isCapsule {
                 content
-                    .background(Capsule().fill(fill))
-                    .overlay(Capsule().stroke(Color.primary.opacity(0.28), lineWidth: 1))
+                    .background(
+                        ZStack {
+                            Capsule().fill(baseFill)
+                            if let tint { Capsule().fill(tint.opacity(0.32)) }
+                        }
+                    )
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.35), lineWidth: 1))
             } else {
                 content
-                    .background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(fill))
-                    .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.primary.opacity(0.28), lineWidth: 1))
+                    .background(
+                        ZStack {
+                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(baseFill)
+                            if let tint {
+                                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(tint.opacity(0.32))
+                            }
+                        }
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.primary.opacity(0.35), lineWidth: 1))
             }
         } else if #available(macOS 26.0, *) {
             let baseGlass: Glass = {
