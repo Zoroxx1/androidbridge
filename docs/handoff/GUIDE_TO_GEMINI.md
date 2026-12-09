@@ -2830,3 +2830,63 @@ No root, no signature permission, real number, real far-end audio, works on any 
 | 4 | `feat(call): Continuity-style call UI` | ring/accept/decline/mute/timer/audio-on-Mac chip; no new window class (an `NSPanel`, per §2) |
 
 Gate: a 5-minute WhatsApp/Signal call with audio in both directions, no clicks, no drift, and **during an active Mirror cast** — if the cast fps drops or the audio gaps, the frame pacing is wrong (Opus should make this *better* than today, not worse).
+# PHASE 4 — Buds 3 Pro ↔ Mac ↔ phone audio handoff (what is possible, what is not, and the one-order-of-operations trick)
+
+## 0. First, the vocabulary, because it decides the answer
+
+**Multipoint ≠ multiconnect.** Galaxy Buds 3 Pro are **multipoint**: two devices connected *at once*, but **only one carries audio at a time**, and the headset decides which. Which device "owns" the earbuds is negotiated by the earbuds themselves (typically last-played / last-A2DP-stream wins), and **no macOS or Android public API lets an app command that switch**. Samsung's own "auto switch" works because Samsung's app is paired with Samsung's earbud firmware protocol on Samsung devices.
+
+So the honest answer to "can the app make the Buds jump Mac→phone on an incoming call": **not by asking the earbuds to switch.** But the user experience *can* be Apple-like, because there are three legitimate levers — and one of them is exactly the trick Apple uses.
+
+## 1. Lever 1 — the Mac side is genuinely scriptable, and this is the best win
+
+On macOS the app can set the **default audio output and input device** programmatically (`CoreAudio` `kAudioHardwarePropertyDefaultOutputDevice`, or `NSSound`/`AudioObjectSetPropertyData`), and it can **re-check and force** it. That gives full control over where *Mac* audio goes — including "always back to the Buds when they are connected and the phone is not using them".
+
+What it cannot do: force the **earbuds** to leave the phone. If the phone is streaming to the Buds (e.g. a call), macOS selecting "Buds" as output will show the device as connected but audio will be going to the phone. That distinction matters for every recommendation below.
+
+## 2. Lever 2 — Android `BluetoothSco` is the real mechanism, and it is the trick
+
+Android **can** legitimately pull a multipoint headset into a call: `AudioManager.startBluetoothSco()` + `setBluetoothScoOn(true)` + `MODE_IN_COMMUNICATION`. This is the standard HFP path every calling app uses. In multipoint, an SCO request from the phone typically **pre-empts** the other device's A2DP stream — this is why taking a call on a phone yanks audio from a connected Mac, without any user action. That behaviour is the headset/firmware doing the right thing, not something we command.
+
+Consequences for our app, all good news:
+
+- **Our Route A VoIP calls can claim the Buds** properly: on accept, `MODE_IN_COMMUNICATION` + `startBluetoothSco()`. If the Buds are multipointed to the phone, they switch to the call. If they are not connected to the phone, nothing happens and audio stays on the Mac — which is a decision to make explicit (see §4).
+- **SIM calls already do this** by themselves — that is the existing "Buds jump to the phone on a call" behaviour the user sees, and we do not need to cause it. We only need to **cooperate with it on the Mac side**.
+- Requires `BLUETOOTH_CONNECT` (API 31+) in the manifest — currently absent; the manifest only has `MODIFY_AUDIO_SETTINGS` and `RECORD_AUDIO`. `startBluetoothSco` itself needs only `MODIFY_AUDIO_SETTINGS`, but route/scene queries and device names need `BLUETOOTH_CONNECT`. Add it as a runtime permission requested alongside the Calls feature, not at launch.
+
+## 3. Lever 3 — the timing trick (the actual "make it feel like Apple" answer)
+
+The reason it feels bad today is *ordering*: the phone takes the Buds for the call, and the Mac keeps pointing at "Buds" as its output device, so when the call ends **everything is silent until the user reroutes the Mac**. That is the bug to fix, and it is 100% inside our app.
+
+Implement an **audio handoff coordinator** on the Mac:
+
+1. On `call_state → ringing|dialing` (any call, telephony or VoIP): remember the current default output, then **immediately switch Mac default output to the built-in speakers** (or the user's chosen "call fallback" device). Reason: the Buds are about to be taken by the phone, and Mac audio should not vanish into a device that no longer carries our audio.
+2. On `call_state → idle` / `call_ended`: **restore** the remembered default output **only when the Buds are actually back** — poll `kAudioDevicePropertyDeviceIsAlive` + default-device notification, retry up to ~8 s, then give up silently. A2DP re-attach after an HFP call takes 1–3 s; restoring instantly is what produces the "no sound" experience people blame on the app.
+3. On `cast stop` / Mac sleep / app quit: restore the original device (never leave the user's Mac silently pointing at a device the phone holds).
+
+This alone converts the experience from "my earbuds break when I take a call" to "Mac audio ducks out for the call and comes back". That is genuinely Apple-like, and it needs no cooperation from Samsung's firmware.
+
+## 4. The tempting idea that does NOT work: force-disconnect the Buds from the Mac
+
+A common suggestion is "when a call starts on the phone, disconnect the Buds from the Mac so they fall back to the phone." Three reasons not to:
+
+- macOS has **no public API to disconnect a paired Bluetooth audio device** (private `IOBluetooth`/`BTAudio` calls only).
+- Even if we did it, **the Buds would not necessarily reconnect to the phone** — multipoint re-attach is earbud-firmware policy, and Mac-side disconnection frequently just drops audio entirely until the user re-connects manually. Net effect: worse.
+- It also breaks the case where the user *wants* the Buds on the Mac and is on the phone call through the Mac (Route A VoIP): we would be fighting ourselves.
+
+**Reverse direction** — "auto-connect Buds to the Mac when the call ends" — is also not ours to command, but note the Mac *can* be made to re-attach reliably by selecting the Buds as default output whenever they appear in the device list, which is most of the perceived benefit with none of the risk. Do that instead.
+
+## 5. What to build (four small commits, after F5d)
+
+| # | Commit | Scope |
+|---|---|---|
+| 1 | `feat(audio): handoff coordinator` | Mac: on ringing/dialing set default output to built-in; on idle restore with A2DP-return retry (≤8 s); restore on cast stop/sleep/quit. One file, `CoreAudio` property setters, no new dependency |
+| 2 | `feat(audio): BOOT/E2E device-change listener` | Mac: `kAudioHardwarePropertyDefaultOutputDevice` + `kAudioDevicePropertyDeviceIsAlive` observers so a user's manual choice is never fought; back off for 30 s after a manual change |
+| 3 | `feat(call): SCO routing for VoIP calls` | Android: `BLUETOOTH_CONNECT` runtime permission, `startBluetoothSco` on accept/hangup for non-telephony calls, `setMode(MODE_IN_COMMUNICATION)` order correct (SCO start **before** setMode) |
+| 4 | `feat(settings): call audio fallback device` | Mac Settings: "During calls, send Mac audio to: Built-in / Keep current"; default Built-in. This is the escape hatch for users who take calls *on* the Mac |
+
+Gate: with Buds multipointed to both, take a SIM call → Mac audio ducks to speakers within ~300 ms, call audio in the Buds, ends → Mac audio returns to the Buds within ~3 s without touching anything. Then the same with a VoIP call → audio stays in the Buds and never touches the Mac speakers (SCO claimed by phone, Route A relay off).
+
+## 6. The one thing that would make it truly seamless, and why we should not do it
+
+Samsung's real "auto switch" needs the **Samsung account + SmartThings/Easy Bluetooth** path and works only between Samsung devices. Third-party apps cannot join it. Anything we ship must be built on CoreAudio on the Mac and `BluetoothSco` on the phone — which is what §5 does. If the user wants the Apple-grade version, the only reliable route is to **make the Mac a softphone** (Route A/B in `d87736a`): then the call *is* on the Mac, the Buds stay with the Mac, and there is no handoff to get wrong. Worth saying plainly, because it is the same advice as the call-audio answer and it will come up again.
