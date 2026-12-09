@@ -17,6 +17,7 @@ struct MenuBarView: View {
     @ObservedObject private var notifStore = NotificationHandler.shared
     @ObservedObject private var mirror = ScreenMirrorWindow.shared
     @ObservedObject private var appearance = ABAppearance.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     @StateObject private var ui = MenuBarUIState()
 
@@ -454,7 +455,10 @@ struct MenuBarView: View {
 
     private func featuredDisplayTile(tile: BentoTile) -> some View {
         let shape = RoundedRectangle(cornerRadius: ABRadius.card, style: .continuous)
-        let hue = tile.accent
+        let customStyle = appearance.layout.style(for: tile)
+        let customColor = customStyle.color?.swiftUIColor
+        let contrast = customStyle.resolvedContrast(colorScheme: colorScheme)
+        let hue = customColor ?? tile.accent
         let mult = appearance.surfaceOpacityMultiplier
 
         return Button {
@@ -463,44 +467,58 @@ struct MenuBarView: View {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
-                        .fill(hue.opacity(0.28 * mult))
+                        .fill(customColor != nil ? hue.opacity(0.28) : hue.opacity(0.28 * mult))
                         .frame(width: 34, height: 34)
                     Image(systemName: tile.symbol)
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(contrast?.foreground ?? .white)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tile.title)
                         .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(contrast?.foreground ?? .primary)
                         .lineLimit(1)
                     Text(tileSubtitle(tile))
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(contrast?.secondaryForeground ?? .secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                Group {
+                    if contrast?.needsScrim == true {
+                        RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
+                            .fill(Color.black.opacity(0.25))
+                    }
+                }
+            )
+            .padding(.horizontal, 5)
             .frame(maxWidth: .infinity)
             .frame(height: 58)
             .background(
                 ZStack {
-                    shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
-                    shape.fill(
-                        LinearGradient(
-                            colors: [hue.opacity(0.30 * mult), hue.opacity(0.16 * mult)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                    if let customColor {
+                        shape.fill(customColor.opacity(customStyle.clampedOpacity))
+                    } else {
+                        shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
+                        shape.fill(
+                            LinearGradient(
+                                colors: [hue.opacity(0.30 * mult), hue.opacity(0.16 * mult)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
                         )
-                    )
+                    }
                 }
             )
             .clipShape(shape)
             .rimHighlight(ABRadius.card)
             .contentShape(shape)
-            .abLiquidGlass(cornerRadius: ABRadius.card, tint: hue.opacity(0.20), interactive: true)
+            .abLiquidGlass(cornerRadius: ABRadius.card, tint: hue.opacity(customColor != nil ? customStyle.clampedOpacity * 0.45 : 0.20), interactive: true)
             .abHoverLift(scale: 1.02)
         }
         .buttonStyle(.plain)
@@ -519,7 +537,10 @@ struct MenuBarView: View {
 
     private func continuityTile(tile: BentoTile) -> some View {
         let shape = RoundedRectangle(cornerRadius: ABRadius.card, style: .continuous)
-        let hue = tile.accent
+        let customStyle = appearance.layout.style(for: tile)
+        let customColor = customStyle.color?.swiftUIColor
+        let contrast = customStyle.resolvedContrast(colorScheme: colorScheme)
+        let hue = customColor ?? tile.accent
         let mult = appearance.surfaceOpacityMultiplier
         let badgeCount = (tile == .alerts && !notifStore.entries.isEmpty) ? notifStore.entries.count : nil
         let isLiveDot = (tile == .webcam && WebcamReceiver.shared.isStreaming)
@@ -531,34 +552,47 @@ struct MenuBarView: View {
             VStack(spacing: 4) {
                 ZStack {
                     Circle()
-                        .fill(hue.opacity(0.88))
+                        .fill(customColor != nil ? Color.black.opacity(contrast?.needsScrim == true ? 0.25 : 0.14) : hue.opacity(0.88))
                         .frame(width: 26, height: 26)
                     Image(systemName: symbol)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(contrast?.foreground ?? .white)
                 }
                 Text(tile.title)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(contrast?.foreground ?? .primary)
                     .lineLimit(1)
                 Text(tileSubtitle(tile))
                     .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(contrast?.secondaryForeground ?? .secondary)
                     .lineLimit(1)
             }
             .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+            .background(
+                Group {
+                    if contrast?.needsScrim == true {
+                        RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
+                            .fill(Color.black.opacity(0.25))
+                    }
+                }
+            )
             .frame(maxWidth: .infinity)
             .frame(height: 70)
             .background(
                 ZStack {
-                    shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
-                    shape.fill(
-                        LinearGradient(
-                            colors: [hue.opacity(0.24 * mult), hue.opacity(0.12 * mult)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                    if let customColor {
+                        shape.fill(customColor.opacity(customStyle.clampedOpacity))
+                    } else {
+                        shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
+                        shape.fill(
+                            LinearGradient(
+                                colors: [hue.opacity(0.24 * mult), hue.opacity(0.12 * mult)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
                         )
-                    )
+                    }
                 }
             )
             .overlay(alignment: .topTrailing) {
@@ -583,7 +617,7 @@ struct MenuBarView: View {
             .clipShape(shape)
             .rimHighlight(ABRadius.card)
             .contentShape(shape)
-            .abLiquidGlass(cornerRadius: ABRadius.card, tint: hue.opacity(0.12), interactive: true)
+            .abLiquidGlass(cornerRadius: ABRadius.card, tint: hue.opacity(customColor != nil ? customStyle.clampedOpacity * 0.40 : 0.12), interactive: true)
             .abHoverLift(scale: 1.02)
         }
         .buttonStyle(.plain)
@@ -602,7 +636,10 @@ struct MenuBarView: View {
 
     private func dockToolTile(tile: BentoTile) -> some View {
         let shape = RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
-        let hue = tile.accent
+        let customStyle = appearance.layout.style(for: tile)
+        let customColor = customStyle.color?.swiftUIColor
+        let contrast = customStyle.resolvedContrast(colorScheme: colorScheme)
+        let hue = customColor ?? tile.accent
         let mult = appearance.surfaceOpacityMultiplier
 
         return Button {
@@ -611,31 +648,45 @@ struct MenuBarView: View {
             HStack(spacing: 5) {
                 Image(systemName: tile.symbol)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(hue)
+                    .foregroundStyle(contrast?.foreground ?? hue)
                 Text(tile.title)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(contrast?.foreground ?? .primary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                Group {
+                    if contrast?.needsScrim == true {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.black.opacity(0.25))
+                    }
+                }
+            )
+            .padding(.horizontal, 2)
             .frame(maxWidth: .infinity)
             .frame(height: 36)
             .background(
                 ZStack {
-                    shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
-                    shape.fill(
-                        LinearGradient(
-                            colors: [hue.opacity(0.18 * mult), hue.opacity(0.08 * mult)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                    if let customColor {
+                        shape.fill(customColor.opacity(customStyle.clampedOpacity))
+                    } else {
+                        shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
+                        shape.fill(
+                            LinearGradient(
+                                colors: [hue.opacity(0.18 * mult), hue.opacity(0.08 * mult)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
                         )
-                    )
+                    }
                 }
             )
             .clipShape(shape)
             .rimHighlight(ABRadius.control)
             .contentShape(shape)
-            .abLiquidGlass(cornerRadius: ABRadius.control, tint: hue.opacity(0.10), interactive: true)
+            .abLiquidGlass(cornerRadius: ABRadius.control, tint: hue.opacity(customColor != nil ? customStyle.clampedOpacity * 0.35 : 0.10), interactive: true)
             .abHoverLift(scale: 1.02)
         }
         .buttonStyle(.plain)

@@ -766,12 +766,14 @@ private final class AppearancePreviewDragState: ObservableObject {
     @Published var targetedSection: BentoPreviewSection?
     @Published var targetedTile: BentoTile?
     @Published var targetedHiddenTray = false
+    @Published var editingTile: BentoTile?
 }
 
 @MainActor
 private struct AppearanceAndLayoutTabView: View {
     @ObservedObject var appearance: ABAppearance
     @StateObject private var dragState = AppearancePreviewDragState()
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1002,7 +1004,14 @@ private struct AppearanceAndLayoutTabView: View {
                 Text("Menu Bar Popover Layout")
                     .font(.headline)
                 Spacer()
+                if appearance.layout.hasCustomColors {
+                    Button("Reset all colours") {
+                        appearance.resetAllTileColors()
+                    }
+                    .controlSize(.small)
+                }
                 Button("Reset to Default") {
+                    dragState.editingTile = nil
                     appearance.resetLayout()
                 }
                 .controlSize(.small)
@@ -1012,9 +1021,10 @@ private struct AppearanceAndLayoutTabView: View {
             Toggle("Show device & battery hero card", isOn: $appearance.layout.hero)
             Toggle("Show wireless ADB quick row", isOn: $appearance.layout.adbRow)
 
-            Text("Drag tiles inside the live 372 pt preview below to reorder slots or drag to Hidden Tiles.")
+            Text("Drag tiles inside the live 372 pt preview to reorder slots, or right-click any tile for Colour & Opacity.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 Spacer()
@@ -1022,6 +1032,10 @@ private struct AppearanceAndLayoutTabView: View {
                 Spacer()
             }
             .padding(.vertical, 4)
+
+            if let tile = dragState.editingTile {
+                tileStyleEditor(for: tile)
+            }
 
             hiddenTilesTray
         }
@@ -1170,47 +1184,88 @@ private struct AppearanceAndLayoutTabView: View {
     private func previewTileCard(tile: BentoTile, section: BentoPreviewSection, height: CGFloat) -> some View {
         let radius = section == .dock ? ABRadius.control : ABRadius.card
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let hue = tile.accent
+        let customStyle = appearance.layout.style(for: tile)
+        let customColor = customStyle.color?.swiftUIColor
+        let contrast = customStyle.resolvedContrast(colorScheme: colorScheme)
+        let hue = customColor ?? tile.accent
         let mult = appearance.surfaceOpacityMultiplier
         let isHovered = dragState.targetedTile == tile
+        let isEditing = dragState.editingTile == tile
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: 5) {
             Image(systemName: tile.symbol)
                 .font(.system(size: section == .dock ? 11 : 13, weight: .semibold))
-                .foregroundStyle(hue)
+                .foregroundStyle(contrast?.foreground ?? hue)
             Text(tile.title)
                 .font(.system(size: section == .dock ? 10.5 : 11.5, weight: .semibold))
+                .foregroundStyle(contrast?.foreground ?? .primary)
                 .lineLimit(1)
             Spacer(minLength: 2)
+            Button {
+                dragState.editingTile = (dragState.editingTile == tile) ? nil : tile
+            } label: {
+                Image(systemName: customColor != nil ? "paintpalette.fill" : "paintpalette")
+                    .font(.system(size: 10))
+                    .foregroundStyle(contrast?.secondaryForeground ?? .secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Colour & opacity for \(tile.title)")
             Button {
                 hideTile(tile)
             } label: {
                 Image(systemName: "minus.circle.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(contrast?.secondaryForeground ?? .secondary)
             }
             .buttonStyle(.plain)
             .help("Hide \(tile.title)")
         }
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(
+            Group {
+                if contrast?.needsScrim == true {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.black.opacity(0.25))
+                }
+            }
+        )
+        .padding(.horizontal, 2)
         .frame(maxWidth: .infinity)
         .frame(height: height)
         .background(
             ZStack {
-                shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
-                shape.fill(
-                    LinearGradient(
-                        colors: [hue.opacity(0.28 * mult), hue.opacity(0.14 * mult)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                if let customColor {
+                    shape.fill(customColor.opacity(customStyle.clampedOpacity))
+                } else {
+                    shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
+                    shape.fill(
+                        LinearGradient(
+                            colors: [hue.opacity(0.28 * mult), hue.opacity(0.14 * mult)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
-                )
-                if isHovered {
+                }
+                if isHovered || isEditing {
                     shape.strokeBorder(appearance.effectiveAccentColor, lineWidth: 1.5)
                 }
             }
         )
         .rimHighlight(radius)
+        .contextMenu {
+            Button("Colour…") {
+                dragState.editingTile = tile
+            }
+            Button("Opacity") {
+                dragState.editingTile = tile
+            }
+            Divider()
+            Button("Reset to Auto") {
+                appearance.layout.setStyle(nil, for: tile)
+            }
+            .disabled(customStyle.color == nil)
+        }
         .draggable(tile.rawValue)
         .dropDestination(for: String.self) { items, _ in
             guard let raw = items.first, let source = BentoTile(rawValue: raw) else { return false }
@@ -1218,6 +1273,74 @@ private struct AppearanceAndLayoutTabView: View {
         } isTargeted: { targeted in
             dragState.targetedTile = targeted ? tile : (dragState.targetedTile == tile ? nil : dragState.targetedTile)
         }
+    }
+
+    private func tileStyleEditor(for tile: BentoTile) -> some View {
+        let current = appearance.layout.style(for: tile)
+        let activeColor = current.color?.swiftUIColor ?? tile.accent
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: tile.symbol)
+                    .foregroundStyle(tile.accent)
+                Text("\(tile.title) Style")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                if current.color != nil {
+                    Button("Reset to Auto") {
+                        appearance.layout.setStyle(nil, for: tile)
+                    }
+                    .controlSize(.small)
+                }
+                Button("Done") {
+                    dragState.editingTile = nil
+                }
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 12) {
+                ColorPicker(
+                    "Tile colour",
+                    selection: Binding(
+                        get: { activeColor },
+                        set: { newColor in
+                            var updated = appearance.layout.style(for: tile)
+                            updated.color = CodableColor(newColor)
+                            appearance.layout.setStyle(updated, for: tile)
+                        }
+                    ),
+                    supportsOpacity: false
+                )
+
+                Divider()
+                    .frame(height: 18)
+
+                Text("Opacity")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Slider(
+                    value: Binding(
+                        get: { current.clampedOpacity },
+                        set: { newOpacity in
+                            var updated = appearance.layout.style(for: tile)
+                            if updated.color == nil {
+                                updated.color = CodableColor(tile.accent)
+                            }
+                            updated.opacity = min(max(newOpacity, 0.10), 0.85)
+                            appearance.layout.setStyle(updated, for: tile)
+                        }
+                    ),
+                    in: 0.10...0.85,
+                    step: 0.01
+                )
+                Text("\(Int((current.clampedOpacity * 100).rounded()))%")
+                    .font(.system(.caption, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, alignment: .trailing)
+            }
+        }
+        .padding(12)
+        .abSurfaceCard(cornerRadius: ABRadius.control)
     }
 
     private var hiddenTilesTray: some View {

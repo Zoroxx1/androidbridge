@@ -400,6 +400,89 @@ enum FooterAction: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct CodableColor: Codable, Equatable, Hashable {
+    var r: Double
+    var g: Double
+    var b: Double
+    var a: Double = 1.0
+
+    init(r: Double, g: Double, b: Double, a: Double = 1.0) {
+        self.r = min(max(r, 0), 1)
+        self.g = min(max(g, 0), 1)
+        self.b = min(max(b, 0), 1)
+        self.a = min(max(a, 0), 1)
+    }
+
+    init(_ color: Color) {
+        let srgb = NSColor(color).usingColorSpace(.sRGB) ?? NSColor.controlAccentColor.usingColorSpace(.sRGB)
+        if let srgb {
+            self.r = Double(srgb.redComponent)
+            self.g = Double(srgb.greenComponent)
+            self.b = Double(srgb.blueComponent)
+            self.a = Double(srgb.alphaComponent)
+        } else {
+            self.r = 0.0
+            self.g = 0.5
+            self.b = 0.5
+            self.a = 1.0
+        }
+    }
+
+    var swiftUIColor: Color {
+        Color(.sRGB, red: r, green: g, blue: b, opacity: a)
+    }
+}
+
+struct TileForegroundContrast {
+    let foreground: Color
+    let secondaryForeground: Color
+    let needsScrim: Bool
+}
+
+struct TileStyle: Codable, Equatable {
+    var color: CodableColor? = nil
+    var opacity: Double = 0.30
+
+    var clampedOpacity: Double {
+        min(max(opacity, 0.10), 0.85)
+    }
+
+    func resolvedContrast(colorScheme: ColorScheme) -> TileForegroundContrast? {
+        guard let c = color else { return nil }
+        let alpha = clampedOpacity
+        let bg = colorScheme == .dark ? 0.14 : 0.86
+        let effR = c.r * alpha + bg * (1.0 - alpha)
+        let effG = c.g * alpha + bg * (1.0 - alpha)
+        let effB = c.b * alpha + bg * (1.0 - alpha)
+
+        func linear(_ v: Double) -> Double {
+            v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
+        let L = 0.2126 * linear(effR) + 0.7152 * linear(effG) + 0.0722 * linear(effB)
+        let cWhite = (1.0 + 0.05) / (L + 0.05)
+        if cWhite >= 4.5 {
+            return TileForegroundContrast(
+                foreground: .white,
+                secondaryForeground: .white.opacity(0.78),
+                needsScrim: false
+            )
+        }
+        let cBlack = (L + 0.05) / 0.05
+        if cBlack >= 4.5 {
+            return TileForegroundContrast(
+                foreground: .black,
+                secondaryForeground: .black.opacity(0.70),
+                needsScrim: false
+            )
+        }
+        return TileForegroundContrast(
+            foreground: .white,
+            secondaryForeground: .white.opacity(0.84),
+            needsScrim: true
+        )
+    }
+}
+
 struct BentoLayout: Codable, Equatable {
     var hero: Bool = true
     var primary: [BentoTile] = [.mirror, .dex]
@@ -408,8 +491,63 @@ struct BentoLayout: Codable, Equatable {
     var adbRow: Bool = true
     var footer: [FooterAction] = [.settings, .pairQR, .reconnect, .unpair, .quit]
     var footerIconsOnly: Bool = false
+    var styles: [String: TileStyle] = [:]
 
     static let `default` = BentoLayout()
+
+    enum CodingKeys: String, CodingKey {
+        case hero, primary, quad, dock, adbRow, footer, footerIconsOnly, styles
+    }
+
+    init(
+        hero: Bool = true,
+        primary: [BentoTile] = [.mirror, .dex],
+        quad: [BentoTile] = [.messages, .alerts, .calls, .webcam],
+        dock: [BentoTile] = [.files, .sendFile, .sendTab],
+        adbRow: Bool = true,
+        footer: [FooterAction] = [.settings, .pairQR, .reconnect, .unpair, .quit],
+        footerIconsOnly: Bool = false,
+        styles: [String: TileStyle] = [:]
+    ) {
+        self.hero = hero
+        self.primary = primary
+        self.quad = quad
+        self.dock = dock
+        self.adbRow = adbRow
+        self.footer = footer
+        self.footerIconsOnly = footerIconsOnly
+        self.styles = styles
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hero = try c.decodeIfPresent(Bool.self, forKey: .hero) ?? true
+        self.primary = try c.decodeIfPresent([BentoTile].self, forKey: .primary) ?? [.mirror, .dex]
+        self.quad = try c.decodeIfPresent([BentoTile].self, forKey: .quad) ?? [.messages, .alerts, .calls, .webcam]
+        self.dock = try c.decodeIfPresent([BentoTile].self, forKey: .dock) ?? [.files, .sendFile, .sendTab]
+        self.adbRow = try c.decodeIfPresent(Bool.self, forKey: .adbRow) ?? true
+        self.footer = try c.decodeIfPresent([FooterAction].self, forKey: .footer) ?? [.settings, .pairQR, .reconnect, .unpair, .quit]
+        self.footerIconsOnly = try c.decodeIfPresent(Bool.self, forKey: .footerIconsOnly) ?? false
+        self.styles = try c.decodeIfPresent([String: TileStyle].self, forKey: .styles) ?? [:]
+    }
+
+    func style(for tile: BentoTile) -> TileStyle {
+        styles[tile.rawValue] ?? TileStyle()
+    }
+
+    mutating func setStyle(_ style: TileStyle?, for tile: BentoTile) {
+        if let style, style.color != nil {
+            var sanitized = style
+            sanitized.opacity = style.clampedOpacity
+            styles[tile.rawValue] = sanitized
+        } else {
+            styles.removeValue(forKey: tile.rawValue)
+        }
+    }
+
+    var hasCustomColors: Bool {
+        styles.values.contains { $0.color != nil }
+    }
 
     var hiddenTiles: [BentoTile] {
         let visible = Set(primary + quad + dock)
@@ -615,6 +753,10 @@ final class ABAppearance: ObservableObject {
     func resetLayout() {
         layout = .default
         UserDefaults.standard.removeObject(forKey: Self.layoutKey)
+    }
+
+    func resetAllTileColors() {
+        layout.styles.removeAll()
     }
 
     var effectiveBlurMode: BlurMode {
@@ -927,8 +1069,8 @@ final class ABContinuousBackdropController {
         let targetSize = winFrame.size
         let context = ciContext
 
-        Task { @MainActor [weak self, weak window, weak container] in
-            guard let self, let window, let container, window.isVisible else { return }
+        Task { @MainActor [weak window, weak container] in
+            guard let window, let container, window.isVisible else { return }
             do {
                 let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 guard let display = shareable.displays.first(where: { $0.displayID == displayID }) else { return }
