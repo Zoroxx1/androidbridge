@@ -65,6 +65,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         BridgeSettingsStore.shared.refreshPermissions()
 
         if let existing = window {
+            ABWindowRegistry.shared.add(existing)
+            ABAppearance.shared.apply(to: existing)
             AppVisibilityCoordinator.shared.presentWindow(existing)
             return
         }
@@ -75,13 +77,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.title = "AndroidBridge Settings"
         win.titlebarAppearsTransparent = true
         win.delegate = self
-        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
             autosaveName: "ABSettingsWindow",
             minSize: NSSize(width: 680, height: 500),
             initialSize: NSSize(width: 760, height: 580)
         )
+        ABWindowRegistry.shared.add(win)
 
         self.window = win
         AppVisibilityCoordinator.shared.presentWindow(win)

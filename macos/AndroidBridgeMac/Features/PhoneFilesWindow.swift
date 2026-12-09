@@ -130,6 +130,8 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             currentPath = p
         }
         if let win = window {
+            ABWindowRegistry.shared.add(win)
+            ABAppearance.shared.apply(to: win)
             AppVisibilityCoordinator.shared.presentWindow(win)
         }
         loadDirectory(currentPath)
@@ -271,24 +273,19 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         sideScroll.focusRingType = .none
         sideScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let sidebarContainer: NSView
-        if ABAppearance.shared.effectiveGlassIntensity != .solid {
-            let vev = NSVisualEffectView()
-            vev.material = .sidebar
-            vev.blendingMode = .behindWindow
-            vev.state = .followsWindowActiveState
-            vev.translatesAutoresizingMaskIntoConstraints = false
-            vev.addSubview(sideScroll)
-            NSLayoutConstraint.activate([
-                sideScroll.topAnchor.constraint(equalTo: vev.topAnchor),
-                sideScroll.bottomAnchor.constraint(equalTo: vev.bottomAnchor),
-                sideScroll.leadingAnchor.constraint(equalTo: vev.leadingAnchor),
-                sideScroll.trailingAnchor.constraint(equalTo: vev.trailingAnchor),
-            ])
-            sidebarContainer = vev
-        } else {
-            sidebarContainer = sideScroll
-        }
+        let vev = NSVisualEffectView()
+        vev.material = .sidebar
+        vev.blendingMode = .behindWindow
+        vev.state = .followsWindowActiveState
+        vev.translatesAutoresizingMaskIntoConstraints = false
+        vev.addSubview(sideScroll)
+        NSLayoutConstraint.activate([
+            sideScroll.topAnchor.constraint(equalTo: vev.topAnchor),
+            sideScroll.bottomAnchor.constraint(equalTo: vev.bottomAnchor),
+            sideScroll.leadingAnchor.constraint(equalTo: vev.leadingAnchor),
+            sideScroll.trailingAnchor.constraint(equalTo: vev.trailingAnchor),
+        ])
+        let sidebarContainer: NSView = vev
 
         // Grid (NSCollectionView with native rubber-band selection)
         let layout = NSCollectionViewFlowLayout()
@@ -455,6 +452,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         ])
 
         LiquidGlassAppKit.applyGlassWindowRoot(to: win, contentView: root)
+        ABWindowRegistry.shared.add(win)
     }
 
     // ------------------------------------------------------------- Directory & Search

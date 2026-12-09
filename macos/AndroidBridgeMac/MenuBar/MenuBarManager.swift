@@ -121,6 +121,10 @@ final class MenuBarManager: NSObject, ObservableObject {
         }
     }
 
+    func refreshAppearance() {
+        popover.appearance = ABAppearance.shared.nsAppearance
+    }
+
     @objc nonisolated private func togglePopover(_ sender: Any?) {
         MainActor.assumeIsolated {
             guard let button = statusItem?.button, button.window != nil else { return }

@@ -483,6 +483,8 @@ final class NotificationsPanel: NSObject {
         }
         NotificationHandler.shared.requestSyncNow()
         if let win = window {
+            ABWindowRegistry.shared.add(win)
+            ABAppearance.shared.apply(to: win)
             AppVisibilityCoordinator.shared.presentWindow(win)
         }
     }
@@ -503,13 +505,13 @@ final class NotificationsPanel: NSObject {
         let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: NotificationsCenterView())
         let win = NSWindow(contentViewController: controller)
         win.title = "Notifications"
-        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
             autosaveName: "ABNotificationsWindow",
             minSize: NSSize(width: 420, height: 480),
             initialSize: NSSize(width: 520, height: 640)
         )
+        ABWindowRegistry.shared.add(win)
         window = win
     }
 }
@@ -528,6 +530,7 @@ private struct NotificationsCenterView: View {
     @ObservedObject private var store = NotificationHandler.shared
     @ObservedObject private var connection = ConnectionManager.shared
     @ObservedObject private var settings = BridgeSettingsStore.shared
+    @ObservedObject private var appearance = ABAppearance.shared
     @StateObject private var ui = NotificationsCenterUIState()
 
     private var filteredEntries: [NotificationEntry] {
@@ -637,7 +640,7 @@ private struct NotificationsCenterView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .background(Color.white.opacity(ABSurface.card), in: Capsule())
+        .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Capsule())
         .overlay(
             Group {
                 if let tint {
@@ -738,7 +741,7 @@ private struct NotificationsCenterView: View {
             HStack(alignment: .top, spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
-                        .fill(Color.white.opacity(ABSurface.card))
+                        .fill(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier))
                         .frame(width: 28, height: 28)
                         .overlay(
                             RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Native macOS 26+ Tahoe Liquid Glass surface & window lifecycle system.
@@ -413,17 +414,19 @@ final class ABAppearance: ObservableObject {
     private static let accentKey = "ab.accentPreset.v1"
     private static let layoutKey = "ab.bentoLayout.v1"
 
+    private var cancellables = Set<AnyCancellable>()
+
     @Published var mode: AppearanceMode {
         didSet {
             UserDefaults.standard.set(mode.rawValue, forKey: Self.modeKey)
-            AppVisibilityCoordinator.shared.applyAppearanceAndGlassToAllWindows()
+            ABWindowRegistry.shared.reapplyAll()
         }
     }
 
     @Published var glassIntensity: GlassIntensity {
         didSet {
             UserDefaults.standard.set(glassIntensity.rawValue, forKey: Self.glassKey)
-            AppVisibilityCoordinator.shared.applyAppearanceAndGlassToAllWindows()
+            ABWindowRegistry.shared.reapplyAll()
         }
     }
 
@@ -456,6 +459,15 @@ final class ABAppearance: ObservableObject {
         self.glassIntensity = g
         self.accentPreset = a
         self.layout = l
+
+        objectWillChange
+            .debounce(for: .milliseconds(16), scheduler: RunLoop.main)
+            .sink { _ in
+                Task { @MainActor in
+                    ABWindowRegistry.shared.reapplyAll()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     var effectiveGlassIntensity: GlassIntensity {
@@ -497,6 +509,99 @@ final class ABAppearance: ObservableObject {
     func resetLayout() {
         layout = .default
         UserDefaults.standard.removeObject(forKey: Self.layoutKey)
+    }
+
+    @available(macOS 26.0, *)
+    func applyGlassProperties(to glass: NSGlassEffectView) {
+        let solid = effectiveGlassIntensity == .solid
+        glass.style = solid ? .regular : .clear
+        glass.cornerRadius = ABRadius.window
+        let tintAlpha = solid ? 0.96 : glassTintAlpha
+        glass.tintColor = NSColor(name: nil) { app in
+            let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if solid {
+                return isDark
+                    ? NSColor(calibratedWhite: 0.12, alpha: tintAlpha)
+                    : NSColor(calibratedWhite: 0.96, alpha: tintAlpha)
+            }
+            return isDark
+                ? NSColor.white.withAlphaComponent(tintAlpha)
+                : NSColor.black.withAlphaComponent(tintAlpha * 0.4)
+        }
+    }
+
+    /// Mutates window appearance and glass root in place without rebuilding view hierarchies.
+    func apply(to window: NSWindow) {
+        if window is NSPanel || window.title == "AndroidBridge Webcam Feed" {
+            return
+        }
+
+        window.appearance = nsAppearance
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.styleMask.insert(.fullSizeContentView)
+        window.isMovableByWindowBackground = true
+
+        let solid = effectiveGlassIntensity == .solid
+        let label = window.title.isEmpty ? "Untitled" : window.title
+
+        if #available(macOS 26.0, *) {
+            window.isOpaque = solid
+            window.backgroundColor = solid ? .windowBackgroundColor : .clear
+            window.hasShadow = true
+
+            if let glass = window.contentView as? NSGlassEffectView {
+                applyGlassProperties(to: glass)
+                if let hosted = glass.contentView {
+                    hosted.wantsLayer = true
+                    hosted.layer?.backgroundColor = NSColor.clear.cgColor
+                    hosted.layer?.isOpaque = false
+                }
+                let styleTag = solid ? "regular(solid)" : "clear(\(glassIntensity.rawValue))"
+                let loggedAlpha = solid ? 0.96 : glassTintAlpha
+                NSLog("ABLAYER %@ root=NSGlassEffectView style=%@ tint=%.3f mode=%@", label, styleTag, loggedAlpha, mode.rawValue)
+            } else {
+                let rootType = window.contentView.map { String(describing: type(of: $0)) } ?? "nil"
+                NSLog("ABLAYER %@ root=%@ style=%@ tint=%.3f mode=%@", label, rootType, solid ? "solid-non-glass" : "non-glass", 0.0, mode.rawValue)
+            }
+        } else {
+            if let vev = window.contentView as? NSVisualEffectView {
+                vev.material = solid ? .windowBackground : .underWindowBackground
+                vev.state = .followsWindowActiveState
+            }
+            window.isOpaque = solid
+            window.backgroundColor = solid ? .windowBackgroundColor : .clear
+            let rootType = window.contentView.map { String(describing: type(of: $0)) } ?? "nil"
+            NSLog("ABLAYER %@ root=%@ style=%@ tint=%.3f mode=%@", label, rootType, solid ? "solid-vev" : "vev", 0.0, mode.rawValue)
+        }
+
+        window.invalidateShadow()
+        window.contentView?.needsDisplay = true
+    }
+}
+
+@MainActor
+final class ABWindowRegistry {
+    static let shared = ABWindowRegistry()
+
+    private let table = NSHashTable<NSWindow>.weakObjects()
+
+    private init() {}
+
+    func add(_ window: NSWindow) {
+        if window is NSPanel || window.title == "AndroidBridge Webcam Feed" {
+            return
+        }
+        table.add(window)
+        ABAppearance.shared.apply(to: window)
+    }
+
+    func reapplyAll() {
+        for window in table.allObjects {
+            ABAppearance.shared.apply(to: window)
+        }
+        MenuBarManager.shared?.refreshAppearance()
     }
 }
 
@@ -766,30 +871,10 @@ enum LiquidGlassAppKit {
             innerContent.layer?.backgroundColor = NSColor.clear.cgColor
             innerContent.layer?.isOpaque = false
         }
-        let intensity = ABAppearance.shared.effectiveGlassIntensity
-        if intensity == .solid {
-            let plain = NSView(frame: frame)
-            plain.wantsLayer = true
-            plain.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-            plain.autoresizingMask = [.width, .height]
-            if let innerContent {
-                innerContent.frame = plain.bounds
-                innerContent.autoresizingMask = [.width, .height]
-                plain.addSubview(innerContent)
-            }
-            return plain
-        }
         if #available(macOS 26.0, *) {
+            // Always root in NSGlassEffectView on macOS 26+ so Solid/Liquid/Water mutate in place.
             let glass = NSGlassEffectView(frame: frame)
-            glass.style = .clear
-            let tintAlpha = ABAppearance.shared.glassTintAlpha
-            glass.tintColor = NSColor(name: nil) { app in
-                let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                return isDark
-                    ? NSColor.white.withAlphaComponent(tintAlpha)
-                    : NSColor.black.withAlphaComponent(tintAlpha * 0.4)
-            }
-            glass.cornerRadius = ABRadius.window
+            ABAppearance.shared.applyGlassProperties(to: glass)
             glass.autoresizingMask = [.width, .height]
             if let innerContent {
                 innerContent.frame = glass.bounds
@@ -798,8 +883,9 @@ enum LiquidGlassAppKit {
             }
             return glass
         }
+        let intensity = ABAppearance.shared.effectiveGlassIntensity
         let vev = NSVisualEffectView(frame: frame)
-        vev.material = .underWindowBackground
+        vev.material = intensity == .solid ? .windowBackground : .underWindowBackground
         vev.blendingMode = .behindWindow
         vev.state = .followsWindowActiveState
         vev.autoresizingMask = [.width, .height]
@@ -812,32 +898,7 @@ enum LiquidGlassAppKit {
     }
 
     static func configureGlassWindowAppearance(_ window: NSWindow) {
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.titlebarSeparatorStyle = .none
-        window.styleMask.insert(.fullSizeContentView)
-        window.isMovableByWindowBackground = true
-        window.appearance = ABAppearance.shared.nsAppearance
-
-        let solid = ABAppearance.shared.effectiveGlassIntensity == .solid
-        if !solid, #available(macOS 26.0, *) {
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.hasShadow = true
-        } else {
-            window.isOpaque = true
-            window.backgroundColor = .windowBackgroundColor
-        }
-        if #available(macOS 26.0, *), let glass = window.contentView as? NSGlassEffectView {
-            let tintAlpha = ABAppearance.shared.glassTintAlpha
-            glass.style = .clear
-            glass.tintColor = NSColor(name: nil) { app in
-                let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                return isDark
-                    ? NSColor.white.withAlphaComponent(tintAlpha)
-                    : NSColor.black.withAlphaComponent(tintAlpha * 0.4)
-            }
-        }
+        ABAppearance.shared.apply(to: window)
     }
 
     static func applyGlassWindowRoot(to window: NSWindow, contentView innerContent: NSView) {
@@ -881,6 +942,9 @@ private final class GlassHostingContainerController<Content: View>: NSViewContro
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.view.layer?.isOpaque = false
+        if let win = self.view.window {
+            ABWindowRegistry.shared.add(win)
+        }
         LiquidGlassAppKit.auditLayers(self.view, tag: String(describing: Content.self))
     }
 }
@@ -930,6 +994,7 @@ final class AppVisibilityCoordinator: NSObject {
             window.setFrameAutosaveName(autosaveName)
         }
         managedWindows.add(window)
+        ABWindowRegistry.shared.add(window)
 
         let num = window.windowNumber
         if !observedWindowNumbers.contains(num) {
@@ -981,19 +1046,13 @@ final class AppVisibilityCoordinator: NSObject {
     }
 
     func applyAppearanceAndGlassToAllWindows() {
-        let modeApp = ABAppearance.shared.nsAppearance
-        for win in managedWindows.allObjects {
-            let isVideoFeed = win.title == "AndroidBridge Webcam Feed"
-            if !isVideoFeed {
-                LiquidGlassAppKit.configureGlassWindowAppearance(win)
-                win.appearance = modeApp
-            }
-        }
+        ABWindowRegistry.shared.reapplyAll()
     }
 
     func present(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
         MenuBarManager.shared?.closePopover()
         register(window, autosaveName: autosaveName, minSize: minSize)
+        ABAppearance.shared.apply(to: window)
 
         if window is NSPanel {
             DispatchQueue.main.async {
@@ -1015,6 +1074,7 @@ final class AppVisibilityCoordinator: NSObject {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }
+            ABAppearance.shared.apply(to: window)
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.orderFrontRegardless()

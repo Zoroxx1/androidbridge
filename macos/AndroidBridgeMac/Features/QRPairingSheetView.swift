@@ -423,6 +423,8 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
 
     func show() {
         if let existing = window {
+            ABWindowRegistry.shared.add(existing)
+            ABAppearance.shared.apply(to: existing)
             AppVisibilityCoordinator.shared.presentWindow(existing)
             return
         }
@@ -433,13 +435,13 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
         win.title = "Pair via QR Code"
         win.titlebarAppearsTransparent = true
         win.delegate = self
-        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
             autosaveName: "ABQRPairingWindow",
             minSize: NSSize(width: 440, height: 520),
             initialSize: NSSize(width: 460, height: 560)
         )
+        ABWindowRegistry.shared.add(win)
         self.window = win
         AppVisibilityCoordinator.shared.presentWindow(win)
     }
@@ -466,6 +468,7 @@ struct QRPairingSheetView: View {
     let onClose: () -> Void
 
     @ObservedObject private var connection = ConnectionManager.shared
+    @ObservedObject private var appearance = ABAppearance.shared
     @StateObject private var adbPair = WirelessAdbPairingController()
     @StateObject private var ui = QRPairingUIState()
 
@@ -500,6 +503,7 @@ struct QRPairingSheetView: View {
         }
         .padding(18)
         .frame(minWidth: 440, minHeight: 500)
+        .abLiquidGlassWindow()
         .onDisappear {
             adbPair.stopBrowsers()
         }

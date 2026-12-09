@@ -98,6 +98,8 @@ final class WebcamControlPanel: NSObject {
         WebcamReceiver.shared.previewLayer = displayLayer
         syncFromReceiver()
         if let win = panel {
+            ABWindowRegistry.shared.add(win)
+            ABAppearance.shared.apply(to: win)
             AppVisibilityCoordinator.shared.presentWindow(win)
         }
 
@@ -358,6 +360,7 @@ final class WebcamControlPanel: NSObject {
             minSize: NSSize(width: 360, height: 560),
             initialSize: initialRect.size
         )
+        ABWindowRegistry.shared.add(win)
         panel = win
     }
 

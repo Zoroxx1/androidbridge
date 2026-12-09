@@ -429,16 +429,18 @@ final class SmsWindow {
             let newWindow = NSWindow(contentViewController: controller)
             newWindow.title = "Messages"
             newWindow.titlebarAppearsTransparent = true
-            LiquidGlassAppKit.configureGlassWindowAppearance(newWindow)
             AppVisibilityCoordinator.shared.configureStandardWindow(
                 newWindow,
                 autosaveName: "ABSmsWindow",
                 minSize: NSSize(width: 680, height: 480),
                 initialSize: NSSize(width: 860, height: 600)
             )
+            ABWindowRegistry.shared.add(newWindow)
             window = newWindow
         }
         if let win = window {
+            ABWindowRegistry.shared.add(win)
+            ABAppearance.shared.apply(to: win)
             AppVisibilityCoordinator.shared.presentWindow(win)
         }
         if SmsStore.shared.conversations.isEmpty {
@@ -474,6 +476,7 @@ private struct SmsRenderItem: Identifiable {
 struct SmsView: View {
     @ObservedObject private var store = SmsStore.shared
     @ObservedObject private var contactsStore = ContactsStore.shared
+    @ObservedObject private var appearance = ABAppearance.shared
     @StateObject private var input = SmsDraftState()
 
     private var filteredConversations: [SmsConversation] {
@@ -537,7 +540,7 @@ struct SmsView: View {
                 .font(.body)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color.white.opacity(ABSurface.card), in: Capsule())
+                .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Capsule())
                 .rimHighlight(ABRadius.pill)
                 .onSubmit(startConversation)
 
@@ -547,7 +550,7 @@ struct SmsView: View {
         }
         .padding(.horizontal, ABSpace.s)
         .padding(.vertical, 7)
-        .background(Color.white.opacity(ABSurface.chrome))
+        .background(Color.white.opacity(ABSurface.chrome * appearance.surfaceOpacityMultiplier))
     }
 
     private var suggestionsBar: some View {
@@ -586,7 +589,7 @@ struct SmsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
-        .background(Color.white.opacity(ABSurface.card))
+        .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier))
         .rimHighlight(ABRadius.card)
     }
 
@@ -621,7 +624,7 @@ struct SmsView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color.white.opacity(ABSurface.card), in: Capsule())
+            .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Capsule())
             .rimHighlight(ABRadius.pill)
             .padding(.horizontal, ABSpace.xs)
 
@@ -666,7 +669,7 @@ struct SmsView: View {
                 .padding(.vertical, 3)
                 .listRowBackground(
                     isSelected
-                        ? RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.white.opacity(ABSurface.cardHover))
+                        ? RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.white.opacity(ABSurface.cardHover * appearance.surfaceOpacityMultiplier))
                         : RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.clear)
                 )
                 .tag(conversation.threadId)
@@ -676,7 +679,7 @@ struct SmsView: View {
             .tint(.clear)
             .background(Color.clear)
         }
-        .background(Color.white.opacity(ABSurface.chrome))
+        .background(Color.white.opacity(ABSurface.chrome * appearance.surfaceOpacityMultiplier))
     }
 
     private var messagePane: some View {
@@ -898,8 +901,8 @@ struct SmsView: View {
                     .background(
                         bubbleShape.fill(
                             message.outgoing
-                                ? Color.accentColor.opacity(0.22)
-                                : Color.white.opacity(ABSurface.card)
+                                ? appearance.effectiveAccentColor.opacity(0.22)
+                                : Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier)
                         )
                     )
                     .overlay(

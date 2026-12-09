@@ -641,6 +641,8 @@ final class DialerPanel: NSObject {
             ConnectionManager.shared.send(type: .syncContacts)
         }
         if let win = panel {
+            ABWindowRegistry.shared.add(win)
+            ABAppearance.shared.apply(to: win)
             AppVisibilityCoordinator.shared.presentWindow(win)
         }
     }
@@ -649,13 +651,13 @@ final class DialerPanel: NSObject {
         let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: DialerRootView())
         let win = NSWindow(contentViewController: controller)
         win.title = "Calls"
-        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
             autosaveName: "ABCallsWindow",
             minSize: NSSize(width: 380, height: 540),
             initialSize: NSSize(width: 420, height: 610)
         )
+        ABWindowRegistry.shared.add(win)
         panel = win
     }
 }
@@ -677,6 +679,7 @@ private final class DialerUIState: ObservableObject {
 @MainActor
 private struct DialerRootView: View {
     @ObservedObject private var store = ContactsStore.shared
+    @ObservedObject private var appearance = ABAppearance.shared
     @StateObject private var ui = DialerUIState()
 
     private var filteredContacts: [ContactEntry] {
@@ -822,7 +825,7 @@ private struct DialerRootView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(Color.white.opacity(ABSurface.card), in: Capsule())
+            .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Capsule())
             .rimHighlight(ABRadius.pill)
             .padding(.horizontal, ABSpace.m)
 
@@ -956,6 +959,7 @@ private struct DialerKeyCircleButton: View {
     let digit: String
     let letters: String
     let action: () -> Void
+    @ObservedObject private var appearance = ABAppearance.shared
 
     var body: some View {
         Button(action: action) {
@@ -968,7 +972,7 @@ private struct DialerKeyCircleButton: View {
                     .foregroundStyle(.secondary)
             }
             .frame(width: 68, height: 68)
-            .background(Color.white.opacity(ABSurface.card), in: Circle())
+            .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Circle())
             .rimHighlight(ABRadius.pill)
             .contentShape(Circle())
         }
