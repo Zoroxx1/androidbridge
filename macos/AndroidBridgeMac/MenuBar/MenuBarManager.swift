@@ -84,11 +84,16 @@ final class MenuBarManager: NSObject, ObservableObject {
 
     func openPopover() {
         guard !popover.isShown, let button = statusItem?.button, button.window != nil else { return }
+        popover.appearance = ABAppearance.shared.nsAppearance
+        popover.contentViewController?.view.window?.initialFirstResponder = nil
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.popover.isShown else { return }
-            self.popover.contentViewController?.view.window?.makeKey()
+            let win = self.popover.contentViewController?.view.window
+            win?.initialFirstResponder = nil
+            win?.makeFirstResponder(nil)
+            win?.makeKey()
         }
     }
 
@@ -122,11 +127,16 @@ final class MenuBarManager: NSObject, ObservableObject {
             if popover.isShown {
                 popover.performClose(nil)
             } else {
+                popover.appearance = ABAppearance.shared.nsAppearance
+                popover.contentViewController?.view.window?.initialFirstResponder = nil
                 NSApp.activate(ignoringOtherApps: true)
                 popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.popover.isShown else { return }
-                    self.popover.contentViewController?.view.window?.makeKey()
+                    let win = self.popover.contentViewController?.view.window
+                    win?.initialFirstResponder = nil
+                    win?.makeFirstResponder(nil)
+                    win?.makeKey()
                 }
             }
         }
