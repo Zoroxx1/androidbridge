@@ -233,6 +233,11 @@ object BridgePrefs {
     fun featureEnabled(context: Context, feature: Feature): Boolean =
         toggles(context).getBoolean(feature.prefKey, feature.defaultOn)
 
+    fun anyAutoStartFeatureEnabled(context: Context): Boolean =
+        featureEnabled(context, Feature.SMS) ||
+            featureEnabled(context, Feature.CALLS) ||
+            featureEnabled(context, Feature.NOTIFICATIONS)
+
     fun setFeatureEnabled(context: Context, feature: Feature, enabled: Boolean) {
         toggles(context).edit().putBoolean(feature.prefKey, enabled).apply()
     }

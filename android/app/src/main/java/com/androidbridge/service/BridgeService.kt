@@ -12,6 +12,9 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -57,6 +60,7 @@ class BridgeService : Service() {
         private const val NOTIFICATION_ID = 4711
         const val ACTION_START_MIRROR = "com.androidbridge.ACTION_START_MIRROR"
         const val ACTION_STOP_WEBCAM = "com.androidbridge.ACTION_STOP_WEBCAM"
+        const val ACTION_RECONNECT = "com.androidbridge.ACTION_RECONNECT"
 
         private const val CONTACTS_RESYNC_MS = 5 * 60_000L
         private const val IDLE_TIMEOUT_MS = 60_000L
@@ -194,8 +198,118 @@ class BridgeService : Service() {
                     webcam.stop()
                     notifyStatus()
                 }
+                ACTION_RECONNECT -> {
+                    restartBridgeTransport("notification")
+                }
             }
         }
+    }
+
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private fun registerNetworkWatcher() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mainHandler.post { restartBridgeTransport("net-available") }
+            }
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                mainHandler.post {
+                    if (!externalCastActive) {
+                        mdns.reregisterService()
+                    }
+                }
+            }
+            override fun onLost(network: Network) {
+                mainHandler.post { pauseTransport("net-lost") }
+            }
+        }
+        networkCallback = cb
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerDefaultNetworkCallback failed: ${t.message}")
+            networkCallback = null
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun hasActiveLanInterface(): Boolean {
+        return try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return false
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val n = iface.name?.lowercase().orEmpty()
+                if (n.startsWith("wlan") || n.startsWith("swlan") || n.startsWith("ap") ||
+                    n.startsWith("softap") || n.startsWith("eth") || n.startsWith("rndis")
+                ) {
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val a = addrs.nextElement()
+                        if (a is java.net.Inet4Address && !a.isLoopbackAddress && a.isSiteLocalAddress) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun restartBridgeTransport(reason: String) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = try {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidBridge:Reconnect")?.apply {
+                setReferenceCounted(false)
+                acquire(15_000L)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        try {
+            Log.i(TAG, "restartBridgeTransport(reason=$reason)")
+            lowPowerMode = false
+            lastTrafficAt = System.currentTimeMillis()
+            armIdleTimer()
+            if (!connection.isListening()) {
+                connection.start()
+            }
+            if (!externalCastActive) {
+                mdns.reregisterService()
+                webRtc.start()
+            }
+            statusDetail = if (connected) statusDetail else "Searching..."
+            notifyStatus()
+        } finally {
+            try {
+                wakeLock?.takeIf { it.isHeld }?.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun pauseTransport(reason: String) {
+        // Hotspot Safeguard: do not pause local transport when Hotspot (swlan0/ap0) is up.
+        if (connected || externalCastActive || hasActiveLanInterface()) {
+            Log.d(TAG, "pauseTransport($reason) ignored while LAN/cast active")
+            return
+        }
+        Log.i(TAG, "pauseTransport(reason=$reason) — pausing retries while offline")
+        webRtc.stop()
+        mdns.unregisterService()
+        statusDetail = "Waiting for network..."
+        notifyStatus()
     }
 
     fun isConnected(): Boolean = connected
@@ -503,6 +617,7 @@ class BridgeService : Service() {
         val mirrorFilter = IntentFilter().apply {
             addAction(ACTION_START_MIRROR)
             addAction(ACTION_STOP_WEBCAM)
+            addAction(ACTION_RECONNECT)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(mirrorActionReceiver, mirrorFilter, Context.RECEIVER_NOT_EXPORTED)
@@ -511,6 +626,7 @@ class BridgeService : Service() {
             registerReceiver(mirrorActionReceiver, mirrorFilter)
         }
         registerScrcpyDisplayWatcher()
+        registerNetworkWatcher()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -544,6 +660,7 @@ class BridgeService : Service() {
     override fun onDestroy() {
         castPacer.stop()
         releaseExternalCastLocks()
+        unregisterNetworkWatcher()
         unregisterScrcpyDisplayWatcher()
         mainHandler.removeCallbacks(castWsDisconnectGraceTask)
         mainHandler.removeCallbacks(contactsResyncTask)
@@ -962,6 +1079,12 @@ class BridgeService : Service() {
                 Intent(if (webcam.isRunning()) ACTION_STOP_WEBCAM else ACTION_START_MIRROR).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+            val reconnectIntent = PendingIntent.getBroadcast(
+                this,
+                3,
+                Intent(ACTION_RECONNECT).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
 
             @Suppress("DEPRECATION")
             builder.addAction(0, "📁 Send File", sendFileIntent)
@@ -972,7 +1095,7 @@ class BridgeService : Service() {
                 secondActionIntent,
             )
             @Suppress("DEPRECATION")
-            builder.addAction(0, "⚙ Open", openIntent)
+            builder.addAction(0, "↻ Reconnect", reconnectIntent)
         }
 
         return builder.build()

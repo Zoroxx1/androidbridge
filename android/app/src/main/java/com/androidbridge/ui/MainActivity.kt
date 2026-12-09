@@ -86,6 +86,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
     private lateinit var restartCard: LinearLayout
     private lateinit var featureList: LinearLayout
     private lateinit var quickActionsSwitch: Switch
+    private lateinit var batteryStatusView: TextView
 
     private val switches = mutableMapOf<Feature, Switch>()
     private val statusLabels = mutableMapOf<Feature, TextView>()
@@ -115,7 +116,6 @@ class MainActivity : Activity(), BridgeService.StatusListener {
 
         buildFeatureRows()
         bindActions()
-        maybeAskForBatteryWhitelist()
         maybeAskForAllFilesAccess()
         handleIncomingIntent(intent)
     }
@@ -167,6 +167,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             com.androidbridge.features.NotificationHandler.ensureBoundAndSync(this, initialSync = true)
         }
         refreshNotificationBanner()
+        refreshBatteryRow()
         refreshRows()
         if (awaitingAccessibilityForMirror &&
             BridgePrefs.featureEnabled(this, Feature.SCREEN_MIRROR) &&
@@ -431,6 +432,52 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         settingsCard.addView(quickLabel)
         settingsCard.addView(quickActionsSwitch)
         root.addView(settingsCard)
+
+        // BACKGROUND SURVIVAL ROW (F4: explicit row instead of silent launch dialog)
+        val batteryCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(COLOR_CARD, 12)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(10)
+            }
+            setOnClickListener { promptBatteryOptimizationSettings() }
+        }
+        val batteryTitle = TextView(this).apply {
+            text = "Background connection (Battery)"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.DEFAULT_BOLD)
+        }
+        val batteryHint = TextView(this).apply {
+            text = "Allow background Wi-Fi reconnects without opening the app. Samsung: App info → Battery → Unrestricted."
+            textSize = 11f
+            setTextColor(COLOR_SECONDARY)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(3)
+            }
+        }
+        batteryStatusView = TextView(this).apply {
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(5)
+            }
+        }
+        batteryCard.addView(batteryTitle)
+        batteryCard.addView(batteryHint)
+        batteryCard.addView(batteryStatusView)
+        root.addView(batteryCard)
 
         scroll.addView(root)
         return scroll
@@ -1068,14 +1115,26 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         }
     }
 
-    private fun maybeAskForBatteryWhitelist() {
-        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_BATTERY_PROMPTED, false)) return
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-
+    private fun refreshBatteryRow() {
         val power = getSystemService(POWER_SERVICE) as? android.os.PowerManager ?: return
-        prefs.edit().putBoolean(KEY_BATTERY_PROMPTED, true).apply()
-        if (power.isIgnoringBatteryOptimizations(packageName)) return
+        val unrestricted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            power.isIgnoringBatteryOptimizations(packageName)
+        if (unrestricted) {
+            batteryStatusView.text = "✓ Unrestricted (recommended)"
+            batteryStatusView.setTextColor(COLOR_GREEN)
+        } else {
+            batteryStatusView.text = "⚠ Optimized — tap to allow Unrestricted"
+            batteryStatusView.setTextColor(COLOR_ORANGE)
+        }
+    }
+
+    private fun promptBatteryOptimizationSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val power = getSystemService(POWER_SERVICE) as? android.os.PowerManager ?: return
+        if (power.isIgnoringBatteryOptimizations(packageName)) {
+            Toast.makeText(this, "Background battery is already Unrestricted", Toast.LENGTH_SHORT).show()
+            return
+        }
 
         AlertDialog.Builder(this)
             .setTitle(R.string.battery_title)
@@ -1088,11 +1147,11 @@ class MainActivity : Activity(), BridgeService.StatusListener {
                             Uri.parse("package:$packageName"),
                         ),
                     )
-                } catch (t: Throwable) {
+                } catch (_: Throwable) {
                     startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 }
             }
-            .setNegativeButton(R.string.cancel) { _, _ -> }
+            .setNegativeButton(R.string.cancel, null)
             .show()
     }
 

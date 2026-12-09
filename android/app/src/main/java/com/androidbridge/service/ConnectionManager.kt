@@ -165,6 +165,8 @@ class ConnectionManager(
 
     fun isConnected(): Boolean = authenticated.get() && active?.isOpen == true
 
+    fun isListening(): Boolean = server != null
+
     private fun broadcastConnectionState(connected: Boolean) {
         val intent = Intent(ACTION_CONNECTION_STATE_CHANGED)
             .setPackage(appContext.packageName)
