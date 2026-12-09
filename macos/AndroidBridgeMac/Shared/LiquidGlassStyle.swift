@@ -276,13 +276,26 @@ final class AppVisibilityCoordinator: NSObject {
         initialSize: NSSize
     ) {
         let keepFullSize = window.styleMask.contains(.fullSizeContentView)
-        var mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
-        if keepFullSize {
-            mask.insert(.fullSizeContentView)
+        if let panel = window as? NSPanel {
+            var mask: NSWindow.StyleMask = [.titled, .closable, .resizable, .nonactivatingPanel]
+            if keepFullSize {
+                mask.insert(.fullSizeContentView)
+            }
+            panel.styleMask = mask
+            panel.isFloatingPanel = true
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.hidesOnDeactivate = false
+            panel.level = .floating
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        } else {
+            var mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+            if keepFullSize {
+                mask.insert(.fullSizeContentView)
+            }
+            window.styleMask = mask
+            window.level = .normal
+            window.collectionBehavior = [.managed, .moveToActiveSpace, .fullScreenPrimary, .participatesInCycle]
         }
-        window.styleMask = mask
-        window.level = .normal
-        window.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
         window.isReleasedWhenClosed = false
         window.minSize = minSize
         window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -298,9 +311,18 @@ final class AppVisibilityCoordinator: NSObject {
     }
 
     func register(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
-        window.styleMask.insert([.titled, .closable, .miniaturizable, .resizable])
-        window.level = .normal
-        window.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
+        if let panel = window as? NSPanel {
+            panel.styleMask.insert([.titled, .closable, .resizable, .nonactivatingPanel])
+            panel.isFloatingPanel = true
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.hidesOnDeactivate = false
+            panel.level = .floating
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        } else {
+            window.styleMask.insert([.titled, .closable, .miniaturizable, .resizable])
+            window.level = .normal
+            window.collectionBehavior = [.managed, .moveToActiveSpace, .fullScreenPrimary, .participatesInCycle]
+        }
         window.isReleasedWhenClosed = false
         window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -326,14 +348,27 @@ final class AppVisibilityCoordinator: NSObject {
     func present(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
         MenuBarManager.shared?.closePopover()
         register(window, autosaveName: autosaveName, minSize: minSize)
-        if NSApp.activationPolicy() != .regular {
+
+        if window is NSPanel {
+            DispatchQueue.main.async {
+                if window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
+                window.makeKeyAndOrderFront(nil)
+                window.orderFrontRegardless()
+            }
+            return
+        }
+
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let isOtherAppFrontmost = frontApp != nil && frontApp?.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        if !isOtherAppFrontmost && NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
         DispatchQueue.main.async {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }
-            NSRunningApplication.current.activate(options: [.activateAllWindows])
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.orderFrontRegardless()
@@ -351,28 +386,26 @@ final class AppVisibilityCoordinator: NSObject {
         let minimized = managedWindows.allObjects.filter { $0.isMiniaturized }
         guard let target = minimized.first else {
             if let visible = managedWindows.allObjects.first(where: { $0.isVisible }) {
-                NSRunningApplication.current.activate(options: [.activateAllWindows])
                 NSApp.activate(ignoringOtherApps: true)
                 visible.makeKeyAndOrderFront(nil)
                 return true
             }
             return false
         }
-        if NSApp.activationPolicy() != .regular {
+        if !(target is NSPanel), NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
         target.deminiaturize(nil)
-        NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
         target.makeKeyAndOrderFront(nil)
         return true
     }
 
     func reconcileActivationPolicy() {
-        let anyOpenOrMinimized = managedWindows.allObjects.contains { win in
-            win.isVisible || win.isMiniaturized
+        let anyStandardOpenOrMinimized = managedWindows.allObjects.contains { win in
+            !(win is NSPanel) && (win.isVisible || win.isMiniaturized)
         }
-        let desired: NSApplication.ActivationPolicy = anyOpenOrMinimized ? .regular : .accessory
+        let desired: NSApplication.ActivationPolicy = anyStandardOpenOrMinimized ? .regular : .accessory
         if NSApp.activationPolicy() != desired {
             NSApp.setActivationPolicy(desired)
         }

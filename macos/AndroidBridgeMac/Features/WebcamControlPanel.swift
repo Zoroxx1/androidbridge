@@ -154,16 +154,16 @@ final class WebcamControlPanel: NSObject {
 
     private func buildPanel() {
         let initialRect = NSRect(x: 0, y: 0, width: 420, height: 640)
-        let win = NSWindow(
+        let win = NSPanel(
             contentRect: initialRect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         win.title = "AndroidBridge Webcam"
         win.titlebarAppearsTransparent = true
         win.minSize = NSSize(width: 360, height: 540)
-        win.collectionBehavior = [.fullScreenPrimary]
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         win.isReleasedWhenClosed = false
         win.center()
 

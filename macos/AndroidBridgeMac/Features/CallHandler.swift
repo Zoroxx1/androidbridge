@@ -601,9 +601,9 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
 
     private func buildPanel() {
         let initialRect = NSRect(x: 0, y: 0, width: 430, height: 560)
-        let p = NSWindow(
+        let p = NSPanel(
             contentRect: initialRect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )

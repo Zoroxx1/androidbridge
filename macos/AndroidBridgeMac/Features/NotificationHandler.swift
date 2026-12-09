@@ -502,9 +502,9 @@ final class NotificationsPanel: NSObject {
     private func buildWindow() {
         let hosting = NSHostingController(rootView: NotificationsCenterView())
         hosting.sizingOptions = [.minSize]
-        let win = NSWindow(contentViewController: hosting)
+        let win = NSPanel(contentViewController: hosting)
         win.title = "Notifications"
-        win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        win.styleMask = [.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = false
         AppVisibilityCoordinator.shared.configureStandardWindow(
