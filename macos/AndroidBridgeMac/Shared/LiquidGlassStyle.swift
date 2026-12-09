@@ -1,5 +1,7 @@
 import AppKit
 import Combine
+import CoreImage
+import ScreenCaptureKit
 import SwiftUI
 
 /// Native macOS 26+ Tahoe Liquid Glass surface & window lifecycle system.
@@ -287,6 +289,19 @@ enum GlassIntensity: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum BlurMode: String, Codable, CaseIterable, Identifiable {
+    case system = "System blur (4 steps)"
+    case continuous = "Continuous (Screen Recording)"
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .system: return "System blur (4 steps)"
+        case .continuous: return "Continuous (requires Screen Recording)"
+        }
+    }
+}
+
 enum AccentPreset: String, Codable, CaseIterable, Identifiable {
     case system = "System"
     case teal = "Teal"
@@ -413,6 +428,8 @@ final class ABAppearance: ObservableObject {
     private static let glassKey = "ab.glassIntensity.v1"
     private static let accentKey = "ab.accentPreset.v1"
     private static let transparencyKey = "ab.transparency.v1"
+    private static let blurKey = "ab.blur.v1"
+    private static let blurModeKey = "ab.blurMode.v1"
     private static let layoutKey = "ab.bentoLayout.v1"
 
     private var cancellables = Set<AnyCancellable>()
@@ -442,6 +459,38 @@ final class ABAppearance: ObservableObject {
         }
     }
 
+    @Published var blur: Double {
+        didSet {
+            let clamped = min(max(blur, 0.0), 1.0)
+            if clamped != blur {
+                blur = clamped
+                return
+            }
+            if blurMode == .system {
+                let snapped = Self.snapSystemBlur(clamped)
+                if abs(snapped - clamped) > 0.001 {
+                    blur = snapped
+                    return
+                }
+            }
+            UserDefaults.standard.set(clamped, forKey: Self.blurKey)
+        }
+    }
+
+    @Published var blurMode: BlurMode {
+        didSet {
+            UserDefaults.standard.set(blurMode.rawValue, forKey: Self.blurModeKey)
+            if blurMode == .continuous {
+                refreshScreenRecordingPermission()
+            } else {
+                blur = Self.snapSystemBlur(blur)
+            }
+            ABWindowRegistry.shared.reapplyAll()
+        }
+    }
+
+    @Published private(set) var hasScreenRecordingPermission: Bool = CGPreflightScreenCaptureAccess()
+
     @Published var accentPreset: AccentPreset {
         didSet {
             UserDefaults.standard.set(accentPreset.rawValue, forKey: Self.accentKey)
@@ -461,6 +510,9 @@ final class ABAppearance: ObservableObject {
         let g = UserDefaults.standard.string(forKey: Self.glassKey).flatMap(GlassIntensity.init(rawValue:)) ?? .liquid
         let storedT = UserDefaults.standard.object(forKey: Self.transparencyKey) as? Double ?? 0.60
         let t = min(max(storedT, 0.20), 0.95)
+        let storedB = UserDefaults.standard.object(forKey: Self.blurKey) as? Double ?? 0.50
+        let bm = UserDefaults.standard.string(forKey: Self.blurModeKey).flatMap(BlurMode.init(rawValue:)) ?? .system
+        let b = bm == .system ? Self.snapSystemBlur(min(max(storedB, 0.0), 1.0)) : min(max(storedB, 0.0), 1.0)
         let a = UserDefaults.standard.string(forKey: Self.accentKey).flatMap(AccentPreset.init(rawValue:)) ?? .system
         let l: BentoLayout = {
             guard let data = UserDefaults.standard.data(forKey: Self.layoutKey),
@@ -472,8 +524,20 @@ final class ABAppearance: ObservableObject {
         self.mode = m
         self.glassIntensity = g
         self.transparency = t
+        self.blur = b
+        self.blurMode = bm
         self.accentPreset = a
         self.layout = l
+
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshScreenRecordingPermission()
+            }
+        }
 
         objectWillChange
             .debounce(for: .milliseconds(16), scheduler: RunLoop.main)
@@ -553,12 +617,54 @@ final class ABAppearance: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.layoutKey)
     }
 
+    var effectiveBlurMode: BlurMode {
+        if effectiveGlassIntensity == .solid { return .system }
+        if blurMode == .continuous && hasScreenRecordingPermission {
+            return .continuous
+        }
+        return .system
+    }
+
+    func refreshScreenRecordingPermission() {
+        let granted = CGPreflightScreenCaptureAccess()
+        if granted != hasScreenRecordingPermission {
+            hasScreenRecordingPermission = granted
+            ABWindowRegistry.shared.reapplyAll()
+        }
+    }
+
+    func requestScreenRecordingAccess() {
+        _ = CGRequestScreenCaptureAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+        refreshScreenRecordingPermission()
+    }
+
+    static func snapSystemBlur(_ value: Double) -> Double {
+        let b = min(max(value, 0.0), 1.0)
+        if b < 0.20 { return 0.10 }
+        if b < 0.45 { return 0.32 }
+        if b < 0.70 { return 0.58 }
+        return 0.85
+    }
+
+    static func systemMaterial(for blur: Double) -> NSVisualEffectView.Material {
+        let b = min(max(blur, 0.0), 1.0)
+        if b < 0.20 { return .contentBackground }
+        if b < 0.45 { return .underWindowBackground }
+        if b < 0.70 { return .sidebar }
+        return .hudWindow
+    }
+
     @available(macOS 26.0, *)
     func applyGlassProperties(to glass: NSGlassEffectView) {
         let intensity = effectiveGlassIntensity
         let solid = intensity == .solid
         let effT = effectiveTransparency
-        glass.style = solid ? .regular : .clear
+        let useContinuous = effectiveBlurMode == .continuous
+        let systemRegularFrost = !useContinuous && blur >= 0.45 && intensity != .water
+        glass.style = (solid || systemRegularFrost) ? .regular : .clear
         glass.cornerRadius = ABRadius.window
         glass.tintColor = NSColor(name: nil) { app in
             Self.windowTintColor(glassIntensity: intensity, transparency: effT, appearance: app)
@@ -593,7 +699,7 @@ final class ABAppearance: ObservableObject {
                     hosted.layer?.backgroundColor = NSColor.clear.cgColor
                     hosted.layer?.isOpaque = false
                 }
-                let styleTag = solid ? "regular(solid)" : "clear(\(glassIntensity.rawValue))"
+                let styleTag = solid ? "regular(solid)" : (glass.style == .regular ? "regular(\(glassIntensity.rawValue))" : "clear(\(glassIntensity.rawValue))")
                 let loggedAlpha = solid ? 0.96 : glassTintAlpha
                 NSLog("ABLAYER %@ root=NSGlassEffectView style=%@ tint=%.3f mode=%@", label, styleTag, loggedAlpha, mode.rawValue)
             } else {
@@ -602,7 +708,7 @@ final class ABAppearance: ObservableObject {
             }
         } else {
             if let vev = window.contentView as? NSVisualEffectView {
-                vev.material = solid ? .windowBackground : .underWindowBackground
+                vev.material = solid ? .windowBackground : Self.systemMaterial(for: blur)
                 vev.state = .followsWindowActiveState
             }
             window.isOpaque = solid
@@ -611,8 +717,254 @@ final class ABAppearance: ObservableObject {
             NSLog("ABLAYER %@ root=%@ style=%@ tint=%.3f mode=%@", label, rootType, solid ? "solid-vev" : "vev", 0.0, mode.rawValue)
         }
 
+        ABContinuousBackdropController.shared.syncWindow(window)
         window.invalidateShadow()
         window.contentView?.needsDisplay = true
+    }
+}
+
+@MainActor
+final class ABWindowBackdropContainerView: NSView {
+    let backdropImageView: NSImageView = {
+        let iv = NSImageView()
+        iv.imageScaling = .scaleAxesIndependently
+        iv.isHidden = true
+        iv.autoresizingMask = [.width, .height]
+        return iv
+    }()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.isOpaque = false
+        autoresizingMask = [.width, .height]
+        backdropImageView.frame = bounds
+        addSubview(backdropImageView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setContentChild(_ innerContent: NSView) {
+        innerContent.frame = bounds
+        innerContent.autoresizingMask = [.width, .height]
+        addSubview(innerContent, positioned: .above, relativeTo: backdropImageView)
+    }
+}
+
+@MainActor
+final class ABContinuousBackdropController {
+    static let shared = ABContinuousBackdropController()
+
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var observedWindows = NSHashTable<NSWindow>.weakObjects()
+    private var observedWindowNumbers = Set<Int>()
+    private var moveWorkItems: [Int: DispatchWorkItem] = [:]
+    private var refreshTimer: Timer?
+    private var workspaceObserversInstalled = false
+
+    private init() {}
+
+    func syncWindow(_ window: NSWindow) {
+        guard !(window is NSPanel),
+              window.title != "AndroidBridge Webcam Feed",
+              window.title != "AndroidBridge Webcam" else { return }
+
+        registerObserversIfNeeded(for: window)
+
+        let appearance = ABAppearance.shared
+        let container = backdropContainer(in: window)
+        guard appearance.effectiveBlurMode == .continuous,
+              appearance.effectiveGlassIntensity != .solid,
+              window.isVisible,
+              !window.isMiniaturized else {
+            container?.backdropImageView.isHidden = true
+            container?.backdropImageView.image = nil
+            updateTimerState()
+            return
+        }
+
+        container?.backdropImageView.isHidden = false
+        updateTimerState()
+        captureNow(for: window)
+    }
+
+    private func backdropContainer(in window: NSWindow) -> ABWindowBackdropContainerView? {
+        if #available(macOS 26.0, *), let glass = window.contentView as? NSGlassEffectView {
+            return glass.contentView as? ABWindowBackdropContainerView
+        }
+        return window.contentView?.subviews.compactMap { $0 as? ABWindowBackdropContainerView }.first
+    }
+
+    private func registerObserversIfNeeded(for window: NSWindow) {
+        observedWindows.add(window)
+        let num = window.windowNumber
+        if !observedWindowNumbers.contains(num) {
+            observedWindowNumbers.insert(num)
+            let nc = NotificationCenter.default
+            nc.addObserver(forName: NSWindow.didMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self, let window else { return }
+                    self.scheduleDebouncedCapture(for: window)
+                }
+            }
+            nc.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self, let window else { return }
+                    self.captureNow(for: window)
+                }
+            }
+            nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self, let window else { return }
+                    self.syncWindow(window)
+                }
+            }
+            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.updateTimerState()
+                }
+            }
+            nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.updateTimerState()
+                }
+            }
+        }
+
+        if !workspaceObserversInstalled {
+            workspaceObserversInstalled = true
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshAllActive()
+                }
+            }
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.desktop"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshAllActive()
+                }
+            }
+        }
+    }
+
+    private func scheduleDebouncedCapture(for window: NSWindow) {
+        guard ABAppearance.shared.effectiveBlurMode == .continuous else { return }
+        let num = window.windowNumber
+        moveWorkItems[num]?.cancel()
+        let work = DispatchWorkItem { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.captureNow(for: window)
+        }
+        moveWorkItems[num] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+
+    private func updateTimerState() {
+        let shouldRun = ABAppearance.shared.effectiveBlurMode == .continuous
+            && observedWindows.allObjects.contains { $0.isVisible && $0.isKeyWindow && !$0.isMiniaturized }
+
+        if shouldRun && refreshTimer == nil {
+            refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshKeyWindowsOnTick()
+                }
+            }
+        } else if !shouldRun {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+        }
+    }
+
+    private func refreshKeyWindowsOnTick() {
+        guard ABAppearance.shared.effectiveBlurMode == .continuous else {
+            updateTimerState()
+            return
+        }
+        for win in observedWindows.allObjects where win.isVisible && win.isKeyWindow && !win.isMiniaturized {
+            captureNow(for: win)
+        }
+    }
+
+    private func refreshAllActive() {
+        guard ABAppearance.shared.effectiveBlurMode == .continuous else { return }
+        for win in observedWindows.allObjects where win.isVisible && !win.isMiniaturized {
+            captureNow(for: win)
+        }
+    }
+
+    private func captureNow(for window: NSWindow) {
+        guard ABAppearance.shared.effectiveBlurMode == .continuous,
+              CGPreflightScreenCaptureAccess(),
+              window.isVisible,
+              !window.isMiniaturized,
+              window.windowNumber > 0,
+              let container = backdropContainer(in: window) else { return }
+
+        let blurRatio = ABAppearance.shared.blur
+        let radius = 6.0 + blurRatio * 42.0
+        let winID = CGWindowID(window.windowNumber)
+        let winFrame = window.frame
+        guard let screen = window.screen ?? NSScreen.main,
+              let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return }
+        let screenFrame = screen.frame
+        let localRect = CGRect(
+            x: winFrame.minX - screenFrame.minX,
+            y: screenFrame.maxY - winFrame.maxY,
+            width: winFrame.width,
+            height: winFrame.height
+        ).intersection(CGRect(origin: .zero, size: screenFrame.size))
+        guard localRect.width >= 2, localRect.height >= 2 else { return }
+
+        let targetSize = winFrame.size
+        let context = ciContext
+
+        Task { @MainActor [weak self, weak window, weak container] in
+            guard let self, let window, let container, window.isVisible else { return }
+            do {
+                let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let display = shareable.displays.first(where: { $0.displayID == displayID }) else { return }
+                let excluded = shareable.windows.filter { $0.windowID == winID }
+                let filter = SCContentFilter(display: display, excludingWindows: excluded)
+                let cfg = SCStreamConfiguration()
+                cfg.sourceRect = localRect
+                cfg.width = max(2, Int(localRect.width))
+                cfg.height = max(2, Int(localRect.height))
+                cfg.showsCursor = false
+
+                let rawCG = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                let blurredImage: NSImage? = await Task.detached(priority: .userInitiated) {
+                    let ci = CIImage(cgImage: rawCG)
+                    let extent = ci.extent
+                    let blurred = ci
+                        .clampedToExtent()
+                        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+                        .cropped(to: extent)
+                    let tuned = blurred.applyingFilter("CIColorControls", parameters: [
+                        kCIInputSaturationKey: 1.05,
+                        kCIInputBrightnessKey: 0.0,
+                        kCIInputContrastKey: 1.0,
+                    ])
+                    guard let outCG = context.createCGImage(tuned, from: extent) else { return nil }
+                    return NSImage(cgImage: outCG, size: targetSize)
+                }.value
+
+                guard let blurredImage,
+                      ABAppearance.shared.effectiveBlurMode == .continuous else { return }
+                container.backdropImageView.image = blurredImage
+                container.backdropImageView.isHidden = false
+            } catch {
+                ABAppearance.shared.refreshScreenRecordingPermission()
+            }
+        }
     }
 }
 
@@ -913,34 +1265,30 @@ enum LiquidGlassAppKit {
     /// ONLY on macOS 15, or solid `NSColor.windowBackgroundColor` when Solid preset / Reduce Transparency /
     /// Increase Contrast is enabled. Never used over live video surfaces (Mirror / DeX / Webcam Feed).
     static func makeWindowBackground(frame: NSRect, contentView innerContent: NSView? = nil) -> NSView {
+        let hostContainer = ABWindowBackdropContainerView(frame: frame)
         if let innerContent {
             innerContent.wantsLayer = true
             innerContent.layer?.backgroundColor = NSColor.clear.cgColor
             innerContent.layer?.isOpaque = false
+            hostContainer.setContentChild(innerContent)
         }
         if #available(macOS 26.0, *) {
-            // Always root in NSGlassEffectView on macOS 26+ so Solid/Liquid/Water mutate in place.
+            // Always root in NSGlassEffectView on macOS 26+ so Solid/Liquid/Water & Blur mutate in place.
             let glass = NSGlassEffectView(frame: frame)
             ABAppearance.shared.applyGlassProperties(to: glass)
             glass.autoresizingMask = [.width, .height]
-            if let innerContent {
-                innerContent.frame = glass.bounds
-                innerContent.autoresizingMask = [.width, .height]
-                glass.contentView = innerContent
-            }
+            hostContainer.frame = glass.bounds
+            glass.contentView = hostContainer
             return glass
         }
         let intensity = ABAppearance.shared.effectiveGlassIntensity
         let vev = NSVisualEffectView(frame: frame)
-        vev.material = intensity == .solid ? .windowBackground : .underWindowBackground
+        vev.material = intensity == .solid ? .windowBackground : ABAppearance.systemMaterial(for: ABAppearance.shared.blur)
         vev.blendingMode = .behindWindow
         vev.state = .followsWindowActiveState
         vev.autoresizingMask = [.width, .height]
-        if let innerContent {
-            innerContent.frame = vev.bounds
-            innerContent.autoresizingMask = [.width, .height]
-            vev.addSubview(innerContent)
-        }
+        hostContainer.frame = vev.bounds
+        vev.addSubview(hostContainer)
         return vev
     }
 

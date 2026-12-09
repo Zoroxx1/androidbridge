@@ -859,6 +859,85 @@ private struct AppearanceAndLayoutTabView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Divider()
+                .opacity(0.35)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("Blur")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 90, alignment: .leading)
+                    Slider(
+                        value: $appearance.blur,
+                        in: 0.0...1.0,
+                        step: appearance.blurMode == .system ? 0.01 : 0.01
+                    )
+                    .disabled(
+                        appearance.effectiveGlassIntensity == .solid
+                            || (appearance.blurMode == .continuous && !appearance.hasScreenRecordingPermission)
+                    )
+                    Text("\(Int((appearance.blur * 100).rounded()))%")
+                        .font(.system(.callout, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 40, alignment: .trailing)
+                }
+
+                HStack(spacing: 12) {
+                    Spacer().frame(width: 90)
+                    ForEach(BlurMode.allCases) { modeOption in
+                        let selected = appearance.blurMode == modeOption
+                        Button {
+                            appearance.blurMode = modeOption
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(selected ? appearance.effectiveAccentColor : .secondary)
+                                Text(modeOption.shortLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+
+                if appearance.blurMode == .continuous && !appearance.hasScreenRecordingPermission {
+                    HStack(spacing: 8) {
+                        Spacer().frame(width: 90)
+                        Image(systemName: "lock.shield")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text("Screen Recording permission required for continuous blur — using 4-step System blur.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Grant Screen Recording") {
+                            appearance.requestScreenRecordingAccess()
+                        }
+                        .controlSize(.small)
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Spacer().frame(width: 90)
+                        Image(systemName: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(
+                            appearance.blurMode == .system
+                                ? "System blur maps across 4 discrete OS steps with zero extra permission."
+                                : "Approximate backdrop blur (Screen Recording · refreshes on move, resize, Space switch & 1 Hz while key)."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
