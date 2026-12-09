@@ -559,74 +559,97 @@ private struct NotificationsCenterView: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 16)
                 }
+                .scrollContentBackground(.hidden)
+                .background(Color.clear)
             }
         }
-        .padding(.top, 34)
+        .padding(.top, 26)
         .frame(minWidth: 420, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
         .abLiquidGlassWindow()
     }
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: ABSpace.s) {
             Image(systemName: "bell.badge.fill")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(Color.accentColor)
-            Text("Phone Notifications")
-                .font(.system(size: 15, weight: .semibold))
+            Text("Notifications")
+                .font(.title3.weight(.semibold))
             if !store.entries.isEmpty {
                 Text("\(store.entries.count)")
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .accentColor.opacity(0.45))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
-            Spacer()
-            LiquidGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
+            Spacer(minLength: ABSpace.m)
+            LiquidGlassContainer(spacing: ABSpace.xs) {
+                HStack(spacing: ABSpace.xs) {
                     if !settings.mutedNotificationApps.isEmpty {
-                        Button {
+                        headerPill(
+                            title: "Muted (\(settings.mutedNotificationApps.count))",
+                            symbol: "bell.slash",
+                            tint: .orange.opacity(0.28)
+                        ) {
                             ui.showMutedPopover.toggle()
-                        } label: {
-                            Label("Muted (\(settings.mutedNotificationApps.count))", systemImage: "bell.slash.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .orange.opacity(0.35), interactive: true)
                         }
-                        .buttonStyle(.plain)
                         .help("View or unmute silenced apps")
                         .popover(isPresented: $ui.showMutedPopover, arrowEdge: .bottom) {
                             mutedAppsPopover
                         }
                     }
-                    Button {
+
+                    headerPill(title: "Sync", symbol: "arrow.triangle.2.circlepath") {
                         store.requestSyncNow()
-                    } label: {
-                        Label("Sync", systemImage: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
                     }
-                    .buttonStyle(.plain)
                     .help("Sync active notifications from phone")
 
                     if !store.entries.isEmpty {
-                        Button {
+                        headerPill(title: "Clear", symbol: "trash") {
                             store.clearAllLocal(alsoDismissOnPhone: true)
-                        } label: {
-                            Text("Clear All")
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
                         }
-                        .buttonStyle(.plain)
+                        .help("Clear all notifications")
                     }
                 }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
+            .layoutPriority(1)
         }
         .padding(.horizontal, 14)
+    }
+
+    private func headerPill(
+        title: String,
+        symbol: String,
+        tint: Color? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(title)
+                    .lineLimit(1)
+            }
+            .font(.callout.weight(.medium))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .background(Color.white.opacity(ABSurface.card), in: Capsule())
+        .overlay(
+            Group {
+                if let tint {
+                    Capsule().fill(tint)
+                }
+            }
+        )
+        .rimHighlight(ABRadius.pill)
+        .abLiquidGlass(cornerRadius: ABRadius.pill, isCapsule: true, tint: tint, interactive: true)
+        .fixedSize()
+        .layoutPriority(1)
+        .focusEffectDisabled()
     }
 
     private var permissionBanner: some View {
@@ -713,38 +736,48 @@ private struct NotificationsCenterView: View {
     private func notificationCard(_ entry: NotificationEntry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
-                if let icon = entry.appIcon {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: 34, height: 34)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else {
-                    Image(systemName: "app.badge.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 34, height: 34)
-                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                ZStack {
+                    RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
+                        .fill(Color.white.opacity(ABSurface.card))
+                        .frame(width: 28, height: 28)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        )
+                    if let icon = entry.appIcon {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 22, height: 22)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                        Image(systemName: "app.badge.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text(entry.app)
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         Spacer()
                         Text(Self.relativeTime(entry.timestamp))
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.caption2)
+                            .monospacedDigit()
                             .foregroundStyle(.tertiary)
                         Button {
                             store.muteApp(for: entry)
                         } label: {
                             Image(systemName: "bell.slash")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 18, height: 18)
                         }
                         .buttonStyle(.plain)
+                        .controlSize(.small)
                         .help("Silence notifications from \(entry.app) on Mac")
                         Button {
                             store.dismissFromMac(id: entry.id)
@@ -755,19 +788,22 @@ private struct NotificationsCenterView: View {
                                 .frame(width: 18, height: 18)
                         }
                         .buttonStyle(.plain)
+                        .controlSize(.small)
                         .help("Dismiss on Mac and Phone")
                     }
 
                     if !entry.title.isEmpty {
                         Text(entry.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(2)
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     if !entry.body.isEmpty {
                         Text(entry.body)
-                            .font(.system(size: 12))
+                            .font(.callout)
                             .foregroundStyle(.secondary)
-                            .lineLimit(4)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
                             .textSelection(.enabled)
                     }
                 }

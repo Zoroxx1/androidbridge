@@ -453,6 +453,7 @@ private final class SmsDraftState: ObservableObject {
     @Published var newRecipient = ""
     @Published var searchQuery = ""
     @Published var showUnreadSheet = false
+    @Published var showComposeBar = false
 }
 
 private struct SmsDayGroup: Identifiable {
@@ -506,27 +507,11 @@ struct SmsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                Text("Messages")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 32)
-            .padding(.horizontal, 80)
-
-            newMessageBar
-            if !recipientSuggestions.isEmpty {
-                suggestionsBar
-            }
-            Divider()
-            HSplitView {
-                conversationList
-                    .frame(minWidth: 230, idealWidth: 260, maxWidth: 320)
-                messagePane
-                    .frame(minWidth: 420)
-            }
+        HSplitView {
+            conversationList
+                .frame(minWidth: 240, idealWidth: 260, maxWidth: 300)
+            messagePane
+                .frame(minWidth: 420)
         }
         .frame(minWidth: 680, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
         .abLiquidGlassWindow()
@@ -544,21 +529,25 @@ struct SmsView: View {
     private var newMessageBar: some View {
         HStack(spacing: 8) {
             Text("To:")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.callout)
                 .foregroundStyle(.secondary)
 
-            TextField("Type contact name or phone number...", text: $input.newRecipient)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
+            TextField("Type contact name or phone number…", text: $input.newRecipient)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(ABSurface.card), in: Capsule())
+                .rimHighlight(ABRadius.pill)
                 .onSubmit(startConversation)
 
-            Button("New Chat", action: startConversation)
+            Button("Start", action: startConversation)
                 .controlSize(.small)
                 .disabled(store.resolveRecipient(input.newRecipient) == nil)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.03))
+        .padding(.horizontal, ABSpace.s)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(ABSurface.chrome))
     }
 
     private var suggestionsBar: some View {
@@ -597,7 +586,8 @@ struct SmsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(Color.white.opacity(ABSurface.card))
+        .rimHighlight(ABRadius.card)
     }
 
     private func startConversation() {
@@ -611,26 +601,45 @@ struct SmsView: View {
     }
 
     private var conversationList: some View {
-        VStack(spacing: 6) {
-            TextField("Search conversations...", text: $input.searchQuery)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
-                .padding([.horizontal, .top], 8)
+        VStack(spacing: ABSpace.xs) {
+            HStack {
+                Spacer()
+                Text("Messages")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+            }
+            .padding(.top, 26)
+            .padding(.horizontal, ABSpace.s)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("Search conversations…", text: $input.searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(ABSurface.card), in: Capsule())
+            .rimHighlight(ABRadius.pill)
+            .padding(.horizontal, ABSpace.xs)
 
             List(filteredConversations, id: \.threadId, selection: $store.selectedThreadID) { conversation in
                 let rowName = ContactsStore.shared.contactName(for: conversation.id) ?? conversation.displayName
                 let rowPhoto = ContactsStore.shared.contactPhoto(for: conversation.id)
+                let isSelected = (store.selectedThreadID == conversation.threadId)
                 HStack(alignment: .center, spacing: 9) {
-                    Circle()
-                        .fill(conversation.isRead ? Color.clear : Color.red)
-                        .frame(width: 7, height: 7)
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(isSelected ? Color.accentColor : Color.clear)
+                        .frame(width: 3, height: 26)
 
                     ABAvatarView(name: rowName, photo: rowPhoto, size: 30)
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text(rowName)
-                                .font(.system(size: 13, weight: conversation.isRead ? .medium : .bold))
+                                .font(.system(size: 13, weight: .medium))
                                 .lineLimit(1)
                             Spacer()
                             if conversation.unreadCount > 0 {
@@ -639,7 +648,7 @@ struct SmsView: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
-                                    .background(Capsule().fill(Color.red))
+                                    .background(Capsule().fill(Color.accentColor))
                             }
                         }
                         if rowName != conversation.id && !conversation.id.hasPrefix("thread-") {
@@ -654,11 +663,20 @@ struct SmsView: View {
                             .lineLimit(1)
                     }
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 3)
+                .listRowBackground(
+                    isSelected
+                        ? RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.white.opacity(ABSurface.cardHover))
+                        : RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.clear)
+                )
                 .tag(conversation.threadId)
             }
-            .listStyle(.inset)
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .tint(.clear)
+            .background(Color.clear)
         }
+        .background(Color.white.opacity(ABSurface.chrome))
     }
 
     private var messagePane: some View {
@@ -680,15 +698,11 @@ struct SmsView: View {
                     Spacer()
                     LiquidGlassContainer(spacing: 8) {
                         HStack(spacing: 8) {
-                            if unreadThreads.count > 1 || (!conversation.isRead && conversation.threadId > 0) {
+                            if !conversation.isRead && conversation.threadId > 0 {
                                 Button {
-                                    if unreadThreads.count > 1 {
-                                        input.showUnreadSheet = true
-                                    } else {
-                                        store.delegateMarkRead(threadIds: [conversation.threadId])
-                                    }
+                                    store.delegateMarkRead(threadIds: [conversation.threadId])
                                 } label: {
-                                    Text(unreadThreads.count > 1 ? "Unread (\(unreadThreads.count))" : "Open on Phone")
+                                    Text("Open on Phone")
                                         .font(.system(size: 11, weight: .semibold))
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 4)
@@ -705,15 +719,55 @@ struct SmsView: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4)
-                                    .abLiquidGlass(cornerRadius: 12, isCapsule: true, tint: Color(red: 0.18, green: 0.49, blue: 0.20).opacity(0.8), interactive: true)
+                                    .abLiquidGlass(cornerRadius: 12, isCapsule: true, tint: Color(red: 0.18, green: 0.49, blue: 0.20).opacity(0.65), interactive: true)
                             }
                             .buttonStyle(.plain)
+                            Button {
+                                input.showComposeBar.toggle()
+                            } label: {
+                                Image(systemName: "square.and.pencil")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(6)
+                                    .abLiquidGlass(cornerRadius: 12, isCapsule: true, interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                            .help("New Conversation")
                         }
                     }
                 }
+                .padding(.top, 26)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                Divider()
+                .padding(.bottom, 8)
+                Rectangle()
+                    .fill(Color.white.opacity(ABSurface.separator))
+                    .frame(height: 1)
+            } else {
+                HStack {
+                    Spacer()
+                    Button {
+                        input.showComposeBar.toggle()
+                    } label: {
+                        Label("New Message", systemImage: "square.and.pencil")
+                            .font(.callout.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .abLiquidGlass(cornerRadius: 12, isCapsule: true, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 26)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+            }
+
+            if input.showComposeBar || !input.newRecipient.isEmpty {
+                newMessageBar
+                if !recipientSuggestions.isEmpty {
+                    suggestionsBar
+                }
+                Rectangle()
+                    .fill(Color.white.opacity(ABSurface.separator))
+                    .frame(height: 1)
             }
 
             if selected == nil {
@@ -766,11 +820,11 @@ struct SmsView: View {
                                         }
                                     } header: {
                                         Text(day.title)
-                                            .font(.system(size: 11, weight: .semibold))
+                                            .font(.caption2.weight(.semibold))
                                             .foregroundStyle(.secondary)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 3)
-                                            .background(Capsule().fill(Color(nsColor: .windowBackgroundColor).opacity(0.92)))
+                                            .background(Capsule().fill(Color.white.opacity(0.10)))
                                             .padding(.vertical, 6)
                                     }
                                 }
@@ -788,27 +842,30 @@ struct SmsView: View {
             }
             }
 
-            Divider()
+            Rectangle()
+                .fill(Color.white.opacity(ABSurface.separator))
+                .frame(height: 1)
 
             LiquidGlassContainer(spacing: 8) {
                 HStack(spacing: 8) {
                     TextField("iMessage / SMS", text: $input.draft)
                         .textFieldStyle(.plain)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .abLiquidGlass(cornerRadius: 18, isCapsule: true, interactive: true)
                         .onSubmit(send)
 
                     Button(action: send) {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 22))
-                            .foregroundStyle(input.draft.trimmingCharacters(in: .whitespaces).isEmpty ? Color.secondary : Color.accentColor)
+                            .font(.system(size: 20))
+                            .foregroundStyle(Color.accentColor)
+                            .opacity(input.draft.trimmingCharacters(in: .whitespaces).isEmpty ? 0.35 : 1.0)
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(input.draft.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .abLiquidGlass(cornerRadius: 14, isCapsule: true, interactive: true)
+                    .focusEffectDisabled()
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .abLiquidGlass(cornerRadius: 18, isCapsule: true, interactive: true)
                 .padding(10)
             }
         }
@@ -819,13 +876,12 @@ struct SmsView: View {
         let trimmedBody = message.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let isEmptyAttachment = trimmedBody.isEmpty
         let displayText = isEmptyAttachment ? "[Attachment / MMS]" : message.body
-        let isUnreadIncoming = !message.read && !message.outgoing
 
         let bubbleShape = UnevenRoundedRectangle(
-            topLeadingRadius: 16,
-            bottomLeadingRadius: (!message.outgoing && item.showTail) ? 4 : 16,
-            bottomTrailingRadius: (message.outgoing && item.showTail) ? 4 : 16,
-            topTrailingRadius: 16,
+            topLeadingRadius: 14,
+            bottomLeadingRadius: (!message.outgoing && item.showTail) ? 4 : 14,
+            bottomTrailingRadius: (message.outgoing && item.showTail) ? 4 : 14,
+            topTrailingRadius: 14,
             style: .continuous
         )
 
@@ -833,27 +889,30 @@ struct SmsView: View {
             HStack {
                 if message.outgoing { Spacer(minLength: 40) }
 
-                HStack(spacing: 6) {
-                    if isUnreadIncoming {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                    }
-                    Text(displayText)
-                        .font(.system(size: 13, weight: isUnreadIncoming ? .bold : .regular))
-                        .italic(isEmptyAttachment)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .frame(maxWidth: maxBubbleWidth, alignment: message.outgoing ? .trailing : .leading)
-                .background(
-                    bubbleShape.fill(
-                        message.outgoing
-                            ? Color.accentColor
-                            : Color(nsColor: .controlBackgroundColor)
+                Text(displayText)
+                    .font(.body)
+                    .italic(isEmptyAttachment)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: maxBubbleWidth, alignment: message.outgoing ? .trailing : .leading)
+                    .background(
+                        bubbleShape.fill(
+                            message.outgoing
+                                ? Color.accentColor.opacity(0.22)
+                                : Color.white.opacity(ABSurface.card)
+                        )
                     )
-                )
-                .foregroundStyle(message.outgoing ? Color.white : Color.primary)
+                    .overlay(
+                        bubbleShape.strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(0.26), .white.opacity(0.04)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                    )
+                    .foregroundStyle(Color.primary)
 
                 if !message.outgoing { Spacer(minLength: 40) }
             }

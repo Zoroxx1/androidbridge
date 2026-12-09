@@ -46,17 +46,28 @@ final class WebcamControlPanel: NSObject {
     private let displayLayer = AVSampleBufferDisplayLayer()
     private let liveBadge = NSTextField(labelWithString: " ● LIVE ")
     private let cameraSegment = NSSegmentedControl()
-    private let qualitySegment = NSSegmentedControl(labels: ["⚡ Fast", "HD", "FHD"], trackingMode: .selectOne, target: nil, action: nil)
+    private let qualitySegment: NSSegmentedControl = {
+        let fastImg = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "Fast")
+        let s = NSSegmentedControl(labels: ["Fast", "HD", "FHD"], trackingMode: .selectOne, target: nil, action: nil)
+        if let fastImg {
+            s.setImage(fastImg, forSegment: 0)
+        }
+        return s
+    }()
     private let torchButton: NSButton = {
         let b = NSButton(title: "Torch", target: nil, action: nil)
         b.image = NSImage(systemSymbolName: "flashlight.off.fill", accessibilityDescription: "Torch")
         b.imagePosition = .imageLeading
+        b.isBordered = false
+        b.focusRingType = .none
         return b
     }()
     private let micButton: NSButton = {
         let b = NSButton(title: "Mic", target: nil, action: nil)
         b.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Mic")
         b.imagePosition = .imageLeading
+        b.isBordered = false
+        b.focusRingType = .none
         return b
     }()
     private let zoomSlider = NSSlider(value: 1.0, minValue: 1.0, maxValue: 5.0, target: nil, action: nil)
@@ -195,46 +206,53 @@ final class WebcamControlPanel: NSObject {
         let controlsInner = NSView(frame: .zero)
         let controlsStack = NSStackView()
         controlsStack.orientation = .vertical
-        controlsStack.alignment = .width
+        controlsStack.alignment = .leading
         controlsStack.spacing = 10
         controlsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let openFeedBtn = NSButton(title: "Open Feed Window", target: self, action: #selector(openFeedTapped))
-        openFeedBtn.bezelStyle = .rounded
-        openFeedBtn.contentTintColor = .white
-        openFeedBtn.wantsLayer = true
-        openFeedBtn.layer?.backgroundColor = NSColor(srgbRed: 0.0, green: 0.537, blue: 0.482, alpha: 1).cgColor
-        openFeedBtn.layer?.cornerRadius = 8
-        openFeedBtn.font = .systemFont(ofSize: 13, weight: .bold)
-        openFeedBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        controlsStack.addArrangedSubview(openFeedBtn)
+        let openFeedPill = makeSingleLayerActionButton(
+            title: "Open Feed Window",
+            symbol: "rectangle.inset.filled.on.rectangle",
+            fillColor: NSColor(srgbRed: 0.0, green: 0.537, blue: 0.482, alpha: 0.85),
+            action: #selector(openFeedTapped)
+        )
+        controlsStack.addArrangedSubview(openFeedPill)
 
         cameraSegment.trackingMode = .selectOne
         cameraSegment.target = self
         cameraSegment.action = #selector(cameraChanged)
         cameraSegment.segmentStyle = .rounded
+        cameraSegment.segmentDistribution = .fillEqually
+        cameraSegment.focusRingType = .none
         controlsStack.addArrangedSubview(cameraSegment)
 
         qualitySegment.target = self
         qualitySegment.action = #selector(qualityChanged)
         qualitySegment.segmentStyle = .rounded
+        qualitySegment.segmentDistribution = .fillEqually
+        qualitySegment.focusRingType = .none
         let savedQuality = UserDefaults.standard.string(forKey: "webcam_quality") ?? "hd"
         qualitySegment.selectedSegment = savedQuality == "performance" ? 0 : (savedQuality == "fhd" ? 2 : 1)
         controlsStack.addArrangedSubview(qualitySegment)
 
-        torchButton.bezelStyle = .rounded
         torchButton.target = self
         torchButton.action = #selector(torchTapped)
+        torchButton.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        torchButton.contentTintColor = .labelColor
+        let torchWrap = wrapControlPill(torchButton)
 
-        micButton.bezelStyle = .rounded
         micButton.target = self
         micButton.action = #selector(micTapped)
+        micButton.font = .systemFont(ofSize: 12.5, weight: .semibold)
         micButton.contentTintColor = .systemGreen
+        let micWrap = wrapControlPill(micButton)
 
-        let toggleRow = NSStackView(views: [torchButton, micButton])
+        let toggleRow = NSStackView(views: [torchWrap, micWrap])
         toggleRow.orientation = .horizontal
+        toggleRow.alignment = .centerY
         toggleRow.spacing = 8
         toggleRow.distribution = .fillEqually
+        toggleRow.translatesAutoresizingMaskIntoConstraints = false
         controlsStack.addArrangedSubview(toggleRow)
 
         zoomSlider.isContinuous = true
@@ -247,6 +265,7 @@ final class WebcamControlPanel: NSObject {
         let zoomRow = NSStackView(views: [zoomTitle, zoomSlider, zoomValueLabel])
         zoomRow.orientation = .horizontal
         zoomRow.spacing = 8
+        zoomRow.translatesAutoresizingMaskIntoConstraints = false
         controlsStack.addArrangedSubview(zoomRow)
 
         obsStatusLabel.font = .systemFont(ofSize: 11, weight: .medium)
@@ -270,34 +289,46 @@ final class WebcamControlPanel: NSObject {
         howToBox.textColor = .secondaryLabelColor
         controlsStack.addArrangedSubview(howToBox)
 
-        let stopBtn = NSButton(title: "Stop Webcam", target: self, action: #selector(stopTapped))
-        stopBtn.bezelStyle = .rounded
-        stopBtn.contentTintColor = .white
-        stopBtn.wantsLayer = true
-        stopBtn.layer?.backgroundColor = NSColor(srgbRed: 0.78, green: 0.16, blue: 0.16, alpha: 1).cgColor
-        stopBtn.layer?.cornerRadius = 8
-        stopBtn.font = .systemFont(ofSize: 13, weight: .bold)
-        stopBtn.heightAnchor.constraint(equalToConstant: 34).isActive = true
-        controlsStack.addArrangedSubview(stopBtn)
+        let stopPill = makeSingleLayerActionButton(
+            title: "Stop Webcam",
+            symbol: "stop.circle.fill",
+            fillColor: NSColor(srgbRed: 0.78, green: 0.16, blue: 0.16, alpha: 0.85),
+            action: #selector(stopTapped)
+        )
+        controlsStack.addArrangedSubview(stopPill)
 
         controlsInner.addSubview(controlsStack)
+        controlsInner.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             controlsStack.topAnchor.constraint(equalTo: controlsInner.topAnchor, constant: 14),
             controlsStack.leadingAnchor.constraint(equalTo: controlsInner.leadingAnchor, constant: 14),
             controlsStack.trailingAnchor.constraint(equalTo: controlsInner.trailingAnchor, constant: -14),
             controlsStack.bottomAnchor.constraint(equalTo: controlsInner.bottomAnchor, constant: -14),
+
+            openFeedPill.widthAnchor.constraint(equalTo: controlsStack.widthAnchor),
+            cameraSegment.widthAnchor.constraint(equalTo: controlsStack.widthAnchor),
+            qualitySegment.widthAnchor.constraint(equalTo: controlsStack.widthAnchor),
+            toggleRow.widthAnchor.constraint(equalTo: controlsStack.widthAnchor),
+            toggleRow.heightAnchor.constraint(equalToConstant: 32),
+            zoomRow.widthAnchor.constraint(equalTo: controlsStack.widthAnchor),
+            obsRow.widthAnchor.constraint(equalTo: controlsStack.widthAnchor),
+            stopPill.widthAnchor.constraint(equalTo: controlsStack.widthAnchor),
         ])
 
         let glassControlsCard = NSView()
         glassControlsCard.wantsLayer = true
-        glassControlsCard.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.55).cgColor
-        glassControlsCard.layer?.cornerRadius = 14
+        glassControlsCard.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.card)).cgColor
+        glassControlsCard.layer?.cornerRadius = ABRadius.card
         glassControlsCard.layer?.borderWidth = 0.75
-        glassControlsCard.layer?.borderColor = NSColor.separatorColor.cgColor
+        glassControlsCard.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         glassControlsCard.translatesAutoresizingMaskIntoConstraints = false
-        controlsInner.frame = glassControlsCard.bounds
-        controlsInner.autoresizingMask = [.width, .height]
         glassControlsCard.addSubview(controlsInner)
+        NSLayoutConstraint.activate([
+            controlsInner.topAnchor.constraint(equalTo: glassControlsCard.topAnchor),
+            controlsInner.leadingAnchor.constraint(equalTo: glassControlsCard.leadingAnchor),
+            controlsInner.trailingAnchor.constraint(equalTo: glassControlsCard.trailingAnchor),
+            controlsInner.bottomAnchor.constraint(equalTo: glassControlsCard.bottomAnchor),
+        ])
 
         contentHost.addSubview(previewContainer)
         contentHost.addSubview(glassControlsCard)
@@ -330,8 +361,61 @@ final class WebcamControlPanel: NSObject {
         panel = win
     }
 
+    private func makeSingleLayerActionButton(title: String, symbol: String, fillColor: NSColor, action: Selector) -> NSView {
+        let holder = NSView()
+        holder.wantsLayer = true
+        holder.layer?.backgroundColor = fillColor.cgColor
+        holder.layer?.cornerRadius = 10
+        holder.layer?.borderWidth = 0.75
+        holder.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        holder.translatesAutoresizingMaskIntoConstraints = false
+
+        let btn = NSButton(title: title, target: self, action: action)
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        btn.imagePosition = .imageLeading
+        btn.isBordered = false
+        btn.focusRingType = .none
+        btn.contentTintColor = .white
+        btn.font = .systemFont(ofSize: 13, weight: .semibold)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+
+        holder.addSubview(btn)
+        NSLayoutConstraint.activate([
+            holder.heightAnchor.constraint(equalToConstant: 36),
+            btn.topAnchor.constraint(equalTo: holder.topAnchor),
+            btn.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            btn.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            btn.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+        ])
+        return holder
+    }
+
+    private func wrapControlPill(_ button: NSButton) -> NSView {
+        let holder = NSView()
+        holder.wantsLayer = true
+        holder.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.card)).cgColor
+        holder.layer?.cornerRadius = 8
+        holder.layer?.borderWidth = 0.75
+        holder.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        holder.translatesAutoresizingMaskIntoConstraints = false
+
+        button.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(button)
+        NSLayoutConstraint.activate([
+            button.topAnchor.constraint(equalTo: holder.topAnchor),
+            button.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            button.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            button.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+        ])
+        return holder
+    }
+
     private func updateTorchTint() {
-        torchButton.contentTintColor = torchActive ? .systemYellow : nil
+        torchButton.contentTintColor = torchActive ? .systemYellow : .labelColor
+        torchButton.image = NSImage(
+            systemSymbolName: torchActive ? "flashlight.on.fill" : "flashlight.off.fill",
+            accessibilityDescription: "Torch"
+        )
     }
 
     @objc nonisolated private func openFeedTapped() {
@@ -376,7 +460,11 @@ final class WebcamControlPanel: NSObject {
     @objc nonisolated private func micTapped() {
         MainActor.assumeIsolated {
             micActive.toggle()
-            micButton.title = micActive ? "🎤 Mic" : "🔇 Muted"
+            micButton.title = micActive ? "Mic" : "Muted"
+            micButton.image = NSImage(
+                systemSymbolName: micActive ? "mic.fill" : "mic.slash.fill",
+                accessibilityDescription: micActive ? "Mic" : "Muted"
+            )
             micButton.contentTintColor = micActive ? .systemGreen : .systemOrange
             WebcamReceiver.shared.setMic(enabled: micActive)
         }

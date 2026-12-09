@@ -620,36 +620,23 @@ enum CallHandler {
     }
 }
 
-// MARK: - 3-Tab Dialer NSPanel (Recents, Contacts, Keypad)
+// MARK: - 3-Tab Dialer Window (Recents, Contacts, Apple-Phone Keypad)
 
 @MainActor
-final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+final class DialerPanel: NSObject {
 
     static let shared = DialerPanel()
 
     private var panel: NSWindow?
-    private let recentsTable = NSTableView()
-    private let contactsTable = NSTableView()
-    private let contactSearchField = NSSearchField()
-    private let keypadDisplay = NSTextField(string: "")
-
-    private var filteredContacts: [ContactEntry] = []
 
     private override init() {
         super.init()
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleContactsUpdated),
-            name: .contactsUpdated,
-            object: nil
-        )
     }
 
     func show() {
         if panel == nil {
             buildPanel()
         }
-        reloadAll()
         if ContactsStore.shared.contacts.isEmpty && ContactsStore.shared.callLogs.isEmpty {
             ConnectionManager.shared.send(type: .syncContacts)
         }
@@ -658,421 +645,295 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         }
     }
 
-    @objc nonisolated private func handleContactsUpdated() {
-        Task { @MainActor in
-            self.reloadAll()
-        }
-    }
-
-    private func reloadAll() {
-        applyContactFilter()
-        recentsTable.reloadData()
-        contactsTable.reloadData()
-    }
-
-    private func applyContactFilter() {
-        let q = contactSearchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if q.isEmpty {
-            filteredContacts = ContactsStore.shared.contacts
-        } else {
-            filteredContacts = ContactsStore.shared.contacts.filter {
-                $0.name.localizedCaseInsensitiveContains(q) ||
-                $0.number.localizedCaseInsensitiveContains(q)
-            }
-        }
-    }
-
     private func buildPanel() {
-        let initialRect = NSRect(x: 0, y: 0, width: 430, height: 590)
-        let p = NSWindow(
-            contentRect: initialRect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        p.title = "Calls"
-
-        let container = NSView(frame: initialRect)
-        container.autoresizingMask = [.width, .height]
-
-        let headerLabel = NSTextField(labelWithString: "Calls")
-        headerLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        headerLabel.textColor = .labelColor
-        headerLabel.alignment = .center
-        headerLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let tabView = NSTabView()
-        tabView.translatesAutoresizingMaskIntoConstraints = false
-
-        let recentsTab = NSTabViewItem(identifier: "recents")
-        recentsTab.label = "Recents"
-        recentsTab.view = buildRecentsView()
-
-        let contactsTab = NSTabViewItem(identifier: "contacts")
-        contactsTab.label = "Contacts"
-        contactsTab.view = buildContactsView()
-
-        let keypadTab = NSTabViewItem(identifier: "keypad")
-        keypadTab.label = "Keypad"
-        keypadTab.view = buildKeypadView()
-
-        tabView.addTabViewItem(recentsTab)
-        tabView.addTabViewItem(contactsTab)
-        tabView.addTabViewItem(keypadTab)
-
-        container.addSubview(headerLabel)
-        container.addSubview(tabView)
-        NSLayoutConstraint.activate([
-            headerLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
-            headerLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            tabView.topAnchor.constraint(equalTo: container.topAnchor, constant: 36),
-            tabView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
-            tabView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
-            tabView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
-        ])
-
-        LiquidGlassAppKit.applyGlassWindowRoot(to: p, contentView: container)
+        let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: DialerRootView())
+        let win = NSWindow(contentViewController: controller)
+        win.title = "Calls"
+        LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
-            p,
+            win,
             autosaveName: "ABCallsWindow",
-            minSize: NSSize(width: 380, height: 500),
-            initialSize: NSSize(width: 430, height: 590)
+            minSize: NSSize(width: 380, height: 540),
+            initialSize: NSSize(width: 420, height: 610)
         )
-        panel = p
+        panel = win
+    }
+}
+
+private enum DialerTab: String, CaseIterable, Identifiable {
+    case recents = "Recents"
+    case contacts = "Contacts"
+    case keypad = "Keypad"
+    var id: String { rawValue }
+}
+
+@MainActor
+private final class DialerUIState: ObservableObject {
+    @Published var selectedTab: DialerTab = .keypad
+    @Published var contactSearch: String = ""
+    @Published var enteredNumber: String = ""
+}
+
+@MainActor
+private struct DialerRootView: View {
+    @ObservedObject private var store = ContactsStore.shared
+    @StateObject private var ui = DialerUIState()
+
+    private var filteredContacts: [ContactEntry] {
+        let q = ui.contactSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return store.contacts }
+        return store.contacts.filter {
+            $0.name.localizedCaseInsensitiveContains(q) || $0.number.localizedCaseInsensitiveContains(q)
+        }
     }
 
-    // Tab 1: Recents
-    private func buildRecentsView() -> NSView {
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("recent"))
-        col.width = 310
-        recentsTable.addTableColumn(col)
-        recentsTable.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        recentsTable.backgroundColor = .clear
-        recentsTable.headerView = nil
-        recentsTable.rowHeight = 46
-        recentsTable.dataSource = self
-        recentsTable.delegate = self
-        recentsTable.target = self
-        recentsTable.action = #selector(recentRowClicked)
-
-        let scroll = NSScrollView()
-        scroll.documentView = recentsTable
-        scroll.hasVerticalScroller = true
-        scroll.autoresizingMask = [.width, .height]
-        return scroll
-    }
-
-    // Tab 2: Contacts
-    private func buildContactsView() -> NSView {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 390))
-
-        contactSearchField.placeholderString = "Search name or number..."
-        contactSearchField.delegate = self
-        contactSearchField.translatesAutoresizingMaskIntoConstraints = false
-
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("contact"))
-        col.width = 300
-        contactsTable.addTableColumn(col)
-        contactsTable.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        contactsTable.backgroundColor = .clear
-        contactsTable.headerView = nil
-        contactsTable.rowHeight = 46
-        contactsTable.dataSource = self
-        contactsTable.delegate = self
-        contactsTable.target = self
-        contactsTable.action = #selector(contactRowClicked)
-
-        let scroll = NSScrollView()
-        scroll.documentView = contactsTable
-        scroll.hasVerticalScroller = true
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        container.addSubview(contactSearchField)
-        container.addSubview(scroll)
-
-        NSLayoutConstraint.activate([
-            contactSearchField.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
-            contactSearchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
-            contactSearchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
-            scroll.topAnchor.constraint(equalTo: contactSearchField.bottomAnchor, constant: 8),
-            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        return container
-    }
-
-    // Tab 3: Keypad (3x4 grid, number display, delete, green call button)
-    private func buildKeypadView() -> NSView {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 390))
-
-        keypadDisplay.placeholderString = "Enter number"
-        keypadDisplay.font = .monospacedSystemFont(ofSize: 22, weight: .semibold)
-        keypadDisplay.alignment = .center
-        keypadDisplay.isBordered = true
-        keypadDisplay.translatesAutoresizingMaskIntoConstraints = false
-
-        let deleteBtn = NSButton(title: "", target: self, action: #selector(keypadDelete))
-        deleteBtn.image = NSImage(systemSymbolName: "delete.backward", accessibilityDescription: "Delete")
-        deleteBtn.imagePosition = .imageOnly
-        deleteBtn.bezelStyle = .rounded
-        deleteBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        let topRow = NSStackView(views: [keypadDisplay, deleteBtn])
-        topRow.orientation = .horizontal
-        topRow.spacing = 8
-        topRow.translatesAutoresizingMaskIntoConstraints = false
-
-        let rows: [[String]] = [
-            ["1", "2", "3"],
-            ["4", "5", "6"],
-            ["7", "8", "9"],
-            ["*", "0", "#"],
-        ]
-
-        let grid = NSStackView()
-        grid.orientation = .vertical
-        grid.spacing = 8
-        grid.distribution = .fillEqually
-        grid.translatesAutoresizingMaskIntoConstraints = false
-
-        for row in rows {
-            let rowStack = NSStackView()
-            rowStack.orientation = .horizontal
-            rowStack.spacing = 8
-            rowStack.distribution = .fillEqually
-            for digit in row {
-                let btn = NSButton(title: digit, target: self, action: #selector(keypadDigitTapped(_:)))
-                btn.bezelStyle = .rounded
-                btn.font = .systemFont(ofSize: 18, weight: .semibold)
-                btn.heightAnchor.constraint(equalToConstant: 44).isActive = true
-                rowStack.addArrangedSubview(btn)
+    var body: some View {
+        VStack(spacing: ABSpace.s) {
+            HStack {
+                Text("Calls")
+                    .font(.title3.weight(.semibold))
+                Spacer()
             }
-            grid.addArrangedSubview(rowStack)
+            .padding(.horizontal, ABSpace.m)
+
+            Picker("", selection: $ui.selectedTab) {
+                ForEach(DialerTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.large)
+            .frame(maxWidth: 260)
+
+            Group {
+                switch ui.selectedTab {
+                case .recents:
+                    recentsTab
+                case .contacts:
+                    contactsTab
+                case .keypad:
+                    keypadTab
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-
-        let callBtn = NSButton(title: "Call", target: self, action: #selector(keypadCallTapped))
-        callBtn.image = NSImage(systemSymbolName: "phone.fill", accessibilityDescription: "Call")
-        callBtn.imagePosition = .imageLeading
-        callBtn.bezelStyle = .rounded
-        callBtn.contentTintColor = .white
-        callBtn.wantsLayer = true
-        callBtn.layer?.backgroundColor = NSColor(srgbRed: 0.145, green: 0.565, blue: 0.255, alpha: 1).cgColor
-        callBtn.layer?.cornerRadius = 10
-        callBtn.font = .systemFont(ofSize: 15, weight: .bold)
-        callBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        container.addSubview(topRow)
-        container.addSubview(grid)
-        container.addSubview(callBtn)
-
-        NSLayoutConstraint.activate([
-            topRow.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
-            topRow.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            topRow.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-            deleteBtn.widthAnchor.constraint(equalToConstant: 44),
-
-            grid.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 16),
-            grid.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 24),
-            grid.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -24),
-
-            callBtn.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 18),
-            callBtn.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            callBtn.widthAnchor.constraint(equalToConstant: 160),
-            callBtn.heightAnchor.constraint(equalToConstant: 42),
-        ])
-        return container
+        .padding(.top, 26)
+        .frame(minWidth: 380, maxWidth: .infinity, minHeight: 540, maxHeight: .infinity)
+        .abLiquidGlassWindow()
     }
 
-    @objc nonisolated private func keypadDigitTapped(_ sender: NSButton) {
-        MainActor.assumeIsolated {
-            keypadDisplay.stringValue += sender.title
-        }
-    }
+    // MARK: Recents
 
-    @objc nonisolated private func keypadDelete() {
-        MainActor.assumeIsolated {
-            let current = keypadDisplay.stringValue
-            if !current.isEmpty {
-                keypadDisplay.stringValue = String(current.dropLast())
+    private var recentsTab: some View {
+        Group {
+            if store.callLogs.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text("No recent calls")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            } else {
+                List(store.callLogs) { entry in
+                    let resolvedName = entry.name.isEmpty
+                        ? (store.contactName(for: entry.number) ?? entry.number)
+                        : entry.name
+                    Button {
+                        CallHandler.dialOut(number: entry.number)
+                    } label: {
+                        HStack(spacing: ABSpace.s) {
+                            ABAvatarView(
+                                name: resolvedName,
+                                photo: store.contactPhoto(for: entry.number),
+                                size: 40
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(resolvedName)
+                                    .font(.body.weight(.semibold))
+                                    .lineLimit(1)
+                                Text("\(formatDuration(entry.duration)) · \(relativeTime(entry.timestamp))")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            recentTypeBadge(entry.callType)
+                        }
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(Color.clear)
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(Color.clear)
             }
         }
     }
 
-    @objc nonisolated private func keypadCallTapped() {
-        MainActor.assumeIsolated {
-            let number = keypadDisplay.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !number.isEmpty else { return }
-            CallHandler.dialOut(number: number)
-        }
-    }
-
-    @objc nonisolated private func recentRowClicked() {
-        MainActor.assumeIsolated {
-            let row = recentsTable.clickedRow
-            guard row >= 0, row < ContactsStore.shared.callLogs.count else { return }
-            let entry = ContactsStore.shared.callLogs[row]
-            CallHandler.dialOut(number: entry.number)
-        }
-    }
-
-    @objc nonisolated private func contactRowClicked() {
-        MainActor.assumeIsolated {
-            let row = contactsTable.clickedRow
-            guard row >= 0, row < filteredContacts.count else { return }
-            let entry = filteredContacts[row]
-            CallHandler.dialOut(number: entry.number)
-        }
-    }
-
-    func controlTextDidChange(_ obj: Notification) {
-        applyContactFilter()
-        contactsTable.reloadData()
-    }
-
-    // MARK: - NSTableViewDataSource / NSTableViewDelegate
-
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        if tableView === recentsTable {
-            return ContactsStore.shared.callLogs.count
-        }
-        return filteredContacts.count
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        if tableView === recentsTable {
-            return makeRecentCell(ContactsStore.shared.callLogs[row])
-        }
-        return makeContactCell(filteredContacts[row])
-    }
-
-    private func makeRecentCell(_ entry: CallLogEntry) -> NSView {
-        let cell = NSView(frame: NSRect(x: 0, y: 0, width: 310, height: 46))
-
-        let iconName: String
-        let iconColor: NSColor
-        switch entry.callType {
+    private func recentTypeBadge(_ callType: String) -> some View {
+        let symbol: String
+        let tint: Color
+        switch callType {
         case "outgoing":
-            iconName = "arrow.up.right.circle.fill"
-            iconColor = .systemGreen
+            symbol = "arrow.up.right"
+            tint = ABDesignTokens.Colors.emerald
         case "missed":
-            iconName = "phone.down.circle.fill"
-            iconColor = .systemRed
+            symbol = "phone.down.fill"
+            tint = ABDesignTokens.Colors.coral
         default:
-            iconName = "arrow.down.left.circle.fill"
-            iconColor = .systemBlue
+            symbol = "arrow.down.left"
+            tint = ABDesignTokens.Colors.cobalt
         }
-
-        let iconView = NSImageView()
-        iconView.image = NSImage(systemSymbolName: iconName, accessibilityDescription: entry.callType)
-        iconView.contentTintColor = iconColor
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-
-        let resolvedName = entry.name.isEmpty
-            ? (ContactsStore.shared.contactName(for: entry.number) ?? entry.number)
-            : entry.name
-        let titleLabel = NSTextField(labelWithString: resolvedName)
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let subtitle = "\(formatDuration(entry.duration)) · \(relativeTime(entry.timestamp))"
-        let subLabel = NSTextField(labelWithString: subtitle)
-        subLabel.font = .systemFont(ofSize: 11)
-        subLabel.textColor = .secondaryLabelColor
-        subLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        cell.addSubview(iconView)
-        cell.addSubview(titleLabel)
-        cell.addSubview(subLabel)
-
-        NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 10),
-            iconView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 24),
-            iconView.heightAnchor.constraint(equalToConstant: 24),
-
-            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
-            titleLabel.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
-            titleLabel.topAnchor.constraint(equalTo: cell.topAnchor, constant: 6),
-
-            subLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            subLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
-            subLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
-        ])
-        return cell
+        return ZStack {
+            Circle()
+                .fill(tint.opacity(0.20))
+                .frame(width: 24, height: 24)
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(tint)
+        }
     }
 
-    private func makeContactCell(_ entry: ContactEntry) -> NSView {
-        let cell = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 46))
+    // MARK: Contacts
 
-        let avatar = NSView()
-        avatar.wantsLayer = true
-        avatar.layer?.cornerRadius = 16
-        avatar.layer?.masksToBounds = true
-        avatar.layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.35).cgColor
-        avatar.translatesAutoresizingMaskIntoConstraints = false
+    private var contactsTab: some View {
+        VStack(spacing: ABSpace.xs) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search name or number…", text: $ui.contactSearch)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                if !ui.contactSearch.isEmpty {
+                    Button {
+                        ui.contactSearch = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.white.opacity(ABSurface.card), in: Capsule())
+            .rimHighlight(ABRadius.pill)
+            .padding(.horizontal, ABSpace.m)
 
-        if let photo = entry.photo {
-            let imgView = NSImageView(image: photo)
-            imgView.imageScaling = .scaleProportionallyUpOrDown
-            imgView.translatesAutoresizingMaskIntoConstraints = false
-            avatar.addSubview(imgView)
-            NSLayoutConstraint.activate([
-                imgView.topAnchor.constraint(equalTo: avatar.topAnchor),
-                imgView.bottomAnchor.constraint(equalTo: avatar.bottomAnchor),
-                imgView.leadingAnchor.constraint(equalTo: avatar.leadingAnchor),
-                imgView.trailingAnchor.constraint(equalTo: avatar.trailingAnchor),
-            ])
-        } else {
-            let initials = entry.name
-                .split(separator: " ")
-                .prefix(2)
-                .compactMap { $0.first }
-                .map(String.init)
-                .joined()
-                .uppercased()
-            let initialsLabel = NSTextField(labelWithString: initials.isEmpty ? "#" : initials)
-            initialsLabel.font = .systemFont(ofSize: 12, weight: .bold)
-            initialsLabel.textColor = .white
-            initialsLabel.alignment = .center
-            initialsLabel.translatesAutoresizingMaskIntoConstraints = false
-            avatar.addSubview(initialsLabel)
-            NSLayoutConstraint.activate([
-                initialsLabel.centerXAnchor.constraint(equalTo: avatar.centerXAnchor),
-                initialsLabel.centerYAnchor.constraint(equalTo: avatar.centerYAnchor),
-            ])
+            List(filteredContacts) { entry in
+                Button {
+                    CallHandler.dialOut(number: entry.number)
+                } label: {
+                    HStack(spacing: ABSpace.s) {
+                        ABAvatarView(name: entry.name, photo: entry.photo, size: 38)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.name)
+                                .font(.body.weight(.semibold))
+                                .lineLimit(1)
+                            Text(entry.number)
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "phone.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(ABDesignTokens.Colors.emerald)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(Color.clear)
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Color.clear)
         }
+    }
 
-        let nameLabel = NSTextField(labelWithString: entry.name)
-        nameLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        nameLabel.lineBreakMode = .byTruncatingTail
-        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+    // MARK: Apple Phone Keypad
 
-        let numLabel = NSTextField(labelWithString: entry.number)
-        numLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        numLabel.textColor = .secondaryLabelColor
-        numLabel.translatesAutoresizingMaskIntoConstraints = false
+    private static let keyRows: [[(digit: String, letters: String)]] = [
+        [("1", " "), ("2", "ABC"), ("3", "DEF")],
+        [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
+        [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
+        [("*", ","), ("0", "+"), ("#", ";")],
+    ]
 
-        cell.addSubview(avatar)
-        cell.addSubview(nameLabel)
-        cell.addSubview(numLabel)
+    private var keypadTab: some View {
+        VStack(spacing: 14) {
+            Spacer(minLength: 4)
 
-        NSLayoutConstraint.activate([
-            avatar.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 10),
-            avatar.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            avatar.widthAnchor.constraint(equalToConstant: 32),
-            avatar.heightAnchor.constraint(equalToConstant: 32),
+            HStack(spacing: 8) {
+                Text(ui.enteredNumber.isEmpty ? " " : ui.enteredNumber)
+                    .font(.system(size: 34, weight: .light, design: .rounded))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
+            }
+            .overlay(alignment: .trailing) {
+                if !ui.enteredNumber.isEmpty {
+                    Button {
+                        ui.enteredNumber.removeLast()
+                    } label: {
+                        Image(systemName: "delete.backward.fill")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                }
+            }
+            .padding(.horizontal, ABSpace.xl)
 
-            nameLabel.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 10),
-            nameLabel.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
-            nameLabel.topAnchor.constraint(equalTo: cell.topAnchor, constant: 6),
+            VStack(spacing: 14) {
+                ForEach(0..<Self.keyRows.count, id: \.self) { rowIdx in
+                    HStack(spacing: 14) {
+                        ForEach(Self.keyRows[rowIdx], id: \.digit) { item in
+                            DialerKeyCircleButton(digit: item.digit, letters: item.letters) {
+                                ui.enteredNumber.append(item.digit)
+                            }
+                        }
+                    }
+                }
+            }
 
-            numLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
-            numLabel.trailingAnchor.constraint(equalTo: nameLabel.trailingAnchor),
-            numLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 2),
-        ])
-        return cell
+            Button {
+                let num = ui.enteredNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !num.isEmpty else { return }
+                CallHandler.dialOut(number: num)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "phone.fill")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("Call")
+                        .font(.system(size: 16, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .frame(width: 176, height: 54)
+                .background(
+                    Color(nsColor: .systemGreen).opacity(ui.enteredNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.38 : 0.85),
+                    in: Capsule()
+                )
+                .rimHighlight(ABRadius.pill)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .disabled(ui.enteredNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .padding(.top, 4)
+
+            Spacer(minLength: 10)
+        }
+        .padding(.bottom, ABSpace.s)
     }
 
     private func formatDuration(_ seconds: Int) -> String {
@@ -1088,5 +949,39 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         if diff < 3600 { return "\(diff / 60)m ago" }
         if diff < 86400 { return "\(diff / 3600)h ago" }
         return "\(diff / 86400)d ago"
+    }
+}
+
+private struct DialerKeyCircleButton: View {
+    let digit: String
+    let letters: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 1) {
+                Text(digit)
+                    .font(.system(size: 28, weight: .regular, design: .rounded))
+                Text(letters)
+                    .font(.system(size: 9, weight: .semibold))
+                    .tracking(0.8)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 68, height: 68)
+            .background(Color.white.opacity(ABSurface.card), in: Circle())
+            .rimHighlight(ABRadius.pill)
+            .contentShape(Circle())
+        }
+        .buttonStyle(DialerCirclePressStyle())
+        .focusEffectDisabled()
+    }
+}
+
+private struct DialerCirclePressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
+            .brightness(configuration.isPressed ? 0.08 : 0.0)
+            .animation(.easeOut(duration: 0.09), value: configuration.isPressed)
     }
 }
