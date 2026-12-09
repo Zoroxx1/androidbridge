@@ -16,9 +16,10 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @ObservedObject private var appearance = ABAppearance.shared
 
     func body(content: Content) -> some View {
-        let highContrast = reduceTransparency || contrast == .increased
+        let highContrast = reduceTransparency || contrast == .increased || appearance.effectiveGlassIntensity == .solid
         if highContrast {
             let baseFill = Color(nsColor: .windowBackgroundColor)
             if isCapsule {
@@ -131,15 +132,19 @@ private struct LiquidGlassWindowVisualEffect: NSViewRepresentable {
 struct LiquidGlassWindowBackdropModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @ObservedObject private var appearance = ABAppearance.shared
 
     func body(content: Content) -> some View {
-        if reduceTransparency || contrast == .increased {
-            content.background(Color(nsColor: .windowBackgroundColor))
+        if reduceTransparency || contrast == .increased || appearance.effectiveGlassIntensity == .solid {
+            content
+                .background(Color(nsColor: .windowBackgroundColor))
+                .tint(appearance.effectiveAccentColor)
         } else if #available(macOS 26.0, *) {
-            // macOS 26+ windows host SwiftUI content inside a single `NSGlassEffectView` root
-            // (and `NSPopover` supplies its own shell) — never stack `NSVisualEffectView` behind glass.
-            // Subtle light-body tint ensures luminous refraction even over neutral wallpapers.
-            content.background(Color.white.opacity(0.035))
+            // macOS 26+ windows live directly inside a single `.clear` `NSGlassEffectView` root
+            // (and `NSPopover` provides its own shell) — zero extra blur or opaque root fill.
+            content
+                .background(Color.clear)
+                .tint(appearance.effectiveAccentColor)
         } else {
             content.background(
                 ZStack {
@@ -147,8 +152,8 @@ struct LiquidGlassWindowBackdropModifier: ViewModifier {
                         .ignoresSafeArea()
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(0.05),
-                            Color.accentColor.opacity(0.03),
+                            Color.white.opacity(0.04),
+                            Color.accentColor.opacity(0.02),
                             Color.clear,
                         ],
                         startPoint: .topLeading,
@@ -157,6 +162,7 @@ struct LiquidGlassWindowBackdropModifier: ViewModifier {
                     .ignoresSafeArea()
                 }
             )
+            .tint(appearance.effectiveAccentColor)
         }
     }
 }
@@ -197,6 +203,301 @@ extension View {
     func abHoverLift(scale: CGFloat = 1.02) -> some View {
         modifier(ABHoverLiftModifier(hoverScale: scale))
     }
+
+    func rimHighlight(_ radius: CGFloat = ABRadius.card, topOpacity: Double = 0.30) -> some View {
+        modifier(RimHighlight(radius: radius, topOpacity: topOpacity))
+    }
+}
+
+// MARK: - Phase 5 Design System Tokens (152cbcb §1.3 & §3.1)
+
+enum ABRadius {
+    static let window: CGFloat = 16
+    static let card: CGFloat = 12
+    static let control: CGFloat = 8
+    static let pill: CGFloat = 999
+}
+
+enum ABSpace {
+    static let xxs: CGFloat = 4
+    static let xs: CGFloat = 8
+    static let s: CGFloat = 12
+    static let m: CGFloat = 16
+    static let l: CGFloat = 20
+    static let xl: CGFloat = 28
+}
+
+enum ABSurface {
+    // Opacity ladder — capped at 0.30 so Liquid Glass windows stay within 45-60% wallpaper luminance.
+    static let glassTint: Double = 0.030
+    static let chrome: Double = 0.020
+    static let card: Double = 0.040
+    static let cardHover: Double = 0.065
+    static let cardActive: Double = 0.085
+    static let content: Double = 0.30
+    static let separator: Double = 0.080
+}
+
+struct RimHighlight: ViewModifier {
+    var radius: CGFloat = ABRadius.card
+    var topOpacity: Double = 0.30
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            Group {
+                if radius >= ABRadius.pill {
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(topOpacity), .white.opacity(0.04)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                } else {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(topOpacity), .white.opacity(0.04)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+enum AppearanceMode: String, Codable, CaseIterable, Identifiable {
+    case system = "System"
+    case light = "Light"
+    case dark = "Dark"
+    var id: String { rawValue }
+}
+
+enum GlassIntensity: String, Codable, CaseIterable, Identifiable {
+    case solid = "Solid"
+    case liquid = "Liquid"
+    case water = "Water"
+    var id: String { rawValue }
+}
+
+enum AccentPreset: String, Codable, CaseIterable, Identifiable {
+    case system = "System"
+    case teal = "Teal"
+    case cobalt = "Cobalt"
+    case indigo = "Indigo"
+    case plum = "Plum"
+    case emerald = "Emerald"
+    case coral = "Coral"
+    var id: String { rawValue }
+
+    var color: Color? {
+        switch self {
+        case .system: return nil
+        case .teal: return ABDesignTokens.Colors.brandTeal
+        case .cobalt: return ABDesignTokens.Colors.cobalt
+        case .indigo: return ABDesignTokens.Colors.indigo
+        case .plum: return ABDesignTokens.Colors.plum
+        case .emerald: return ABDesignTokens.Colors.emerald
+        case .coral: return ABDesignTokens.Colors.coral
+        }
+    }
+}
+
+enum BentoTile: String, Codable, CaseIterable, Identifiable {
+    case mirror, dex, messages, alerts, calls, webcam, files, sendFile, sendTab, wirelessAdb
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .mirror: return "Screen Mirror"
+        case .dex: return "Samsung DeX"
+        case .messages: return "Messages"
+        case .alerts: return "Alerts"
+        case .calls: return "Calls"
+        case .webcam: return "Webcam"
+        case .files: return "Phone Files"
+        case .sendFile: return "Send File"
+        case .sendTab: return "Send Tab"
+        case .wirelessAdb: return "Wireless ADB"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .mirror: return "iphone.gen3"
+        case .dex: return "desktopcomputer"
+        case .messages: return "message.fill"
+        case .alerts: return "bell.badge.fill"
+        case .calls: return "phone.fill"
+        case .webcam: return "video.fill"
+        case .files: return "folder.fill"
+        case .sendFile: return "arrow.up.doc.fill"
+        case .sendTab: return "safari.fill"
+        case .wirelessAdb: return "wifi"
+        }
+    }
+
+    var accent: Color {
+        switch self {
+        case .mirror: return ABDesignTokens.Colors.brandTeal
+        case .dex: return ABDesignTokens.Colors.indigo
+        case .messages: return ABDesignTokens.Colors.cobalt
+        case .alerts: return ABDesignTokens.Colors.plum
+        case .calls: return ABDesignTokens.Colors.emerald
+        case .webcam: return ABDesignTokens.Colors.amber
+        case .files: return ABDesignTokens.Colors.cyanTeal
+        case .sendFile: return ABDesignTokens.Colors.amber
+        case .sendTab: return ABDesignTokens.Colors.brandTeal
+        case .wirelessAdb: return ABDesignTokens.Colors.cyanTeal
+        }
+    }
+}
+
+enum FooterAction: String, Codable, CaseIterable, Identifiable {
+    case settings, pairQR, reconnect, unpair, quit
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .settings: return "Settings"
+        case .pairQR: return "Pair QR"
+        case .reconnect: return "Reconnect"
+        case .unpair: return "Unpair"
+        case .quit: return "Quit"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .settings: return "gearshape"
+        case .pairQR: return "qrcode"
+        case .reconnect: return "arrow.clockwise"
+        case .unpair: return "link.badge.minus"
+        case .quit: return "power"
+        }
+    }
+}
+
+struct BentoLayout: Codable, Equatable {
+    var hero: Bool = true
+    var primary: [BentoTile] = [.mirror, .dex]
+    var quad: [BentoTile] = [.messages, .alerts, .calls, .webcam]
+    var dock: [BentoTile] = [.files, .sendFile, .sendTab]
+    var adbRow: Bool = true
+    var footer: [FooterAction] = [.settings, .pairQR, .reconnect, .unpair, .quit]
+    var footerIconsOnly: Bool = false
+
+    static let `default` = BentoLayout()
+
+    var hiddenTiles: [BentoTile] {
+        let visible = Set(primary + quad + dock)
+        return BentoTile.allCases.filter { tile in
+            if tile == .wirelessAdb && adbRow { return false }
+            return !visible.contains(tile)
+        }
+    }
+}
+
+@MainActor
+final class ABAppearance: ObservableObject {
+    static let shared = ABAppearance()
+
+    private static let modeKey = "ab.appearanceMode.v1"
+    private static let glassKey = "ab.glassIntensity.v1"
+    private static let accentKey = "ab.accentPreset.v1"
+    private static let layoutKey = "ab.bentoLayout.v1"
+
+    @Published var mode: AppearanceMode {
+        didSet {
+            UserDefaults.standard.set(mode.rawValue, forKey: Self.modeKey)
+            AppVisibilityCoordinator.shared.applyAppearanceAndGlassToAllWindows()
+        }
+    }
+
+    @Published var glassIntensity: GlassIntensity {
+        didSet {
+            UserDefaults.standard.set(glassIntensity.rawValue, forKey: Self.glassKey)
+            AppVisibilityCoordinator.shared.applyAppearanceAndGlassToAllWindows()
+        }
+    }
+
+    @Published var accentPreset: AccentPreset {
+        didSet {
+            UserDefaults.standard.set(accentPreset.rawValue, forKey: Self.accentKey)
+        }
+    }
+
+    @Published var layout: BentoLayout {
+        didSet {
+            if let data = try? JSONEncoder().encode(layout) {
+                UserDefaults.standard.set(data, forKey: Self.layoutKey)
+            }
+        }
+    }
+
+    private init() {
+        let m = UserDefaults.standard.string(forKey: Self.modeKey).flatMap(AppearanceMode.init(rawValue:)) ?? .system
+        let g = UserDefaults.standard.string(forKey: Self.glassKey).flatMap(GlassIntensity.init(rawValue:)) ?? .liquid
+        let a = UserDefaults.standard.string(forKey: Self.accentKey).flatMap(AccentPreset.init(rawValue:)) ?? .system
+        let l: BentoLayout = {
+            guard let data = UserDefaults.standard.data(forKey: Self.layoutKey),
+                  let decoded = try? JSONDecoder().decode(BentoLayout.self, from: data) else {
+                return .default
+            }
+            return decoded
+        }()
+        self.mode = m
+        self.glassIntensity = g
+        self.accentPreset = a
+        self.layout = l
+    }
+
+    var effectiveGlassIntensity: GlassIntensity {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+            return .solid
+        }
+        return glassIntensity
+    }
+
+    var effectiveAccentColor: Color {
+        accentPreset.color ?? .accentColor
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch mode {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    var glassTintAlpha: Double {
+        switch effectiveGlassIntensity {
+        case .solid: return 0.0
+        case .liquid: return ABSurface.glassTint
+        case .water: return 0.010
+        }
+    }
+
+    var surfaceOpacityMultiplier: Double {
+        switch effectiveGlassIntensity {
+        case .solid: return 1.0
+        case .liquid: return 1.0
+        case .water: return 0.60
+        }
+    }
+
+    func resetLayout() {
+        layout = .default
+        UserDefaults.standard.removeObject(forKey: Self.layoutKey)
+    }
 }
 
 /// Shared design tokens aligning macOS and Android across brand, semantic status, spacing, and radii.
@@ -214,19 +515,19 @@ enum ABDesignTokens {
     }
 
     enum Spacing {
-        static let xs: CGFloat = 4
-        static let sm: CGFloat = 8
-        static let md: CGFloat = 12
-        static let lg: CGFloat = 16
-        static let xl: CGFloat = 24
+        static let xs: CGFloat = ABSpace.xxs
+        static let sm: CGFloat = ABSpace.xs
+        static let md: CGFloat = ABSpace.s
+        static let lg: CGFloat = ABSpace.m
+        static let xl: CGFloat = ABSpace.xl
     }
 
     enum Radius {
-        static let sm: CGFloat = 8
+        static let sm: CGFloat = ABRadius.control
         static let md: CGFloat = 10
-        static let card: CGFloat = 14
-        static let window: CGFloat = 16
-        static let bubble: CGFloat = 16
+        static let card: CGFloat = ABRadius.card
+        static let window: CGFloat = ABRadius.window
+        static let bubble: CGFloat = 14
     }
 }
 
@@ -237,29 +538,38 @@ struct ABSurfaceCardModifier: ViewModifier {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @ObservedObject private var appearance = ABAppearance.shared
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let highContrast = reduceTransparency || contrast == .increased
-        let baseColor: Color = highContrast
-            ? Color(nsColor: .controlBackgroundColor)
-            : Color(nsColor: .controlBackgroundColor).opacity(0.66)
+        let solidFallback = reduceTransparency || contrast == .increased || appearance.effectiveGlassIntensity == .solid
+        let mult = appearance.surfaceOpacityMultiplier
 
-        content
-            .background(
-                ZStack {
-                    shape.fill(baseColor)
-                    if let tint {
-                        shape.fill(tint.opacity(highContrast ? 0.22 : 0.14))
+        if solidFallback {
+            content
+                .background(
+                    ZStack {
+                        shape.fill(Color(nsColor: .windowBackgroundColor))
+                        if let tint {
+                            shape.fill(tint.opacity(0.18))
+                        }
                     }
-                }
-            )
-            .overlay(
-                shape.strokeBorder(
-                    borderTint ?? (highContrast ? Color.primary.opacity(0.28) : Color.primary.opacity(0.11)),
-                    lineWidth: highContrast ? 1.0 : 0.75
                 )
-            )
+                .overlay(
+                    shape.strokeBorder(borderTint ?? Color.primary.opacity(0.24), lineWidth: 1.0)
+                )
+        } else {
+            content
+                .background(
+                    ZStack {
+                        shape.fill(Color.white.opacity(ABSurface.card * mult))
+                        if let tint {
+                            shape.fill(tint.opacity(0.14 * mult))
+                        }
+                    }
+                )
+                .rimHighlight(cornerRadius, topOpacity: borderTint != nil ? 0.34 : 0.28)
+        }
     }
 }
 
@@ -436,14 +746,28 @@ enum LiquidGlassAppKit {
         return vev
     }
 
+    /// Layer hierarchy instrumentation (e0090db §1.1) to pinpoint any opaque fill painting over glass.
+    static func auditLayers(_ root: NSView, tag: String, depth: Int = 0) {
+        #if DEBUG
+        guard depth < 12 else { return }
+        let bg = (root.layer?.backgroundColor).map { "\($0)" } ?? "nil"
+        NSLog("ABLAYER \(tag) \(String(repeating: "  ", count: depth))\(type(of: root)) opaque=\(root.isOpaque) bg=\(bg) alpha=\(root.alphaValue)")
+        root.subviews.forEach { auditLayers($0, tag: tag, depth: depth + 1) }
+        #endif
+    }
+
     /// Creates a behind-window Liquid Glass root view for AppKit `NSWindow`s:
-    /// `NSGlassEffectView` on macOS 26+, `NSVisualEffectView` ONLY on macOS 15, or solid
-    /// `NSColor.windowBackgroundColor` when Reduce Transparency / Increase Contrast is enabled.
-    /// Never used over live video surfaces (Mirror / DeX / Webcam Feed).
+    /// `NSGlassEffectView` with `.clear` + light/dark whisper tint on macOS 26+, `NSVisualEffectView`
+    /// ONLY on macOS 15, or solid `NSColor.windowBackgroundColor` when Solid preset / Reduce Transparency /
+    /// Increase Contrast is enabled. Never used over live video surfaces (Mirror / DeX / Webcam Feed).
     static func makeWindowBackground(frame: NSRect, contentView innerContent: NSView? = nil) -> NSView {
-        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        if reduce {
+        if let innerContent {
+            innerContent.wantsLayer = true
+            innerContent.layer?.backgroundColor = NSColor.clear.cgColor
+            innerContent.layer?.isOpaque = false
+        }
+        let intensity = ABAppearance.shared.effectiveGlassIntensity
+        if intensity == .solid {
             let plain = NSView(frame: frame)
             plain.wantsLayer = true
             plain.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
@@ -457,8 +781,15 @@ enum LiquidGlassAppKit {
         }
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: frame)
-            glass.style = .regular
-            glass.cornerRadius = ABDesignTokens.Radius.window
+            glass.style = .clear
+            let tintAlpha = ABAppearance.shared.glassTintAlpha
+            glass.tintColor = NSColor(name: nil) { app in
+                let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return isDark
+                    ? NSColor.white.withAlphaComponent(tintAlpha)
+                    : NSColor.black.withAlphaComponent(tintAlpha * 0.4)
+            }
+            glass.cornerRadius = ABRadius.window
             glass.autoresizingMask = [.width, .height]
             if let innerContent {
                 innerContent.frame = glass.bounds
@@ -486,17 +817,26 @@ enum LiquidGlassAppKit {
         window.titlebarSeparatorStyle = .none
         window.styleMask.insert(.fullSizeContentView)
         window.isMovableByWindowBackground = true
-        window.appearance = nil
+        window.appearance = ABAppearance.shared.nsAppearance
 
-        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        if !reduce, #available(macOS 26.0, *) {
+        let solid = ABAppearance.shared.effectiveGlassIntensity == .solid
+        if !solid, #available(macOS 26.0, *) {
             window.isOpaque = false
             window.backgroundColor = .clear
             window.hasShadow = true
-        } else if reduce {
+        } else {
             window.isOpaque = true
             window.backgroundColor = .windowBackgroundColor
+        }
+        if #available(macOS 26.0, *), let glass = window.contentView as? NSGlassEffectView {
+            let tintAlpha = ABAppearance.shared.glassTintAlpha
+            glass.style = .clear
+            glass.tintColor = NSColor(name: nil) { app in
+                let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return isDark
+                    ? NSColor.white.withAlphaComponent(tintAlpha)
+                    : NSColor.black.withAlphaComponent(tintAlpha * 0.4)
+            }
         }
     }
 
@@ -520,6 +860,7 @@ private final class GlassHostingContainerController<Content: View>: NSViewContro
         hc.sizingOptions = [.minSize]
         hc.view.wantsLayer = true
         hc.view.layer?.backgroundColor = NSColor.clear.cgColor
+        hc.view.layer?.isOpaque = false
         self.hosting = hc
         super.init(nibName: nil, bundle: nil)
         addChild(hc)
@@ -533,6 +874,14 @@ private final class GlassHostingContainerController<Content: View>: NSViewContro
             frame: NSRect(x: 0, y: 0, width: 640, height: 480),
             contentView: hosting.view
         )
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.view.layer?.isOpaque = false
+        LiquidGlassAppKit.auditLayers(self.view, tag: String(describing: Content.self))
     }
 }
 
@@ -594,6 +943,7 @@ final class AppVisibilityCoordinator: NSObject {
     }
 
     private func applyWindowBehavior(to window: NSWindow, replaceStyleMask: Bool) {
+        let preserveChrome = !(window is NSPanel)
         if let panel = window as? NSPanel {
             // Strictly for non-activating floating HUDs & chips (ActiveCallHUD, CastControlBar, DragReadyChip):
             // zero traffic lights (no .closable/.titled forced here), float over full-screen Spaces.
@@ -616,6 +966,29 @@ final class AppVisibilityCoordinator: NSObject {
         window.isReleasedWhenClosed = false
         window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+
+        // MUST apply AFTER styleMask assignment so AppKit never resets titleVisibility to .visible!
+        if preserveChrome {
+            let isVideoFeedWindow = window.title == "AndroidBridge Webcam Feed"
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.titlebarSeparatorStyle = .none
+            window.isMovableByWindowBackground = true
+            if !isVideoFeedWindow {
+                window.appearance = ABAppearance.shared.nsAppearance
+            }
+        }
+    }
+
+    func applyAppearanceAndGlassToAllWindows() {
+        let modeApp = ABAppearance.shared.nsAppearance
+        for win in managedWindows.allObjects {
+            let isVideoFeed = win.title == "AndroidBridge Webcam Feed"
+            if !isVideoFeed {
+                LiquidGlassAppKit.configureGlassWindowAppearance(win)
+                win.appearance = modeApp
+            }
+        }
     }
 
     func present(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
