@@ -87,11 +87,7 @@ final class WebcamControlPanel: NSObject {
         WebcamReceiver.shared.previewLayer = displayLayer
         syncFromReceiver()
         if let win = panel {
-            AppVisibilityCoordinator.shared.present(
-                win,
-                autosaveName: "AndroidBridgeWebcamControlWindow",
-                minSize: NSSize(width: 360, height: 540)
-            )
+            AppVisibilityCoordinator.shared.presentWindow(win)
         }
 
         if !WebcamReceiver.shared.isStreaming {
@@ -164,21 +160,23 @@ final class WebcamControlPanel: NSObject {
 
     private func buildPanel() {
         let initialRect = NSRect(x: 0, y: 0, width: 420, height: 640)
-        let win = NSPanel(
+        let win = NSWindow(
             contentRect: initialRect,
-            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         win.title = "AndroidBridge Webcam"
-        win.titlebarAppearsTransparent = true
-        win.minSize = NSSize(width: 360, height: 540)
-        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-        win.isReleasedWhenClosed = false
-        win.center()
 
         let contentHost = NSView(frame: initialRect)
         contentHost.autoresizingMask = [.width, .height]
+
+        let titleLabel = NSTextField(labelWithString: "Phone Webcam")
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.alignment = .center
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentHost.addSubview(titleLabel)
 
         // 1. Crisp, unblurred black video preview container (expands flexibly on resize/fullscreen)
         previewContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -305,10 +303,13 @@ final class WebcamControlPanel: NSObject {
         contentHost.addSubview(glassControlsCard)
 
         NSLayoutConstraint.activate([
+            titleLabel.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 10),
+            titleLabel.centerXAnchor.constraint(equalTo: contentHost.centerXAnchor),
+
             liveBadge.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 10),
             liveBadge.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 10),
 
-            previewContainer.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 12),
+            previewContainer.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 36),
             previewContainer.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
             previewContainer.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -14),
             previewContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
@@ -319,12 +320,12 @@ final class WebcamControlPanel: NSObject {
             glassControlsCard.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor, constant: -14),
         ])
 
-        LiquidGlassAppKit.configureGlassWindowAppearance(win)
-        win.contentView = LiquidGlassAppKit.makeWindowBackground(frame: initialRect, contentView: contentHost)
-        AppVisibilityCoordinator.shared.register(
+        LiquidGlassAppKit.applyGlassWindowRoot(to: win, contentView: contentHost)
+        AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
             autosaveName: "AndroidBridgeWebcamControlWindow",
-            minSize: NSSize(width: 360, height: 540)
+            minSize: NSSize(width: 360, height: 560),
+            initialSize: initialRect.size
         )
         panel = win
     }

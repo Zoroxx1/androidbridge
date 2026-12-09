@@ -175,14 +175,15 @@ final class ActiveCallHUD {
             let hosting = NSHostingController(rootView: ActiveCallHUDView())
             let p = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 290, height: 112),
-                styleMask: [.titled, .nonactivatingPanel, .fullSizeContentView],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
-            p.title = "AndroidBridge Call"
-            p.titleVisibility = .hidden
-            p.titlebarAppearsTransparent = true
-            LiquidGlassAppKit.configureGlassWindowAppearance(p)
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.isMovableByWindowBackground = true
+            p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
             p.contentViewController = hosting
             p.isFloatingPanel = true
             p.level = .floating
@@ -682,18 +683,26 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     private func buildPanel() {
-        let initialRect = NSRect(x: 0, y: 0, width: 430, height: 560)
-        let p = NSPanel(
+        let initialRect = NSRect(x: 0, y: 0, width: 430, height: 590)
+        let p = NSWindow(
             contentRect: initialRect,
-            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         p.title = "Calls"
-        p.titlebarAppearsTransparent = true
 
-        let tabView = NSTabView(frame: initialRect.insetBy(dx: 8, dy: 8))
-        tabView.autoresizingMask = [.width, .height]
+        let container = NSView(frame: initialRect)
+        container.autoresizingMask = [.width, .height]
+
+        let headerLabel = NSTextField(labelWithString: "Calls")
+        headerLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        headerLabel.textColor = .labelColor
+        headerLabel.alignment = .center
+        headerLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let tabView = NSTabView()
+        tabView.translatesAutoresizingMaskIntoConstraints = false
 
         let recentsTab = NSTabViewItem(identifier: "recents")
         recentsTab.label = "Recents"
@@ -711,13 +720,23 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         tabView.addTabViewItem(contactsTab)
         tabView.addTabViewItem(keypadTab)
 
-        LiquidGlassAppKit.configureGlassWindowAppearance(p)
-        p.contentView = LiquidGlassAppKit.makeWindowBackground(frame: initialRect, contentView: tabView)
+        container.addSubview(headerLabel)
+        container.addSubview(tabView)
+        NSLayoutConstraint.activate([
+            headerLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+            headerLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            tabView.topAnchor.constraint(equalTo: container.topAnchor, constant: 36),
+            tabView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            tabView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            tabView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+        ])
+
+        LiquidGlassAppKit.applyGlassWindowRoot(to: p, contentView: container)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             p,
             autosaveName: "ABCallsWindow",
-            minSize: NSSize(width: 380, height: 480),
-            initialSize: NSSize(width: 430, height: 560)
+            minSize: NSSize(width: 380, height: 500),
+            initialSize: NSSize(width: 430, height: 590)
         )
         panel = p
     }

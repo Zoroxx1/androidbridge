@@ -201,6 +201,12 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         let root = NSView(frame: win.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 920, height: 600))
         root.autoresizingMask = [.width, .height]
 
+        let headerTitle = NSTextField(labelWithString: "Phone Files")
+        headerTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        headerTitle.textColor = .labelColor
+        headerTitle.alignment = .center
+        headerTitle.translatesAutoresizingMaskIntoConstraints = false
+
         // Top toolbar strip
         let topBar = NSView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
@@ -346,6 +352,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         bottomBar.addSubview(progressBar)
         bottomBar.addSubview(cancelPushBtn)
 
+        root.addSubview(headerTitle)
         root.addSubview(topBar)
         root.addSubview(sideScroll)
         root.addSubview(gridScroll)
@@ -353,7 +360,10 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         root.addSubview(bottomBar)
 
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: root.topAnchor),
+            headerTitle.topAnchor.constraint(equalTo: root.topAnchor, constant: 9),
+            headerTitle.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+
+            topBar.topAnchor.constraint(equalTo: root.topAnchor, constant: 34),
             topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             topBar.heightAnchor.constraint(equalToConstant: 40),

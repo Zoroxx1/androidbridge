@@ -501,11 +501,8 @@ final class NotificationsPanel: NSObject {
 
     private func buildWindow() {
         let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: NotificationsCenterView())
-        let win = NSPanel(contentViewController: controller)
+        let win = NSWindow(contentViewController: controller)
         win.title = "Notifications"
-        win.styleMask = [.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView]
-        win.titlebarAppearsTransparent = true
-        win.isMovableByWindowBackground = false
         LiquidGlassAppKit.configureGlassWindowAppearance(win)
         AppVisibilityCoordinator.shared.configureStandardWindow(
             win,
@@ -564,7 +561,7 @@ private struct NotificationsCenterView: View {
                 }
             }
         }
-        .padding(.top, 8)
+        .padding(.top, 34)
         .frame(minWidth: 420, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
         .abLiquidGlassWindow()
     }

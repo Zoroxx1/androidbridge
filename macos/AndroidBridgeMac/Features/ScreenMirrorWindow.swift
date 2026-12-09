@@ -1140,7 +1140,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     private func focusScrcpyWindow() {
         let pid: pid_t = activeProcessGroup?.leaderPID ?? 0
         guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
-        app.activate(options: [.activateAllWindows])
+        app.activate()
     }
 
     private func sanitizeStderrForAlert(_ raw: String) -> String {

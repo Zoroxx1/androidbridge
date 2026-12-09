@@ -138,7 +138,8 @@ struct LiquidGlassWindowBackdropModifier: ViewModifier {
         } else if #available(macOS 26.0, *) {
             // macOS 26+ windows host SwiftUI content inside a single `NSGlassEffectView` root
             // (and `NSPopover` supplies its own shell) — never stack `NSVisualEffectView` behind glass.
-            content
+            // Subtle light-body tint ensures luminous refraction even over neutral wallpapers.
+            content.background(Color.white.opacity(0.035))
         } else {
             content.background(
                 ZStack {
@@ -224,6 +225,7 @@ enum ABDesignTokens {
         static let sm: CGFloat = 8
         static let md: CGFloat = 10
         static let card: CGFloat = 14
+        static let window: CGFloat = 16
         static let bubble: CGFloat = 16
     }
 }
@@ -456,7 +458,7 @@ enum LiquidGlassAppKit {
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: frame)
             glass.style = .regular
-            glass.cornerRadius = 0
+            glass.cornerRadius = ABDesignTokens.Radius.window
             glass.autoresizingMask = [.width, .height]
             if let innerContent {
                 innerContent.frame = glass.bounds
@@ -479,6 +481,13 @@ enum LiquidGlassAppKit {
     }
 
     static func configureGlassWindowAppearance(_ window: NSWindow) {
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.styleMask.insert(.fullSizeContentView)
+        window.isMovableByWindowBackground = true
+        window.appearance = nil
+
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
             || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         if !reduce, #available(macOS 26.0, *) {
@@ -493,7 +502,7 @@ enum LiquidGlassAppKit {
 
     static func applyGlassWindowRoot(to window: NSWindow, contentView innerContent: NSView) {
         configureGlassWindowAppearance(window)
-        let frame = window.contentView?.bounds ?? window.frame
+        let frame = window.contentLayoutRect
         window.contentView = makeWindowBackground(frame: frame, contentView: innerContent)
     }
 
@@ -509,6 +518,8 @@ private final class GlassHostingContainerController<Content: View>: NSViewContro
     init(rootView: Content) {
         let hc = NSHostingController(rootView: rootView)
         hc.sizingOptions = [.minSize]
+        hc.view.wantsLayer = true
+        hc.view.layer?.backgroundColor = NSColor.clear.cgColor
         self.hosting = hc
         super.init(nibName: nil, bundle: nil)
         addChild(hc)
@@ -583,27 +594,17 @@ final class AppVisibilityCoordinator: NSObject {
     }
 
     private func applyWindowBehavior(to window: NSWindow, replaceStyleMask: Bool) {
-        let keepFullSize = window.styleMask.contains(.fullSizeContentView)
         if let panel = window as? NSPanel {
-            var baseMask: NSWindow.StyleMask = [.titled, .closable, .resizable, .nonactivatingPanel]
-            if keepFullSize {
-                baseMask.insert(.fullSizeContentView)
-            }
-            if replaceStyleMask {
-                panel.styleMask = baseMask
-            } else {
-                panel.styleMask.insert(baseMask)
-            }
+            // Strictly for non-activating floating HUDs & chips (ActiveCallHUD, CastControlBar, DragReadyChip):
+            // zero traffic lights (no .closable/.titled forced here), float over full-screen Spaces.
+            panel.styleMask.insert(.nonactivatingPanel)
             panel.isFloatingPanel = true
             panel.becomesKeyOnlyIfNeeded = true
             panel.hidesOnDeactivate = false
             panel.level = .floating
             panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         } else {
-            var baseMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
-            if keepFullSize {
-                baseMask.insert(.fullSizeContentView)
-            }
+            let baseMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             if replaceStyleMask {
                 window.styleMask = baseMask
             } else {

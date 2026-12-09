@@ -1954,7 +1954,7 @@ final class DragReadyChip: NSObject {
             p.isOpaque = false
             p.backgroundColor = .clear
             p.hasShadow = true
-            p.collectionBehavior = [.moveToActiveSpace]
+            p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
 
             let v = ShareDragChipView(frame: NSRect(x: 0, y: 0, width: 290, height: 46))
             v.onDismiss = { [weak self] in self?.hide() }

@@ -507,6 +507,15 @@ struct SmsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            ZStack {
+                Text("Messages")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 32)
+            .padding(.horizontal, 80)
+
             newMessageBar
             if !recipientSuggestions.isEmpty {
                 suggestionsBar

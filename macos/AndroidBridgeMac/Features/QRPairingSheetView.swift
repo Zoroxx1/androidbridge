@@ -471,6 +471,11 @@ struct QRPairingSheetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            Text("Pair via QR Code")
+                .font(.system(size: 13, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, 2)
+
             Picker("Pairing Mode", selection: $ui.selectedTab) {
                 ForEach(Tab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
