@@ -565,6 +565,7 @@ final class ABAppearance: ObservableObject {
     private static let modeKey = "ab.appearanceMode.v1"
     private static let glassKey = "ab.glassIntensity.v1"
     private static let accentKey = "ab.accentPreset.v1"
+    private static let customAccentKey = "ab.customAccent.v1"
     private static let transparencyKey = "ab.transparency.v1"
     private static let blurKey = "ab.blur.v1"
     private static let blurModeKey = "ab.blurMode.v1"
@@ -635,6 +636,16 @@ final class ABAppearance: ObservableObject {
         }
     }
 
+    @Published var customAccent: CodableColor? {
+        didSet {
+            if let customAccent, let data = try? JSONEncoder().encode(customAccent) {
+                UserDefaults.standard.set(data, forKey: Self.customAccentKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.customAccentKey)
+            }
+        }
+    }
+
     @Published var layout: BentoLayout {
         didSet {
             if let data = try? JSONEncoder().encode(layout) {
@@ -652,6 +663,10 @@ final class ABAppearance: ObservableObject {
         let bm = UserDefaults.standard.string(forKey: Self.blurModeKey).flatMap(BlurMode.init(rawValue:)) ?? .system
         let b = bm == .system ? Self.snapSystemBlur(min(max(storedB, 0.0), 1.0)) : min(max(storedB, 0.0), 1.0)
         let a = UserDefaults.standard.string(forKey: Self.accentKey).flatMap(AccentPreset.init(rawValue:)) ?? .system
+        let ca: CodableColor? = {
+            guard let data = UserDefaults.standard.data(forKey: Self.customAccentKey) else { return nil }
+            return try? JSONDecoder().decode(CodableColor.self, from: data)
+        }()
         let l: BentoLayout = {
             guard let data = UserDefaults.standard.data(forKey: Self.layoutKey),
                   let decoded = try? JSONDecoder().decode(BentoLayout.self, from: data) else {
@@ -665,6 +680,7 @@ final class ABAppearance: ObservableObject {
         self.blur = b
         self.blurMode = bm
         self.accentPreset = a
+        self.customAccent = ca
         self.layout = l
 
         NotificationCenter.default.addObserver(
@@ -696,7 +712,7 @@ final class ABAppearance: ObservableObject {
     }
 
     var effectiveAccentColor: Color {
-        accentPreset.color ?? .accentColor
+        customAccent?.swiftUIColor ?? accentPreset.color ?? .accentColor
     }
 
     var nsAppearance: NSAppearance? {

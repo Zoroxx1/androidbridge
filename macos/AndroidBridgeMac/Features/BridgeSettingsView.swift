@@ -112,18 +112,14 @@ struct BridgeSettingsView: View {
         NavigationSplitView {
             List(SettingsTab.allCases, selection: $nav.selectedTab) { tab in
                 HStack(spacing: 9) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(tab.badgeColor)
-                            .frame(width: 22, height: 22)
-                        Image(systemName: tab.symbol)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    Text(tab.rawValue)
+                    Image(systemName: tab.symbol)
                         .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(nav.selectedTab == tab ? appearance.effectiveAccentColor : .secondary)
+                        .frame(width: 18, alignment: .center)
+                    Text(tab.rawValue)
+                        .font(.system(size: 13, weight: nav.selectedTab == tab ? .semibold : .medium))
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 3)
                 .tag(tab)
             }
             .listStyle(.sidebar)
@@ -139,7 +135,10 @@ struct BridgeSettingsView: View {
 
                         tabContent(nav.selectedTab)
                     }
-                    .padding(22)
+                    .padding(.top, 22)
+                    .padding(.bottom, 24)
+                    .padding(.leading, 22)
+                    .padding(.trailing, 26)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .scrollContentBackground(.hidden)
@@ -788,51 +787,69 @@ private struct AppearanceAndLayoutTabView: View {
             Text("Appearance")
                 .font(.headline)
 
-            HStack {
+            HStack(spacing: 10) {
                 Text("Mode")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(width: 90, alignment: .leading)
-                Picker("Mode", selection: $appearance.mode) {
-                    ForEach(AppearanceMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+                ABPillSegmentControl(
+                    options: AppearanceMode.allCases,
+                    selection: $appearance.mode,
+                    accent: appearance.effectiveAccentColor,
+                    transparency: appearance.effectiveTransparency
+                ) { $0.rawValue }
+                Spacer(minLength: 16)
             }
 
-            HStack {
+            HStack(spacing: 10) {
                 Text("Accent")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(width: 90, alignment: .leading)
-                HStack(spacing: 10) {
-                    ForEach(AccentPreset.allCases) { preset in
-                        accentSwatch(preset)
+                ColorPicker(
+                    "Accent colour",
+                    selection: Binding(
+                        get: { appearance.effectiveAccentColor },
+                        set: { newColor in
+                            appearance.customAccent = CodableColor(newColor)
+                        }
+                    ),
+                    supportsOpacity: false
+                )
+                .labelsHidden()
+                Text(appearance.customAccent != nil ? "Custom colour" : "System accent")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if appearance.customAccent != nil {
+                    Button("Use System") {
+                        appearance.customAccent = nil
+                        appearance.accentPreset = .system
                     }
+                    .controlSize(.small)
                 }
-                Spacer()
+                Spacer(minLength: 16)
             }
 
-            HStack {
+            HStack(spacing: 10) {
                 Text("Glass style")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(width: 90, alignment: .leading)
-                Picker("Glass style", selection: $appearance.glassIntensity) {
-                    ForEach(GlassIntensity.allCases) { style in
-                        Text(style.rawValue).tag(style)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+                ABPillSegmentControl(
+                    options: GlassIntensity.allCases,
+                    selection: $appearance.glassIntensity,
+                    accent: appearance.effectiveAccentColor,
+                    transparency: appearance.effectiveTransparency
+                ) { $0.rawValue }
+                Spacer(minLength: 16)
             }
 
             Text(glassStyleCaption)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 16)
 
             Divider()
                 .opacity(0.35)
@@ -961,43 +978,6 @@ private struct AppearanceAndLayoutTabView: View {
         }
     }
 
-    private func accentSwatch(_ preset: AccentPreset) -> some View {
-        let isSelected = appearance.accentPreset == preset
-        return Button {
-            appearance.accentPreset = preset
-        } label: {
-            ZStack {
-                if let color = preset.color {
-                    Circle().fill(color)
-                } else {
-                    Circle().fill(
-                        AngularGradient(
-                            colors: [
-                                ABDesignTokens.Colors.brandTeal,
-                                ABDesignTokens.Colors.cobalt,
-                                ABDesignTokens.Colors.plum,
-                                ABDesignTokens.Colors.emerald,
-                                ABDesignTokens.Colors.brandTeal
-                            ],
-                            center: .center
-                        )
-                    )
-                }
-                if isSelected {
-                    Circle()
-                        .strokeBorder(Color.white, lineWidth: 2)
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-            }
-            .frame(width: 22, height: 22)
-        }
-        .buttonStyle(.plain)
-        .help(preset.rawValue)
-        .accessibilityLabel("\(preset.rawValue) accent")
-    }
-
     private var layoutSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -1045,97 +1025,109 @@ private struct AppearanceAndLayoutTabView: View {
     }
 
     private var livePopoverPreview: some View {
-        VStack(spacing: ABSpace.s) {
-            if appearance.layout.hero {
-                HStack(spacing: ABSpace.xs) {
-                    Circle()
-                        .fill(ABDesignTokens.Colors.emerald)
-                        .frame(width: 8, height: 8)
-                    Text("Galaxy S24 · Connected")
-                        .font(.system(size: 11, weight: .semibold))
-                    Spacer()
-                    Text("85%")
-                        .font(.system(size: 11, weight: .bold).monospacedDigit())
-                        .foregroundStyle(ABDesignTokens.Colors.emerald)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .abSurfaceCard(cornerRadius: ABRadius.card)
-            }
+        let utilityActions = appearance.layout.footer.filter { $0 == .settings || $0 == .pairQR || $0 == .reconnect }
+        let destructiveActions = appearance.layout.footer.filter { $0 == .unpair || $0 == .quit }
 
-            previewDropGroup(
-                title: "Featured Row (up to 2)",
-                section: .primary,
-                tiles: appearance.layout.primary,
-                columns: 2,
-                tileHeight: 50
-            )
-
-            previewDropGroup(
-                title: "Main Grid (up to 4)",
-                section: .quad,
-                tiles: appearance.layout.quad,
-                columns: 2,
-                tileHeight: 46
-            )
-
-            previewDropGroup(
-                title: "Utility Dock (up to 3)",
-                section: .dock,
-                tiles: appearance.layout.dock,
-                columns: 3,
-                tileHeight: 34
-            )
-
-            if appearance.layout.adbRow {
-                HStack(spacing: 6) {
-                    Image(systemName: "wifi")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(ABDesignTokens.Colors.cyanTeal)
-                    Text("Wireless ADB Row")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .abSurfaceCard(cornerRadius: ABRadius.control)
-            }
-
-            HStack(spacing: 6) {
-                let actions = appearance.layout.footer
-                ForEach(actions.prefix(3)) { action in
-                    Image(systemName: action.symbol)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                        .abSurfaceCard(cornerRadius: 6)
-                }
-                Spacer()
-                ForEach(actions.filter { $0 == .unpair || $0 == .quit }) { action in
-                    Group {
-                        if appearance.layout.footerIconsOnly {
-                            Image(systemName: action.symbol)
-                                .font(.system(size: 10.5, weight: .semibold))
-                        } else {
-                            Text(action.title)
-                                .font(.system(size: 10, weight: .semibold))
+        return VStack(spacing: ABSpace.s) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: ABSpace.s) {
+                    if appearance.layout.hero {
+                        HStack(spacing: ABSpace.xs) {
+                            Circle()
+                                .fill(ABDesignTokens.Colors.emerald)
+                                .frame(width: 8, height: 8)
+                            Text("Galaxy S24 · Connected")
+                                .font(.system(size: 11, weight: .semibold))
+                            Spacer()
+                            Text("85%")
+                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                .foregroundStyle(ABDesignTokens.Colors.emerald)
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .abSurfaceCard(cornerRadius: ABRadius.card)
                     }
-                    .foregroundStyle(action == .quit ? .red : .orange)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .abSurfaceCard(cornerRadius: 6)
+
+                    previewDropGroup(
+                        title: "Featured Row (up to 2)",
+                        section: .primary,
+                        tiles: appearance.layout.primary,
+                        columns: 2,
+                        tileHeight: 50
+                    )
+
+                    previewDropGroup(
+                        title: "Main Grid (up to 4)",
+                        section: .quad,
+                        tiles: appearance.layout.quad,
+                        columns: 2,
+                        tileHeight: 46
+                    )
+
+                    previewDropGroup(
+                        title: "Utility Dock (up to 3)",
+                        section: .dock,
+                        tiles: appearance.layout.dock,
+                        columns: 3,
+                        tileHeight: 34
+                    )
+
+                    if appearance.layout.adbRow {
+                        HStack(spacing: 6) {
+                            Image(systemName: "wifi")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(ABDesignTokens.Colors.cyanTeal)
+                            Text("Wireless ADB Row")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .abSurfaceCard(cornerRadius: ABRadius.control)
+                    }
                 }
             }
-            .padding(.top, 2)
+            .scrollContentBackground(.hidden)
+            .frame(maxHeight: .infinity)
+
+            if !appearance.layout.footer.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(utilityActions) { action in
+                        Image(systemName: action.symbol)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .abSurfaceCard(cornerRadius: 6)
+                    }
+                    Spacer()
+                    ForEach(destructiveActions) { action in
+                        Group {
+                            if appearance.layout.footerIconsOnly {
+                                Image(systemName: action.symbol)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            } else {
+                                Text(action.title)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .foregroundStyle(action == .quit ? .red : .orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .abSurfaceCard(cornerRadius: 6)
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(ABSpace.s)
-        .frame(width: 372)
+        .frame(width: 372, height: 430)
         .background(
             RoundedRectangle(cornerRadius: ABRadius.window, style: .continuous)
                 .fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
         )
+        .clipShape(RoundedRectangle(cornerRadius: ABRadius.window, style: .continuous))
         .rimHighlight(ABRadius.window, topOpacity: 0.24)
     }
 
@@ -1608,5 +1600,53 @@ private struct AppearanceAndLayoutTabView: View {
         guard next.indices.contains(index), next.indices.contains(target) else { return }
         next.swapAt(index, target)
         appearance.layout.footer = next
+    }
+}
+
+private struct ABPillSegmentControl<Option: Identifiable & Hashable>: View {
+    let options: [Option]
+    @Binding var selection: Option
+    let accent: Color
+    let transparency: Double
+    let title: (Option) -> String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(options) { option in
+                let isSelected = selection == option
+                Button {
+                    selection = option
+                } label: {
+                    Text(title(option))
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(
+                            Group {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(accent.opacity(0.24))
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(accent.opacity(0.55), lineWidth: 0.75)
+                                        )
+                                }
+                            }
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .fixedSize()
+            }
+        }
+        .padding(3)
+        .background(
+            Capsule()
+                .fill(Color.white.opacity(ABSurface.base(transparency)))
+        )
+        .rimHighlight(ABRadius.pill)
     }
 }
