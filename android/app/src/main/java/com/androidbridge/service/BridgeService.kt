@@ -780,7 +780,8 @@ class BridgeService : Service() {
         when (type) {
             "rtc_offer", "rtc_answer", "rtc_candidate" -> webRtc.handleSignaling(json)
 
-            Packet.SMS, Packet.SEND_SMS, Packet.SYNC_SMS -> {
+            Packet.SMS, Packet.SEND_SMS, Packet.SYNC_SMS,
+            Packet.SYNC_SMS_THREAD, Packet.SMS_MARK_READ -> {
                 if (feature(Feature.SMS)) {
                     sms.handlePacket(json)
                     val target = Packet.string(json, "to").ifEmpty { Packet.string(json, "from") }
