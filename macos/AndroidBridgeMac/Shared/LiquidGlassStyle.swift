@@ -184,6 +184,201 @@ extension View {
     func abLiquidGlassWindow() -> some View {
         modifier(LiquidGlassWindowBackdropModifier())
     }
+
+    func abSurfaceCard(
+        cornerRadius: CGFloat = ABDesignTokens.Radius.card,
+        tint: Color? = nil,
+        borderTint: Color? = nil
+    ) -> some View {
+        modifier(ABSurfaceCardModifier(cornerRadius: cornerRadius, tint: tint, borderTint: borderTint))
+    }
+
+    func abHoverLift(scale: CGFloat = 1.02) -> some View {
+        modifier(ABHoverLiftModifier(hoverScale: scale))
+    }
+}
+
+/// Shared design tokens aligning macOS and Android across brand, semantic status, spacing, and radii.
+enum ABDesignTokens {
+    enum Colors {
+        static let brandTeal = Color(red: 0.0, green: 0.537, blue: 0.482)       // #00897B
+        static let brandTealDeep = Color(red: 0.0, green: 0.412, blue: 0.361)   // #00695C
+        static let cobalt = Color(red: 0.082, green: 0.396, blue: 0.753)        // #1565C0
+        static let emerald = Color(red: 0.145, green: 0.635, blue: 0.310)       // #25A24F
+        static let amber = Color(red: 0.902, green: 0.518, blue: 0.0)           // #E68400
+        static let coral = Color(red: 0.820, green: 0.180, blue: 0.180)         // #D12E2E
+        static let indigo = Color(red: 0.220, green: 0.286, blue: 0.671)        // #3849AB
+        static let plum = Color(red: 0.455, green: 0.176, blue: 0.643)          // #742DA4
+        static let cyanTeal = Color(red: 0.0, green: 0.486, blue: 0.545)        // #007C8B
+    }
+
+    enum Spacing {
+        static let xs: CGFloat = 4
+        static let sm: CGFloat = 8
+        static let md: CGFloat = 12
+        static let lg: CGFloat = 16
+        static let xl: CGFloat = 24
+    }
+
+    enum Radius {
+        static let sm: CGFloat = 8
+        static let md: CGFloat = 10
+        static let card: CGFloat = 14
+        static let bubble: CGFloat = 16
+    }
+}
+
+struct ABSurfaceCardModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let tint: Color?
+    let borderTint: Color?
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let highContrast = reduceTransparency || contrast == .increased
+        let baseColor: Color = highContrast
+            ? Color(nsColor: .controlBackgroundColor)
+            : Color(nsColor: .controlBackgroundColor).opacity(0.66)
+
+        content
+            .background(
+                ZStack {
+                    shape.fill(baseColor)
+                    if let tint {
+                        shape.fill(tint.opacity(highContrast ? 0.22 : 0.14))
+                    }
+                }
+            )
+            .overlay(
+                shape.strokeBorder(
+                    borderTint ?? (highContrast ? Color.primary.opacity(0.28) : Color.primary.opacity(0.11)),
+                    lineWidth: highContrast ? 1.0 : 0.75
+                )
+            )
+    }
+}
+
+@MainActor
+private final class ABHoverTracker: ObservableObject {
+    @Published var isHovered = false
+}
+
+struct ABHoverLiftModifier: ViewModifier {
+    let hoverScale: CGFloat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hover = ABHoverTracker()
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(!reduceMotion && hover.isHovered ? hoverScale : 1.0)
+            .brightness(hover.isHovered ? 0.04 : 0.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hover.isHovered)
+            .onHover { hovering in
+                hover.isHovered = hovering
+            }
+    }
+}
+
+/// Consistent circular monogram or contact photo badge for Messages, Calls, and headers.
+struct ABAvatarView: View {
+    let name: String
+    let photo: NSImage?
+    var size: CGFloat = 34
+
+    private static let palette: [Color] = [
+        ABDesignTokens.Colors.brandTeal,
+        ABDesignTokens.Colors.cobalt,
+        ABDesignTokens.Colors.plum,
+        ABDesignTokens.Colors.cyanTeal,
+        ABDesignTokens.Colors.indigo,
+        ABDesignTokens.Colors.amber,
+    ]
+
+    private var initials: String {
+        let parts = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+        if let first = parts.first {
+            if parts.count > 1, let last = parts.last,
+               let f = first.first, let l = last.first {
+                return "\(f)\(l)".uppercased()
+            }
+            if let f = first.first, f.isLetter {
+                return String(f).uppercased()
+            }
+        }
+        return "#"
+    }
+
+    private var fillColor: Color {
+        var hash = 0
+        for scalar in name.unicodeScalars {
+            hash = (hash &* 31) &+ Int(scalar.value)
+        }
+        let idx = abs(hash) % Self.palette.count
+        return Self.palette[idx]
+    }
+
+    var body: some View {
+        if let photo {
+            Image(nsImage: photo)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+        } else {
+            ZStack {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [fillColor.opacity(0.95), fillColor.opacity(0.75)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                if initials == "#" {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: size * 0.44, weight: .semibold))
+                        .foregroundStyle(.white)
+                } else {
+                    Text(initials)
+                        .font(.system(size: size * 0.40, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(width: size, height: size)
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
+        }
+    }
+}
+
+/// Semantic connection/feature status pill with crisp status dot.
+struct ABStatusPill: View {
+    let label: String
+    let isActive: Bool
+    var activeColor: Color = ABDesignTokens.Colors.brandTeal
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(isActive ? Color(red: 0.42, green: 0.96, blue: 0.65) : Color.white.opacity(0.65))
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
+        .background(
+            Capsule().fill(isActive ? activeColor : Color.secondary.opacity(0.55))
+        )
+    }
 }
 
 @MainActor

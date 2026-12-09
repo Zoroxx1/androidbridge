@@ -29,6 +29,21 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .about: return "info.circle"
         }
     }
+
+    var badgeColor: Color {
+        switch self {
+        case .general: return .gray
+        case .features: return ABDesignTokens.Colors.brandTeal
+        case .mirrorDex: return ABDesignTokens.Colors.indigo
+        case .dragDrop: return ABDesignTokens.Colors.cobalt
+        case .clipboard: return ABDesignTokens.Colors.cyanTeal
+        case .notifications: return ABDesignTokens.Colors.plum
+        case .security: return ABDesignTokens.Colors.emerald
+        case .shortcuts: return Color(red: 0.35, green: 0.35, blue: 0.40)
+        case .advanced: return ABDesignTokens.Colors.amber
+        case .about: return ABDesignTokens.Colors.brandTeal
+        }
+    }
 }
 
 @MainActor
@@ -90,8 +105,20 @@ struct BridgeSettingsView: View {
     var body: some View {
         NavigationSplitView {
             List(SettingsTab.allCases, selection: $nav.selectedTab) { tab in
-                Label(tab.rawValue, systemImage: tab.symbol)
-                    .tag(tab)
+                HStack(spacing: 9) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(tab.badgeColor)
+                            .frame(width: 22, height: 22)
+                        Image(systemName: tab.symbol)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    Text(tab.rawValue)
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .padding(.vertical, 2)
+                .tag(tab)
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 185, ideal: 200, max: 230)
@@ -663,30 +690,54 @@ struct BridgeSettingsView: View {
     // MARK: 10. About
     private var aboutTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("AndroidBridge for macOS")
-                        .font(.headline)
-                    Text("Local-first encrypted Android ↔ Mac bridge for Mirror/DeX, Phone Files, drag-and-drop, clipboard, calls, SMS, notifications, and live battery telemetry.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Divider()
-                    HStack {
-                        Text("Protocol:")
-                            .foregroundStyle(.secondary)
-                        Text("v2 (TLS 1.3 + HMAC-SHA256 localabstract)")
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [ABDesignTokens.Colors.brandTeal, ABDesignTokens.Colors.brandTealDeep],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 48, height: 48)
+                        Image(systemName: "iphone.and.arrow.forward")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.white)
                     }
-                    .font(.caption)
-                    HStack {
-                        Text("Architecture:")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AndroidBridge for macOS")
+                            .font(.headline)
+                        Text("Local-first companion suite for Galaxy & Android devices")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("Swift 6 Strict Concurrency · Zero Cloud")
                     }
-                    .font(.caption)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Encrypted peer-to-peer bridge for Screen Mirror & DeX, Phone Files, drag-and-drop, universal clipboard, calls, SMS threads, notifications, and live battery telemetry.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Divider()
+                HStack {
+                    Text("Protocol")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("v2 (TLS 1.3 + HMAC-SHA256 localabstract)")
+                        .font(.system(.caption, design: .monospaced))
+                }
+                .font(.caption)
+                HStack {
+                    Text("Architecture")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("Swift 6 Strict Concurrency · Zero Cloud")
+                        .font(.system(.caption, design: .monospaced))
+                }
+                .font(.caption)
             }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .abSurfaceCard(cornerRadius: 14)
         }
     }
 }

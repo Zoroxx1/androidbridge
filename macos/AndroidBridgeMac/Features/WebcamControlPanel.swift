@@ -47,8 +47,18 @@ final class WebcamControlPanel: NSObject {
     private let liveBadge = NSTextField(labelWithString: " ● LIVE ")
     private let cameraSegment = NSSegmentedControl()
     private let qualitySegment = NSSegmentedControl(labels: ["⚡ Fast", "HD", "FHD"], trackingMode: .selectOne, target: nil, action: nil)
-    private let torchButton = NSButton(title: "🔦 Torch", target: nil, action: nil)
-    private let micButton = NSButton(title: "🎤 Mic", target: nil, action: nil)
+    private let torchButton: NSButton = {
+        let b = NSButton(title: "Torch", target: nil, action: nil)
+        b.image = NSImage(systemSymbolName: "flashlight.off.fill", accessibilityDescription: "Torch")
+        b.imagePosition = .imageLeading
+        return b
+    }()
+    private let micButton: NSButton = {
+        let b = NSButton(title: "Mic", target: nil, action: nil)
+        b.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Mic")
+        b.imagePosition = .imageLeading
+        return b
+    }()
     private let zoomSlider = NSSlider(value: 1.0, minValue: 1.0, maxValue: 5.0, target: nil, action: nil)
     private let zoomValueLabel = NSTextField(labelWithString: "1.0x")
     private let obsStatusLabel = NSTextField(labelWithString: "")

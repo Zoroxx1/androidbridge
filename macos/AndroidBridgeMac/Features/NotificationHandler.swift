@@ -860,11 +860,8 @@ private struct NotificationsCenterView: View {
             }
         }
         .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.76), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-        )
+        .abSurfaceCard(cornerRadius: 14)
+        .abHoverLift(scale: 1.006)
     }
 
     private var mutedAppsPopover: some View {

@@ -609,15 +609,18 @@ struct SmsView: View {
                 .padding([.horizontal, .top], 8)
 
             List(filteredConversations, id: \.threadId, selection: $store.selectedThreadID) { conversation in
-                HStack(alignment: .top, spacing: 8) {
+                let rowName = ContactsStore.shared.contactName(for: conversation.id) ?? conversation.displayName
+                let rowPhoto = ContactsStore.shared.contactPhoto(for: conversation.id)
+                HStack(alignment: .center, spacing: 9) {
                     Circle()
                         .fill(conversation.isRead ? Color.clear : Color.red)
                         .frame(width: 7, height: 7)
-                        .padding(.top, 5)
+
+                    ABAvatarView(name: rowName, photo: rowPhoto, size: 30)
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
-                            Text(conversation.displayName)
+                            Text(rowName)
                                 .font(.system(size: 13, weight: conversation.isRead ? .medium : .bold))
                                 .lineLimit(1)
                             Spacer()
@@ -630,7 +633,7 @@ struct SmsView: View {
                                     .background(Capsule().fill(Color.red))
                             }
                         }
-                        if conversation.displayName != conversation.id && !conversation.id.hasPrefix("thread-") {
+                        if rowName != conversation.id && !conversation.id.hasPrefix("thread-") {
                             Text(conversation.id)
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(.tertiary)
@@ -642,6 +645,7 @@ struct SmsView: View {
                             .lineLimit(1)
                     }
                 }
+                .padding(.vertical, 2)
                 .tag(conversation.threadId)
             }
             .listStyle(.inset)
@@ -652,10 +656,12 @@ struct SmsView: View {
         VStack(spacing: 0) {
             if let conversation = selected {
                 let headerTitle = ContactsStore.shared.contactName(for: conversation.id) ?? conversation.displayName
+                let headerPhoto = ContactsStore.shared.contactPhoto(for: conversation.id)
                 HStack(spacing: 10) {
+                    ABAvatarView(name: headerTitle, photo: headerPhoto, size: 30)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(headerTitle)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                         if headerTitle != conversation.id && !conversation.id.hasPrefix("thread-") {
                             Text(conversation.id)
                                 .font(.system(size: 10, design: .monospaced))
@@ -701,6 +707,23 @@ struct SmsView: View {
                 Divider()
             }
 
+            if selected == nil {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "bubble.left.and.bubble.right.fill")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundStyle(ABDesignTokens.Colors.cobalt.opacity(0.65))
+                    Text("Select a Conversation")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("Choose a thread on the left or enter a contact above to start messaging.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 280)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
             GeometryReader { geo in
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -753,6 +776,7 @@ struct SmsView: View {
                         }
                     }
                 }
+            }
             }
 
             Divider()

@@ -62,10 +62,21 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
     // UI controls
     private let sidebarTable = NSTableView()
     private let breadcrumbStack = NSStackView()
-    private let viewToggle = NSSegmentedControl(labels: ["⊞", "☰"], trackingMode: .selectOne, target: nil, action: nil)
+    private let viewToggle: NSSegmentedControl = {
+        let images = [
+            NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "Grid View") ?? NSImage(),
+            NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "List View") ?? NSImage(),
+        ]
+        return NSSegmentedControl(images: images, trackingMode: .selectOne, target: nil, action: nil)
+    }()
     private let sortPopup = NSPopUpButton()
     private let searchField = NSSearchField()
-    private let refreshBtn = NSButton(title: "↻", target: nil, action: nil)
+    private let refreshBtn: NSButton = {
+        let b = NSButton(title: "", target: nil, action: nil)
+        b.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh")
+        b.imagePosition = .imageOnly
+        return b
+    }()
 
     private let gridScroll = NSScrollView()
     private let collectionView = PhoneGridCollectionView()

@@ -529,14 +529,22 @@ struct QRPairingSheetView: View {
                 .multilineTextAlignment(.center)
 
             if let qrImg {
-                Image(nsImage: qrImg)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 196, height: 196)
-                    .padding(12)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                VStack(spacing: 8) {
+                    Image(nsImage: qrImg)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 192, height: 192)
+                        .padding(12)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(ABDesignTokens.Colors.brandTeal.opacity(0.35), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+                }
+                .padding(8)
+                .abSurfaceCard(cornerRadius: 18, tint: ABDesignTokens.Colors.brandTeal)
             }
 
             GroupBox("Mac Network Addresses") {
@@ -581,14 +589,22 @@ struct QRPairingSheetView: View {
                 .multilineTextAlignment(.center)
 
             if let qrImg = adbPair.qrImage {
-                Image(nsImage: qrImg)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 196, height: 196)
-                    .padding(12)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                VStack(spacing: 8) {
+                    Image(nsImage: qrImg)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 192, height: 192)
+                        .padding(12)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(ABDesignTokens.Colors.cobalt.opacity(0.35), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+                }
+                .padding(8)
+                .abSurfaceCard(cornerRadius: 18, tint: ABDesignTokens.Colors.cobalt)
             }
 
             HStack(spacing: 8) {

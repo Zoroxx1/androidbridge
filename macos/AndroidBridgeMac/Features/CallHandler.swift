@@ -793,7 +793,9 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
         keypadDisplay.isBordered = true
         keypadDisplay.translatesAutoresizingMaskIntoConstraints = false
 
-        let deleteBtn = NSButton(title: "⌫", target: self, action: #selector(keypadDelete))
+        let deleteBtn = NSButton(title: "", target: self, action: #selector(keypadDelete))
+        deleteBtn.image = NSImage(systemSymbolName: "delete.backward", accessibilityDescription: "Delete")
+        deleteBtn.imagePosition = .imageOnly
         deleteBtn.bezelStyle = .rounded
         deleteBtn.translatesAutoresizingMaskIntoConstraints = false
 
@@ -830,11 +832,13 @@ final class DialerPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
             grid.addArrangedSubview(rowStack)
         }
 
-        let callBtn = NSButton(title: "✆ Call", target: self, action: #selector(keypadCallTapped))
+        let callBtn = NSButton(title: "Call", target: self, action: #selector(keypadCallTapped))
+        callBtn.image = NSImage(systemSymbolName: "phone.fill", accessibilityDescription: "Call")
+        callBtn.imagePosition = .imageLeading
         callBtn.bezelStyle = .rounded
         callBtn.contentTintColor = .white
         callBtn.wantsLayer = true
-        callBtn.layer?.backgroundColor = NSColor(srgbRed: 0.18, green: 0.49, blue: 0.20, alpha: 1).cgColor
+        callBtn.layer?.backgroundColor = NSColor(srgbRed: 0.145, green: 0.565, blue: 0.255, alpha: 1).cgColor
         callBtn.layer?.cornerRadius = 10
         callBtn.font = .systemFont(ofSize: 15, weight: .bold)
         callBtn.translatesAutoresizingMaskIntoConstraints = false

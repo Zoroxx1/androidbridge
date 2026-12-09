@@ -52,7 +52,7 @@ struct MenuBarView: View {
             liveStatsLine
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 332)
         .abLiquidGlassWindow()
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -196,12 +196,28 @@ struct MenuBarView: View {
 
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center) {
-                Text(connection.isPaired ? connection.phoneName : "AndroidBridge")
-                    .font(.system(size: 18, weight: .semibold))
-                    .lineLimit(1)
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 7) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(ABDesignTokens.Colors.brandTeal.opacity(0.16))
+                            .frame(width: 28, height: 28)
+                        Image(systemName: connection.isPaired ? "smartphone" : "link.badge.plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(ABDesignTokens.Colors.brandTeal)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(connection.isPaired ? connection.phoneName : "AndroidBridge")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .lineLimit(1)
+                        Text(connectionDetailLine)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 if let pctText = battery.compactText {
                     HStack(spacing: 3) {
@@ -212,26 +228,20 @@ struct MenuBarView: View {
                     }
                     .foregroundStyle(battery.isLow ? .red : (battery.isCharging ? .green : .secondary))
                     .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 3.5)
                     .abLiquidGlass(cornerRadius: 10, isCapsule: true)
                 }
 
-                Text(isConnected ? "● Connected" : "● Searching...")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule()
-                            .fill(isConnected ? Color(red: 0.0, green: 0.54, blue: 0.48) : Color.gray)
-                    )
+                ABStatusPill(
+                    label: isConnected ? "Connected" : "Searching",
+                    isActive: isConnected,
+                    activeColor: ABDesignTokens.Colors.brandTeal
+                )
             }
-
-            Text(connectionDetailLine)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .abSurfaceCard(cornerRadius: 12)
     }
 
     private var connectionDetailLine: String {
@@ -443,18 +453,19 @@ struct MenuBarView: View {
         Button(action: action) {
             Label {
                 Text(title)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .lineLimit(1)
             } icon: {
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
             }
             .labelStyle(VerticalIconLabelStyle())
             .foregroundStyle(.white)
-            .frame(minWidth: 80, maxWidth: .infinity)
-            .frame(height: 44)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .abLiquidGlass(cornerRadius: 10, tint: color.opacity(0.75), interactive: true)
+            .frame(minWidth: 90, maxWidth: .infinity)
+            .frame(height: 50)
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .abLiquidGlass(cornerRadius: 11, tint: color.opacity(0.78), interactive: true)
+            .abHoverLift(scale: 1.02)
         }
         .buttonStyle(.plain)
     }
@@ -521,56 +532,57 @@ struct MenuBarView: View {
 
     private var handoffBar: some View {
         let domain = URL(string: handoff.lastURL)?.host ?? handoff.lastTitle
-        return HStack(spacing: 6) {
-            Text("📲 From Phone")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Color(red: 0.0, green: 0.537, blue: 0.482))
-            Text(domain.isEmpty ? handoff.lastURL : domain)
-                .font(.system(size: 11))
-                .lineLimit(1)
-                .truncationMode(.tail)
+        return HStack(spacing: 8) {
+            Image(systemName: "iphone.and.arrow.forward")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ABDesignTokens.Colors.brandTeal)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("From Phone")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(domain.isEmpty ? handoff.lastURL : domain)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
             Spacer()
             Button("Open") {
                 if let url = URL(string: handoff.lastURL) {
                     NSWorkspace.shared.open(url)
                 }
             }
-            .controlSize(.mini)
+            .controlSize(.small)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .abSurfaceCard(cornerRadius: 10)
     }
 
     // ------------------------------------------------------------ BOTTOM ROW & LIVE STATS
 
     private var bottomRow: some View {
-        LiquidGlassContainer(spacing: 5) {
-            HStack(spacing: 5) {
-                footerPillButton("Settings", tint: nil) {
+        LiquidGlassContainer(spacing: 6) {
+            HStack(spacing: 6) {
+                footerPillButton("Settings", symbol: "gearshape", tint: nil) {
                     menuBar.closePopover()
                     SettingsWindowController.shared.show()
                 }
 
-                footerPillButton("Pair QR", tint: nil) {
+                footerPillButton("Pair QR", symbol: "qrcode", tint: nil) {
                     menuBar.closePopover()
                     QRPairingWindowController.shared.show()
                 }
 
-                footerPillButton("Reconnect", tint: Color(red: 0.0, green: 0.54, blue: 0.48)) {
+                footerPillButton("Reconnect", symbol: "arrow.clockwise", tint: ABDesignTokens.Colors.brandTeal) {
                     connection.reconnect()
                 }
 
-                footerPillButton("Unpair", tint: .orange, textColor: .orange) {
+                footerPillButton("Unpair", symbol: nil, tint: .orange, textColor: .orange) {
                     connection.unpair()
                     ui.pairingCode = ""
                 }
 
-                footerPillButton("Quit", tint: .red, textColor: .red) {
+                footerPillButton("Quit", symbol: nil, tint: .red, textColor: .red) {
                     NSApplication.shared.terminate(nil)
                 }
             }
@@ -580,20 +592,28 @@ struct MenuBarView: View {
 
     private func footerPillButton(
         _ title: String,
+        symbol: String?,
         tint: Color?,
         textColor: Color = .primary,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 10, weight: .semibold))
-                .lineLimit(1)
-                .foregroundStyle(textColor)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity)
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .abLiquidGlass(cornerRadius: 7, tint: tint?.opacity(0.22), interactive: true)
+            HStack(spacing: 3) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(textColor)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity)
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .abLiquidGlass(cornerRadius: 8, tint: tint?.opacity(0.22), interactive: true)
+            .abHoverLift(scale: 1.02)
         }
         .buttonStyle(.plain)
     }
@@ -601,8 +621,9 @@ struct MenuBarView: View {
     private var liveStatsLine: some View {
         let upKB = String(format: "%.1f", Double(connection.uploadBytesPerSec) / 1024.0)
         let downKB = String(format: "%.1f", Double(connection.downloadBytesPerSec) / 1024.0)
-        return Text("↑ \(upKB) KB/s  ↓ \(downKB) KB/s")
+        return Text("↑ \(upKB) KB/s  ·  ↓ \(downKB) KB/s")
             .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .monospacedDigit()
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .center)
     }
