@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-
-
 @MainActor
 private final class MenuBarUIState: ObservableObject {
     @Published var pairingCode = ""
@@ -27,7 +25,7 @@ struct MenuBarView: View {
                 callBar
             }
 
-            headerSection
+            heroDeviceCard
 
             if mirror.isCasting {
                 activeCastBanner
@@ -37,7 +35,11 @@ struct MenuBarView: View {
                 pairingField
             }
 
-            quickActionsGrid
+            primaryDisplayHeroRow
+
+            continuityModulesRow
+
+            workspaceDockRow
 
             wirelessAdbBar
 
@@ -46,16 +48,17 @@ struct MenuBarView: View {
             }
 
             Divider()
+                .opacity(0.45)
 
             bottomRow
 
             liveStatsLine
         }
-        .padding(14)
-        .frame(width: 332)
+        .padding(16)
+        .frame(width: 372)
         .abLiquidGlassWindow()
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
                     callState.isRinging ? Color.green.opacity(ui.borderOpacity) : Color.clear,
                     lineWidth: callState.isRinging ? 3 : 0
@@ -88,19 +91,11 @@ struct MenuBarView: View {
     private var callBar: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                if let photo = callState.callerPhoto {
-                    Image(nsImage: photo)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 48, height: 48)
-                        .clipShape(Circle())
-                } else {
-                    Image(systemName: "person.crop.circle.fill")
-                        .resizable()
-                        .scaledToFit()
-                        .foregroundStyle(.green)
-                        .frame(width: 48, height: 48)
-                }
+                ABAvatarView(
+                    name: callState.callerName.isEmpty ? callState.callerNumber : callState.callerName,
+                    photo: callState.callerPhoto,
+                    size: 42
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(callState.callerName.isEmpty ? "Call" : callState.callerName)
@@ -123,63 +118,59 @@ struct MenuBarView: View {
                     Button {
                         CallHandler.perform(action: "accept")
                     } label: {
-                        Text("✆ Answer")
-                            .font(.system(size: 13, weight: .bold))
+                        Label("Answer", systemImage: "phone.fill")
+                            .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                            .background(Color(red: 0.18, green: 0.49, blue: 0.20))
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(ABDesignTokens.Colors.emerald)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
                     Button {
                         CallHandler.perform(action: "decline")
                     } label: {
-                        Text("✕ Decline")
-                            .font(.system(size: 13, weight: .bold))
+                        Label("Decline", systemImage: "phone.down.fill")
+                            .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                            .background(Color(red: 0.78, green: 0.16, blue: 0.16))
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(ABDesignTokens.Colors.coral)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 } else {
                     Button {
                         CallHandler.toggleMute()
                     } label: {
-                        Text(callState.isMuted ? "Unmute" : "Mute")
+                        Label(callState.isMuted ? "Unmute" : "Mute", systemImage: callState.isMuted ? "mic.slash.fill" : "mic.fill")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .background(callState.isMuted ? Color.orange : Color.gray.opacity(0.6))
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
                     Button {
                         CallHandler.hangUp()
                     } label: {
-                        Text("✕ End Call")
-                            .font(.system(size: 13, weight: .bold))
+                        Label("End Call", systemImage: "phone.down.fill")
+                            .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                            .background(Color(red: 0.78, green: 0.16, blue: 0.16))
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(ABDesignTokens.Colors.coral)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
             }
         }
-        .padding(10)
-        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.green.opacity(0.28), lineWidth: 0.75)
-        )
+        .padding(11)
+        .abSurfaceCard(cornerRadius: 14, tint: .green, borderTint: Color.green.opacity(0.35))
     }
 
     private var callStatusSubtitle: String {
@@ -192,56 +183,86 @@ struct MenuBarView: View {
         }
     }
 
-    // ------------------------------------------------------------ TOP SECTION
+    // ------------------------------------------------------------ HERO DEVICE CARD
 
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 8) {
+    private var heroDeviceCard: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                (isConnected ? ABDesignTokens.Colors.brandTeal : Color.gray).opacity(0.35),
+                                (isConnected ? ABDesignTokens.Colors.brandTeal : Color.gray).opacity(0.08),
+                            ],
+                            center: .center,
+                            startRadius: 2,
+                            endRadius: 24
+                        )
+                    )
+                    .frame(width: 42, height: 42)
+                Image(systemName: connection.isPaired ? "iphone.gen3" : "link.badge.plus")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(isConnected ? ABDesignTokens.Colors.brandTeal : .secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(ABDesignTokens.Colors.brandTeal.opacity(0.16))
-                            .frame(width: 28, height: 28)
-                        Image(systemName: connection.isPaired ? "smartphone" : "link.badge.plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ABDesignTokens.Colors.brandTeal)
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(connection.isPaired ? connection.phoneName : "AndroidBridge")
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .lineLimit(1)
-                        Text(connectionDetailLine)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    Text(connection.isPaired ? connection.phoneName : "AndroidBridge")
+                        .font(.system(size: 15.5, weight: .bold))
+                        .lineLimit(1)
+
+                    ABStatusPill(
+                        label: isConnected ? "Connected" : "Searching",
+                        isActive: isConnected,
+                        activeColor: ABDesignTokens.Colors.brandTeal
+                    )
                 }
 
-                Spacer(minLength: 4)
+                Text(connectionDetailLine)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
 
-                if let pctText = battery.compactText {
-                    HStack(spacing: 3) {
-                        Image(systemName: battery.sfSymbolName)
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(pctText)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    }
-                    .foregroundStyle(battery.isLow ? .red : (battery.isCharging ? .green : .secondary))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .abLiquidGlass(cornerRadius: 10, isCapsule: true)
-                }
+            Spacer(minLength: 4)
 
-                ABStatusPill(
-                    label: isConnected ? "Connected" : "Searching",
-                    isActive: isConnected,
-                    activeColor: ABDesignTokens.Colors.brandTeal
-                )
+            if let level = battery.level {
+                batteryRingGauge(level: level, isCharging: battery.isCharging, isLow: battery.isLow)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .abSurfaceCard(cornerRadius: 12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+        .abSurfaceCard(
+            cornerRadius: 16,
+            tint: isConnected ? ABDesignTokens.Colors.brandTeal.opacity(0.45) : nil
+        )
+    }
+
+    private func batteryRingGauge(level: Int, isCharging: Bool, isLow: Bool) -> some View {
+        let fraction = max(0.0, min(1.0, Double(level) / 100.0))
+        let ringColor: Color = isLow ? .red : (isCharging ? ABDesignTokens.Colors.emerald : ABDesignTokens.Colors.brandTeal)
+
+        return ZStack {
+            Circle()
+                .stroke(Color.primary.opacity(0.10), lineWidth: 3)
+            Circle()
+                .trim(from: 0, to: fraction)
+                .stroke(ringColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            VStack(spacing: 0) {
+                if isCharging {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(ringColor)
+                }
+                Text("\(level)%")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+            }
+        }
+        .frame(width: 36, height: 36)
+        .help("Phone Battery: \(battery.statusDescription)")
     }
 
     private var connectionDetailLine: String {
@@ -250,27 +271,32 @@ struct MenuBarView: View {
             let timeStr = mins < 1 ? "just now" : "\(mins)m ago"
             return "\(connection.lastActivityText) · \(timeStr)"
         }
-        return isConnected ? "Connected on local network" : "Looking for paired device..."
+        return isConnected ? "Encrypted Wi-Fi bridge ready" : "Looking for paired device on Wi-Fi…"
     }
 
     // ------------------------------------------------------------ ACTIVE CAST BANNER
 
     private var activeCastBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: mirror.activeDexMode ? "desktopcomputer" : "iphone")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.0, green: 0.537, blue: 0.482))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                ZStack {
+                    Circle()
+                        .fill(ABDesignTokens.Colors.brandTeal.opacity(0.22))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: mirror.activeDexMode ? "desktopcomputer" : "iphone.gen3")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ABDesignTokens.Colors.brandTeal)
+                }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(mirror.activeDexMode ? "Samsung DeX Active" : "Screen Mirror Active")
-                        .font(.system(size: 12, weight: .semibold))
+                    Text(mirror.activeDexMode ? "Samsung DeX Streaming" : "Screen Mirror Streaming")
+                        .font(.system(size: 12.5, weight: .semibold))
                     if !mirror.activeTransportLabel.isEmpty {
                         CastTierChipView(rawLabel: mirror.activeTransportLabel)
                             .fixedSize()
                     }
                 }
                 Spacer()
-                Button(mirror.activeDexMode ? "Stop DeX" : "Stop Mirror") {
+                Button(mirror.activeDexMode ? "Stop DeX" : "Stop") {
                     mirror.stopCast()
                 }
                 .controlSize(.small)
@@ -278,7 +304,7 @@ struct MenuBarView: View {
                 .tint(.red)
             }
             if mirror.dualRadioWarning {
-                Label("Phone Wi-Fi + Hotspot both on — resilient 150 ms buffer active", systemImage: "exclamationmark.triangle.fill")
+                Label("Phone Wi-Fi + Hotspot both on — resilient buffer active", systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(.orange)
             }
@@ -288,7 +314,7 @@ struct MenuBarView: View {
                     mirror.triggerSendFromPhone()
                 } label: {
                     Label("Send from Phone", systemImage: "square.and.arrow.up")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                 }
                 .controlSize(.mini)
                 .buttonStyle(.bordered)
@@ -299,26 +325,22 @@ struct MenuBarView: View {
                     mirror.toggleControlBar()
                 } label: {
                     Label(mirror.isControlBarVisible ? "Hide Bar" : "Show Bar", systemImage: "menubar.dock.rectangle")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
                 }
                 .controlSize(.mini)
                 .buttonStyle(.bordered)
             }
         }
-        .padding(8)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-        )
+        .padding(11)
+        .abSurfaceCard(cornerRadius: 14, tint: ABDesignTokens.Colors.brandTeal)
     }
 
     // ------------------------------------------------------------ PAIRING
 
     private var pairingField: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Enter the 6-digit code from your phone")
-                .font(.system(size: 11))
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Pair Phone (6-digit code)")
+                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.secondary)
 
             HStack {
@@ -329,17 +351,22 @@ struct MenuBarView: View {
 
                 Button("Pair", action: pair)
                     .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(ABDesignTokens.Colors.brandTeal)
                     .disabled(ui.pairingCode.filter(\.isNumber).count != 6)
             }
 
-            Button {
-                menuBar.closePopover()
-                QRPairingWindowController.shared.show()
-            } label: {
-                Label("Pair via QR Code…", systemImage: "qrcode")
-                    .font(.system(size: 11, weight: .semibold))
+            HStack {
+                Button {
+                    menuBar.closePopover()
+                    QRPairingWindowController.shared.show()
+                } label: {
+                    Label("Pair via QR Code…", systemImage: "qrcode")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .controlSize(.small)
+                Spacer()
             }
-            .controlSize(.small)
 
             if let err = connection.lastError, !err.isEmpty {
                 Text(err)
@@ -347,124 +374,218 @@ struct MenuBarView: View {
                     .foregroundStyle(.red)
             }
         }
+        .padding(11)
+        .abSurfaceCard(cornerRadius: 14, tint: ABDesignTokens.Colors.cobalt)
     }
 
-    // ------------------------------------------------------------ ACTION BUTTONS (80x44)
+    // ------------------------------------------------------------ 2-UP FEATURED DISPLAY HERO CARDS
 
-    private var quickActionsGrid: some View {
-        LiquidGlassContainer(spacing: 8) {
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    actionButton(
-                        title: "Mirror",
-                        symbol: "iphone",
-                        color: Color(red: 0.0, green: 0.537, blue: 0.482) // #00897B
-                    ) {
-                        menuBar.closePopover()
-                        ScreenMirrorWindow.shared.requestStartAndShow()
-                    }
-
-                    actionButton(
-                        title: "Messages",
-                        symbol: "message.fill",
-                        color: Color(red: 0.082, green: 0.396, blue: 0.753) // #1565C0
-                    ) {
-                        menuBar.openMessages()
-                    }
-
-                    actionButton(
-                        title: "Send File",
-                        symbol: "folder.fill",
-                        color: Color(red: 0.902, green: 0.318, blue: 0.0) // #E65100
-                    ) {
-                        menuBar.closePopover()
-                        FileTransfer.shared.pickAndSend()
-                    }
+    private var primaryDisplayHeroRow: some View {
+        LiquidGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                featuredDisplayTile(
+                    title: "Screen Mirror",
+                    subtitle: "Live Display",
+                    symbol: "iphone.gen3",
+                    accent: ABDesignTokens.Colors.brandTeal
+                ) {
+                    menuBar.closePopover()
+                    ScreenMirrorWindow.shared.requestStartAndShow()
                 }
 
-                HStack(spacing: 8) {
-                    actionButton(
-                        title: notifStore.entries.isEmpty ? "Notifications" : "Alerts (\(notifStore.entries.count))",
-                        symbol: notifStore.entries.isEmpty ? "bell.fill" : "bell.badge.fill",
-                        color: Color(red: 0.416, green: 0.106, blue: 0.604) // #6A1B9A
-                    ) {
-                        menuBar.closePopover()
-                        NotificationsPanel.shared.show()
-                    }
-
-                    actionButton(
-                        title: "Calls",
-                        symbol: "phone.fill",
-                        color: Color(red: 0.180, green: 0.490, blue: 0.196) // #2E7D32
-                    ) {
-                        menuBar.closePopover()
-                        DialerPanel.shared.show()
-                    }
-
-                    actionButton(
-                        title: "Webcam",
-                        symbol: "camera.fill",
-                        color: Color(red: 0.157, green: 0.208, blue: 0.576) // #283593
-                    ) {
-                        menuBar.closePopover()
-                        WebcamControlPanel.shared.show()
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    actionButton(
-                        title: "DeX Cast",
-                        symbol: "desktopcomputer",
-                        color: Color(red: 0.16, green: 0.28, blue: 0.44)
-                    ) {
-                        menuBar.closePopover()
-                        ScreenMirrorWindow.shared.requestStartAndShow(dexMode: true)
-                    }
-
-                    actionButton(
-                        title: "Phone Files",
-                        symbol: "folder.badge.person.crop",
-                        color: Color(red: 0.0, green: 0.44, blue: 0.54)
-                    ) {
-                        menuBar.closePopover()
-                        PhoneFilesWindow.shared.show()
-                    }
-
-                    actionButton(
-                        title: "Send Tab",
-                        symbol: "safari.fill",
-                        color: Color(red: 0.09, green: 0.46, blue: 0.42)
-                    ) {
-                        menuBar.closePopover()
-                        HandoffHandler.shared.sendActiveBrowserURLNow()
-                    }
+                featuredDisplayTile(
+                    title: "Samsung DeX",
+                    subtitle: "Desktop Mode",
+                    symbol: "desktopcomputer",
+                    accent: ABDesignTokens.Colors.indigo
+                ) {
+                    menuBar.closePopover()
+                    ScreenMirrorWindow.shared.requestStartAndShow(dexMode: true)
                 }
             }
         }
-        .frame(maxWidth: .infinity)
     }
 
-    private func actionButton(
+    private func featuredDisplayTile(
         title: String,
+        subtitle: String,
         symbol: String,
-        color: Color,
+        accent: Color,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Label {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.18))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: symbol)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 11)
+            .frame(maxWidth: .infinity)
+            .frame(height: 58)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .abLiquidGlass(cornerRadius: 14, tint: accent.opacity(0.76), interactive: true)
+            .abHoverLift(scale: 1.02)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // ------------------------------------------------------------ 4-UP CONTINUITY MODULES (Apple Control Center Style)
+
+    private var continuityModulesRow: some View {
+        LiquidGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                continuityTile(
+                    title: "Messages",
+                    symbol: "message.fill",
+                    badgeColor: ABDesignTokens.Colors.cobalt,
+                    badgeCount: nil
+                ) {
+                    menuBar.openMessages()
+                }
+
+                continuityTile(
+                    title: "Alerts",
+                    symbol: notifStore.entries.isEmpty ? "bell.fill" : "bell.badge.fill",
+                    badgeColor: ABDesignTokens.Colors.plum,
+                    badgeCount: notifStore.entries.isEmpty ? nil : notifStore.entries.count
+                ) {
+                    menuBar.closePopover()
+                    NotificationsPanel.shared.show()
+                }
+
+                continuityTile(
+                    title: "Calls",
+                    symbol: "phone.fill",
+                    badgeColor: ABDesignTokens.Colors.emerald,
+                    badgeCount: nil
+                ) {
+                    menuBar.closePopover()
+                    DialerPanel.shared.show()
+                }
+
+                continuityTile(
+                    title: "Webcam",
+                    symbol: "video.fill",
+                    badgeColor: ABDesignTokens.Colors.amber,
+                    isLiveDot: WebcamReceiver.shared.isStreaming
+                ) {
+                    menuBar.closePopover()
+                    WebcamControlPanel.shared.show()
+                }
+            }
+        }
+    }
+
+    private func continuityTile(
+        title: String,
+        symbol: String,
+        badgeColor: Color,
+        badgeCount: Int? = nil,
+        isLiveDot: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                VStack(spacing: 6) {
+                    ZStack {
+                        Circle()
+                            .fill(badgeColor.opacity(0.92))
+                            .frame(width: 28, height: 28)
+                        Image(systemName: symbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    Text(title)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 62)
+
+                if let badgeCount, badgeCount > 0 {
+                    Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(ABDesignTokens.Colors.coral))
+                        .padding(5)
+                } else if isLiveDot {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                        .padding(7)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .abLiquidGlass(cornerRadius: 13, tint: badgeColor.opacity(0.14), interactive: true)
+            .abHoverLift(scale: 1.03)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // ------------------------------------------------------------ 3-UP WORKSPACE & TRANSFER DOCK
+
+    private var workspaceDockRow: some View {
+        LiquidGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                dockToolTile(title: "Phone Files", symbol: "folder.fill", accent: ABDesignTokens.Colors.cyanTeal) {
+                    menuBar.closePopover()
+                    PhoneFilesWindow.shared.show()
+                }
+
+                dockToolTile(title: "Send File", symbol: "arrow.up.doc.fill", accent: ABDesignTokens.Colors.amber) {
+                    menuBar.closePopover()
+                    FileTransfer.shared.pickAndSend()
+                }
+
+                dockToolTile(title: "Send Tab", symbol: "safari.fill", accent: ABDesignTokens.Colors.brandTeal) {
+                    menuBar.closePopover()
+                    HandoffHandler.shared.sendActiveBrowserURLNow()
+                }
+            }
+        }
+    }
+
+    private func dockToolTile(
+        title: String,
+        symbol: String,
+        accent: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(accent)
                 Text(title)
                     .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
-            } icon: {
-                Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .semibold))
             }
-            .labelStyle(VerticalIconLabelStyle())
-            .foregroundStyle(.white)
-            .frame(minWidth: 90, maxWidth: .infinity)
-            .frame(height: 50)
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .abLiquidGlass(cornerRadius: 11, tint: color.opacity(0.78), interactive: true)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .abLiquidGlass(cornerRadius: 10, tint: accent.opacity(0.10), interactive: true)
             .abHoverLift(scale: 1.02)
         }
         .buttonStyle(.plain)
@@ -485,24 +606,26 @@ struct MenuBarView: View {
                     } else {
                         Image(systemName: "wifi")
                             .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(ABDesignTokens.Colors.cyanTeal)
                     }
                     Text(mirror.isEnablingWirelessAdb ? "Connecting Wireless ADB…" : "Connect Wireless ADB")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer()
                     Text("USB → Wi-Fi")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(.white.opacity(0.16)))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(ABDesignTokens.Colors.cyanTeal)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(ABDesignTokens.Colors.cyanTeal.opacity(0.16)))
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 11)
                 .frame(maxWidth: .infinity)
-                .frame(height: 30)
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .abLiquidGlass(cornerRadius: 8, tint: Color(red: 0.0, green: 0.48, blue: 0.52).opacity(0.78), interactive: true)
+                .frame(height: 34)
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .abLiquidGlass(cornerRadius: 10, tint: ABDesignTokens.Colors.cyanTeal.opacity(0.16), interactive: true)
+                .abHoverLift(scale: 1.01)
             }
             .buttonStyle(.plain)
             .disabled(mirror.isEnablingWirelessAdb)
@@ -598,17 +721,17 @@ struct MenuBarView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 if let symbol {
                     Image(systemName: symbol)
                         .font(.system(size: 9.5, weight: .semibold))
                 }
                 Text(title)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(textColor)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 7)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity)
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -640,15 +763,5 @@ struct MenuBarView: View {
         guard code.count == 6 else { return }
         connection.pair(code: code)
         ui.pairingCode = ""
-    }
-}
-
-/// Stacks the SF Symbol icon above the label text (titleAndIcon vertical layout).
-private struct VerticalIconLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        VStack(spacing: 3) {
-            configuration.icon
-            configuration.title
-        }
     }
 }

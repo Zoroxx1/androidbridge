@@ -73,6 +73,9 @@ class MainActivity : Activity(), BridgeService.StatusListener {
 
     private lateinit var statusDotView: View
     private lateinit var statusChip: TextView
+    private lateinit var bridgeLineView: View
+    private lateinit var bridgeStatusLabel: TextView
+    private lateinit var macBadgeView: FrameLayout
     private lateinit var lastActivityText: TextView
     private lateinit var notifBanner: LinearLayout
     private lateinit var pairingCard: LinearLayout
@@ -87,6 +90,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
 
     private val switches = mutableMapOf<Feature, Switch>()
     private val statusLabels = mutableMapOf<Feature, TextView>()
+    private val featureCards = mutableMapOf<Feature, LinearLayout>()
     private var awaitingAccessibilityForMirror = false
 
     private val connectionStateReceiver = object : BroadcastReceiver() {
@@ -261,10 +265,10 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             setPadding(dp(16), dp(20), dp(16), dp(36))
         }
 
-        // HERO STATUS CARD
+        // HERO STATUS & BRIDGE DIAGRAM CARD
         val statusCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = BridgeTokens.surface(this@MainActivity, BridgeTokens.Colors.SURFACE_1, radiusDp = 20)
+            background = BridgeTokens.surface(this@MainActivity, BridgeTokens.Colors.SURFACE_1, radiusDp = 22)
             setPadding(dp(16), dp(16), dp(16), dp(14))
         }
 
@@ -273,34 +277,24 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val appBadge = makeIconBadge(
-            drawableRes = R.drawable.ic_ab_bridge,
-            bgColor = BridgeTokens.Colors.BRAND_TEAL_TINT,
-            iconTint = BridgeTokens.Colors.BRAND_TEAL,
-            boxDp = 42,
-            iconDp = 22,
-            radiusDp = 12,
-            strokeColor = 0x4400897B.toInt(),
-        )
-        heroTopRow.addView(appBadge)
-
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(12)
                 marginEnd = dp(8)
             }
         }
         val titleView = TextView(this).apply {
             text = "AndroidBridge"
-            textSize = 20f
+            textSize = 22f
             setTextColor(BridgeTokens.Colors.TEXT_PRIMARY)
             setTypeface(Typeface.DEFAULT_BOLD)
         }
         val subtitleView = TextView(this).apply {
-            text = "Galaxy · Mac Companion"
-            textSize = 12f
-            setTextColor(BridgeTokens.Colors.TEXT_SECONDARY)
+            text = "CONTINUITY COMPANION"
+            textSize = 10.5f
+            letterSpacing = 0.12f
+            setTextColor(BridgeTokens.Colors.BRAND_TEAL)
+            setTypeface(Typeface.DEFAULT_BOLD)
         }
         titleCol.addView(titleView)
         titleCol.addView(subtitleView)
@@ -310,7 +304,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = BridgeTokens.pill(this@MainActivity, BridgeTokens.Colors.SURFACE_3, BridgeTokens.Colors.HAIRLINE)
-            setPadding(dp(10), dp(5), dp(11), dp(5))
+            setPadding(dp(11), dp(6), dp(12), dp(6))
         }
         statusDotView = View(this).apply {
             background = BridgeTokens.pill(this@MainActivity, BridgeTokens.Colors.TEXT_TERTIARY)
@@ -329,14 +323,98 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         heroTopRow.addView(pillContainer)
         statusCard.addView(heroTopRow)
 
-        val heroDivider = View(this).apply {
-            setBackgroundColor(BridgeTokens.Colors.DIVIDER)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                topMargin = dp(12)
-                bottomMargin = dp(10)
+        // Visual Phone <-> Mac Link Visualizer
+        val bridgeBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = BridgeTokens.surface(this@MainActivity, BridgeTokens.Colors.SURFACE_2, radiusDp = 16)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(14)
             }
         }
-        statusCard.addView(heroDivider)
+
+        val phoneCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val phoneBadge = makeIconBadge(
+            drawableRes = R.drawable.ic_ab_bridge,
+            bgColor = BridgeTokens.Colors.BRAND_TEAL_TINT,
+            iconTint = BridgeTokens.Colors.BRAND_TEAL,
+            boxDp = 40,
+            iconDp = 21,
+            radiusDp = 12,
+            strokeColor = 0x5500897B.toInt(),
+        )
+        val phoneLbl = TextView(this).apply {
+            text = "Galaxy"
+            textSize = 10.5f
+            setTextColor(BridgeTokens.Colors.TEXT_SECONDARY)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            }
+        }
+        phoneCol.addView(phoneBadge)
+        phoneCol.addView(phoneLbl)
+
+        val linkCenterCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+                marginEnd = dp(10)
+            }
+        }
+        bridgeStatusLabel = TextView(this).apply {
+            text = "Looking on Wi-Fi"
+            textSize = 10.5f
+            setTextColor(BridgeTokens.Colors.TEXT_SECONDARY)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+        }
+        bridgeLineView = View(this).apply {
+            background = BridgeTokens.pill(this@MainActivity, BridgeTokens.Colors.SURFACE_3)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                topMargin = dp(5)
+            }
+        }
+        linkCenterCol.addView(bridgeStatusLabel)
+        linkCenterCol.addView(bridgeLineView)
+
+        val macCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        macBadgeView = makeIconBadge(
+            drawableRes = R.drawable.ic_ab_desktop,
+            bgColor = BridgeTokens.Colors.SURFACE_3,
+            iconTint = BridgeTokens.Colors.TEXT_SECONDARY,
+            boxDp = 40,
+            iconDp = 21,
+            radiusDp = 12,
+            strokeColor = BridgeTokens.Colors.HAIRLINE,
+        )
+        val macLbl = TextView(this).apply {
+            text = "Mac"
+            textSize = 10.5f
+            setTextColor(BridgeTokens.Colors.TEXT_SECONDARY)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            }
+        }
+        macCol.addView(macBadgeView)
+        macCol.addView(macLbl)
+
+        bridgeBox.addView(phoneCol)
+        bridgeBox.addView(linkCenterCol)
+        bridgeBox.addView(macCol)
+        statusCard.addView(bridgeBox)
 
         lastActivityText = TextView(this).apply {
             text = "Waiting for Mac on local network…"
@@ -345,7 +423,9 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
+            ).apply {
+                topMargin = dp(11)
+            }
         }
         statusCard.addView(lastActivityText)
         root.addView(statusCard)
@@ -481,23 +561,86 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         }
         root.addView(pairingCard)
 
-        // PRIMARY ACTIONS ROW
-        val actionsRow = LinearLayout(this).apply {
+        // PRIMARY HERO CTA + COMPACT CONTROL DUO (Asymmetric Bento Rhythm)
+        sendFilesCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val grad = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFF00897B.toInt(), 0xFF005B4F.toInt()),
+            ).apply {
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), 0x33FFFFFF.toInt())
+            }
+            val mask = BridgeTokens.surface(this@MainActivity, Color.WHITE, radiusDp = 18, strokeColor = Color.TRANSPARENT, strokeDp = 0)
+            background = android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(BridgeTokens.Colors.RIPPLE), grad, mask)
+            minimumHeight = dp(68)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            isClickable = true
+            isFocusable = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
                 topMargin = dp(14)
             }
+
+            val badge = makeIconBadge(
+                drawableRes = R.drawable.ic_ab_send,
+                bgColor = 0x2EFFFFFF.toInt(),
+                iconTint = Color.WHITE,
+                boxDp = 42,
+                iconDp = 22,
+                radiusDp = 13,
+            )
+            val textCol = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(14)
+                    marginEnd = dp(8)
+                }
+            }
+            val title = TextView(this@MainActivity).apply {
+                text = "Send Files to Mac"
+                textSize = 15.5f
+                setTextColor(Color.WHITE)
+                setTypeface(Typeface.DEFAULT_BOLD)
+            }
+            val sub = TextView(this@MainActivity).apply {
+                text = "Photos, videos & folders over encrypted Wi-Fi"
+                textSize = 12f
+                setTextColor(0xCCFFFFFF.toInt())
+            }
+            textCol.addView(title)
+            textCol.addView(sub)
+
+            val chevron = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_ab_chevron)
+                setColorFilter(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+            }
+            addView(badge)
+            addView(textCol)
+            addView(chevron)
+        }
+        root.addView(sendFilesCard)
+
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(10)
+            }
         }
 
-        sendFilesCard = makeActionCard(
-            drawableRes = R.drawable.ic_ab_send,
-            label = "Send Files",
-            cardFill = BridgeTokens.Colors.BRAND_TEAL_DEEP,
-            badgeFill = 0x2EFFFFFF.toInt(),
-            strokeColor = 0x33FFFFFF.toInt(),
+        restartCard = makeActionCard(
+            drawableRes = R.drawable.ic_ab_restart,
+            label = "Restart Bridge",
+            cardFill = BridgeTokens.Colors.SURFACE_1,
+            badgeFill = 0x1AFFFFFF.toInt(),
+            strokeColor = BridgeTokens.Colors.HAIRLINE,
         )
         disconnectCard = makeActionCard(
             drawableRes = R.drawable.ic_ab_power,
@@ -508,17 +651,9 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         ).apply {
             visibility = View.GONE
         }
-        restartCard = makeActionCard(
-            drawableRes = R.drawable.ic_ab_restart,
-            label = "Restart",
-            cardFill = BridgeTokens.Colors.SURFACE_2,
-            badgeFill = 0x1AFFFFFF.toInt(),
-            strokeColor = BridgeTokens.Colors.HAIRLINE,
-        )
 
-        actionsRow.addView(sendFilesCard, actionCardParams(marginEndDp = 8))
-        actionsRow.addView(disconnectCard, actionCardParams(marginEndDp = 8))
-        actionsRow.addView(restartCard, actionCardParams(marginEndDp = 0))
+        actionsRow.addView(restartCard, actionCardParams(marginEndDp = 5))
+        actionsRow.addView(disconnectCard, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(5) })
         root.addView(actionsRow)
 
         // FEATURES HEADER
@@ -533,15 +668,14 @@ class MainActivity : Activity(), BridgeService.StatusListener {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
                 topMargin = dp(22)
-                bottomMargin = dp(8)
-                marginStart = dp(8)
+                bottomMargin = dp(10)
+                marginStart = dp(6)
             }
         }
         root.addView(featuresHeader)
 
         featureList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = BridgeTokens.surface(this@MainActivity, BridgeTokens.Colors.SURFACE_1, radiusDp = 18)
         }
         root.addView(featureList)
 
@@ -706,16 +840,16 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         strokeColor: Int,
     ): LinearLayout =
         LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = BridgeTokens.rippleSurface(
                 this@MainActivity,
                 fillColor = cardFill,
                 radiusDp = 16,
                 strokeColor = strokeColor,
             )
-            minimumHeight = dp(90)
-            setPadding(dp(10), dp(14), dp(10), dp(14))
+            minimumHeight = dp(56)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             isClickable = true
             isFocusable = true
 
@@ -723,21 +857,20 @@ class MainActivity : Activity(), BridgeService.StatusListener {
                 drawableRes = drawableRes,
                 bgColor = badgeFill,
                 iconTint = Color.WHITE,
-                boxDp = 38,
-                iconDp = 20,
-                radiusDp = 12,
+                boxDp = 32,
+                iconDp = 18,
+                radiusDp = 10,
             )
             val labelView = TextView(this@MainActivity).apply {
                 text = label
-                textSize = 12.5f
+                textSize = 13.5f
                 setTextColor(BridgeTokens.Colors.TEXT_PRIMARY)
                 setTypeface(Typeface.DEFAULT_BOLD)
-                gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply {
-                    topMargin = dp(8)
+                    marginStart = dp(10)
                 }
             }
             addView(iconBadge)
@@ -913,6 +1046,11 @@ class MainActivity : Activity(), BridgeService.StatusListener {
                 BridgeTokens.Colors.BRAND_TEAL,
                 0x33FFFFFF.toInt(),
             )
+            bridgeStatusLabel.text = "● TLS 1.3 Live"
+            bridgeStatusLabel.setTextColor(BridgeTokens.Colors.EMERALD_TEXT)
+            bridgeLineView.background = BridgeTokens.pill(this, BridgeTokens.Colors.BRAND_TEAL)
+            macBadgeView.background = BridgeTokens.surface(this, BridgeTokens.Colors.BRAND_TEAL_TINT, radiusDp = 12, strokeColor = 0x5500897B.toInt())
+            (macBadgeView.getChildAt(0) as? ImageView)?.setColorFilter(BridgeTokens.Colors.BRAND_TEAL)
             disconnectCard.visibility = View.VISIBLE
         } else {
             statusChip.text = "Searching…"
@@ -923,6 +1061,11 @@ class MainActivity : Activity(), BridgeService.StatusListener {
                 BridgeTokens.Colors.SURFACE_3,
                 BridgeTokens.Colors.HAIRLINE,
             )
+            bridgeStatusLabel.text = "Looking on Wi-Fi"
+            bridgeStatusLabel.setTextColor(BridgeTokens.Colors.TEXT_SECONDARY)
+            bridgeLineView.background = BridgeTokens.pill(this, BridgeTokens.Colors.SURFACE_3)
+            macBadgeView.background = BridgeTokens.surface(this, BridgeTokens.Colors.SURFACE_3, radiusDp = 12)
+            (macBadgeView.getChildAt(0) as? ImageView)?.setColorFilter(BridgeTokens.Colors.TEXT_SECONDARY)
             disconnectCard.visibility = View.GONE
         }
 
@@ -959,95 +1102,144 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         Feature.WEBCAM -> 0x26E68A00.toInt() to 0xFFFFB74D.toInt()
     }
 
+    private fun updateFeatureCardAppearance(feature: Feature, enabled: Boolean) {
+        val card = featureCards[feature] ?: return
+        val (_, tint) = featureColors(feature)
+        if (enabled) {
+            val glowBorder = (tint and 0x00FFFFFF) or 0x55000000
+            card.background = BridgeTokens.surface(
+                this,
+                fillColor = 0xFF162026.toInt(),
+                radiusDp = 18,
+                strokeColor = glowBorder,
+            )
+        } else {
+            card.background = BridgeTokens.surface(
+                this,
+                fillColor = BridgeTokens.Colors.SURFACE_1,
+                radiusDp = 18,
+            )
+        }
+    }
+
+    private fun makeFeatureTile(feature: Feature, fullWidth: Boolean): LinearLayout {
+        val (badgeBg, badgeTint) = featureColors(feature)
+        val enabled = BridgePrefs.featureEnabled(this, feature)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            minimumHeight = dp(if (fullWidth) 88 else 120)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val iconView = makeIconBadge(
+            drawableRes = featureDrawable(feature),
+            bgColor = badgeBg,
+            iconTint = badgeTint,
+            boxDp = 38,
+            iconDp = 20,
+            radiusDp = 11,
+        )
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+        }
+        val toggle = Switch(this).apply {
+            minimumHeight = dp(40)
+            thumbTintList = BridgeTokens.switchThumbTint()
+            trackTintList = BridgeTokens.switchTrackTint()
+            setOnCheckedChangeListener(null)
+            isChecked = enabled
+        }
+        topRow.addView(iconView)
+        topRow.addView(spacer)
+        topRow.addView(toggle)
+        card.addView(topRow)
+
+        val titleView = TextView(this).apply {
+            text = feature.label
+            textSize = 14.5f
+            setTextColor(BridgeTokens.Colors.TEXT_PRIMARY)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(if (fullWidth) 8 else 12)
+            }
+        }
+        card.addView(titleView)
+
+        val permView = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+        card.addView(permView)
+
+        applyPermissionStatus(feature, permView)
+        permView.setOnClickListener {
+            if (!hasFeaturePermission(feature)) {
+                enableFeature(feature, permView, toggle)
+            }
+        }
+        toggle.setOnCheckedChangeListener { _, isChecked ->
+            updateFeatureCardAppearance(feature, isChecked)
+            if (isChecked) enableFeature(feature, permView, toggle)
+            else disableFeature(feature, permView)
+        }
+
+        switches[feature] = toggle
+        statusLabels[feature] = permView
+        featureCards[feature] = card
+        updateFeatureCardAppearance(feature, enabled)
+        return card
+    }
+
     private fun buildFeatureRows() {
         featureList.removeAllViews()
         switches.clear()
         statusLabels.clear()
+        featureCards.clear()
 
         val entries = Feature.entries
-        entries.forEachIndexed { index, feature ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(60)
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-            }
-
-            val (badgeBg, badgeTint) = featureColors(feature)
-            val iconView = makeIconBadge(
-                drawableRes = featureDrawable(feature),
-                bgColor = badgeBg,
-                iconTint = badgeTint,
-            )
-
-            val textCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = dp(14)
-                    marginEnd = dp(8)
-                }
-            }
-
-            val titleView = TextView(this).apply {
-                text = feature.label
-                textSize = 15f
-                setTextColor(BridgeTokens.Colors.TEXT_PRIMARY)
-                setTypeface(Typeface.DEFAULT_BOLD)
-            }
-
-            val permView = TextView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    topMargin = dp(4)
-                }
-            }
-
-            textCol.addView(titleView)
-            textCol.addView(permView)
-
-            val toggle = Switch(this).apply {
-                minimumHeight = dp(48)
-                thumbTintList = BridgeTokens.switchThumbTint()
-                trackTintList = BridgeTokens.switchTrackTint()
-                setOnCheckedChangeListener(null)
-                isChecked = BridgePrefs.featureEnabled(this@MainActivity, feature)
-            }
-
-            applyPermissionStatus(feature, permView)
-
-            permView.setOnClickListener {
-                if (!hasFeaturePermission(feature)) {
-                    enableFeature(feature, permView, toggle)
-                }
-            }
-
-            toggle.setOnCheckedChangeListener { _, isChecked ->
-                if (isChecked) enableFeature(feature, permView, toggle)
-                else disableFeature(feature, permView)
-            }
-
-            row.addView(iconView)
-            row.addView(textCol)
-            row.addView(toggle)
-            featureList.addView(row)
-
-            if (index < entries.size - 1) {
-                val divider = View(this).apply {
-                    setBackgroundColor(BridgeTokens.Colors.DIVIDER)
+        var i = 0
+        while (i < entries.size) {
+            if (i + 1 < entries.size) {
+                val left = entries[i]
+                val right = entries[i + 1]
+                val pairRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
-                        dp(1),
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
                     ).apply {
-                        marginStart = dp(66)
+                        bottomMargin = dp(10)
                     }
                 }
-                featureList.addView(divider)
+                val leftCard = makeFeatureTile(left, fullWidth = false)
+                val rightCard = makeFeatureTile(right, fullWidth = false)
+                pairRow.addView(leftCard, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { marginEnd = dp(5) })
+                pairRow.addView(rightCard, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { marginStart = dp(5) })
+                featureList.addView(pairRow)
+                i += 2
+            } else {
+                val solo = entries[i]
+                val soloCard = makeFeatureTile(solo, fullWidth = true).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    )
+                }
+                featureList.addView(soloCard)
+                i += 1
             }
-
-            switches[feature] = toggle
-            statusLabels[feature] = permView
         }
     }
 
@@ -1383,12 +1575,15 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             val toggle = switches[feature] ?: continue
             val statusView = statusLabels[feature] ?: continue
 
+            val enabled = BridgePrefs.featureEnabled(this, feature)
             toggle.setOnCheckedChangeListener(null)
-            toggle.isChecked = BridgePrefs.featureEnabled(this, feature)
+            toggle.isChecked = enabled
             toggle.setOnCheckedChangeListener { _, isChecked ->
+                updateFeatureCardAppearance(feature, isChecked)
                 if (isChecked) enableFeature(feature, statusView, toggle)
                 else disableFeature(feature, statusView)
             }
+            updateFeatureCardAppearance(feature, enabled)
             applyPermissionStatus(feature, statusView)
         }
     }

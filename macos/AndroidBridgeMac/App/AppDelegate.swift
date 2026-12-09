@@ -126,6 +126,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if AppVisibilityCoordinator.shared.restoreMinimizedWindowsIfNeeded() {
             return false
         }
+        if !flag {
+            MenuBarManager.shared?.openPopover()
+        }
         return true
     }
 
