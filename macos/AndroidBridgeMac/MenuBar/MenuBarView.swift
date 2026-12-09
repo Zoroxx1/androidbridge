@@ -19,13 +19,6 @@ struct MenuBarView: View {
     @ObservedObject private var notifStore = NotificationHandler.shared
     @ObservedObject private var mirror = ScreenMirrorWindow.shared
 
-    @AppStorage("sms") private var sms = true
-    @AppStorage("calls") private var calls = true
-    @AppStorage("notifications") private var notifications = true
-    @AppStorage("clipboard") private var clipboard = true
-    @AppStorage("files") private var files = true
-    @AppStorage("screen_mirror") private var screenMirror = false
-
     @StateObject private var ui = MenuBarUIState()
 
     var body: some View {
@@ -51,10 +44,6 @@ struct MenuBarView: View {
             if !handoff.lastURL.isEmpty {
                 handoffBar
             }
-
-            Divider()
-
-            featuresSection
 
             Divider()
 
@@ -538,72 +527,54 @@ struct MenuBarView: View {
         .abLiquidGlass(cornerRadius: 8)
     }
 
-    // ------------------------------------------------------------ FEATURES SECTION
-
-    private var featuresSection: some View {
-        VStack(spacing: 4) {
-            Toggle("SMS", isOn: $sms)
-            Toggle("Calls", isOn: $calls)
-            Toggle("Notifications", isOn: $notifications)
-            Toggle("Clipboard", isOn: $clipboard)
-            Toggle("Files", isOn: $files)
-            Toggle("Screen Mirror", isOn: $screenMirror)
-        }
-        .font(.system(size: 12))
-        .toggleStyle(.switch)
-        .controlSize(.mini)
-    }
-
     // ------------------------------------------------------------ BOTTOM ROW & LIVE STATS
 
     private var bottomRow: some View {
-        HStack {
-            Button("Settings…") {
+        HStack(spacing: 5) {
+            footerPillButton("Settings", tint: nil) {
                 menuBar.closePopover()
                 SettingsWindowController.shared.show()
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.primary)
 
-            Spacer()
-
-            Button("Pair QR") {
+            footerPillButton("Pair QR", tint: nil) {
                 menuBar.closePopover()
                 QRPairingWindowController.shared.show()
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
 
-            Spacer()
-
-            Button("Restart") {
+            footerPillButton("Reconnect", tint: Color(red: 0.0, green: 0.54, blue: 0.48)) {
                 connection.reconnect()
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
 
-            Spacer()
-
-            Button("Unpair") {
+            footerPillButton("Unpair", tint: .orange, textColor: .orange) {
                 connection.unpair()
                 ui.pairingCode = ""
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.red)
 
-            Spacer()
-
-            Button("Quit") {
+            footerPillButton("Quit", tint: .red, textColor: .red) {
                 NSApplication.shared.terminate(nil)
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func footerPillButton(
+        _ title: String,
+        tint: Color?,
+        textColor: Color = .primary,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(textColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity)
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .abLiquidGlass(cornerRadius: 7, tint: tint?.opacity(0.22), interactive: false)
+        }
+        .buttonStyle(.plain)
     }
 
     private var liveStatsLine: some View {
