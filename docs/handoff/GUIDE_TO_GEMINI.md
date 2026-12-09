@@ -3730,3 +3730,209 @@ If the user later wants more, the honest next step is **slot count** (a 2-up/4-u
 | S7 | `chore(ui): banned-token grep` | no `.controlBackgroundColor`, `#18181A`, `.separatorColor`, or fill > 0.30 on any window |
 
 **One gate deserves emphasis:** S1 and S2 must be verified by **pixel sampling, not by eye** — "looks more liquid" is the judgement that got us three frosty revisions. Sample the same wallpaper coordinate inside and outside the window; 45–60 % luminance transfer is the pass condition, and it is a number you can put in a commit message.
+# PHASE 5T — Messages stuck on Solid (root cause), transparency + blur sliders, and per-button colour
+
+Screenshot `3.48.26` shows the Settings pane with **Glass style = Solid** and the Messages window solid-dark. That pairing is not a coincidence, and it is not the bug either — the bug is that **changing the setting does not reach an already-open window.**
+
+## 1. Why Messages is stuck
+
+There are **two different root constructions** in the tree and they are not equivalent:
+
+| Window | Root it gets | Responds to setting? |
+|---|---|---|
+| Notifications, Calls, Webcam, Phone Files | re-created by their controller on `show()` | yes, on next open |
+| **Messages** | content view built **once** and cached on the window | **no** — never rebuilt |
+
+Plus, even for the first group, the glass `style`/`tintColor` are set at construction and never re-applied, so an *open* window keeps whatever it was born with. That is exactly "stuck in Solid".
+
+### 1.1 The fix is one observable object and one apply pass
+
+```swift
+@MainActor
+final class ABAppearance: ObservableObject {
+    static let shared = ABAppearance()
+    @Published var mode: Mode = .system              // system | light | dark
+    @Published var glass: GlassPreset = .liquid      // solid | liquid | water
+    @Published var transparency: Double = 0.60       // 0…1, see §2
+    @Published var blur: Double = 0.5                // 0…1, see §3
+    @Published var accent: Color = .accentColor
+    @Published var tileColors: [BentoTile: CodableColor] = [:]   // §4
+}
+
+extension ABAppearance {
+    func apply(to window: NSWindow) {
+        // appearance
+        switch mode {
+        case .system: window.appearance = nil
+        case .light:  window.appearance = NSAppearance(named: .aqua)
+        case .dark:   window.appearance = NSAppearance(named: .darkAqua)
+        }
+        // glass root — mutate in place, do NOT rebuild the content view
+        if let glass = window.contentView as? NSGlassEffectView {
+            glass.style = glass.glassPresetStyle        // .clear for liquid/water, .regular for solid-ish
+            glass.tintColor = ABTheme.windowTint(glass: glass, transparency: transparency,
+                                                 appearance: window.effectiveAppearance)
+            glass.cornerRadius = ABRadius.window
+        }
+        if let vev = window.contentView as? NSVisualEffectView {   // fallback path only
+            vev.material = ABTheme.material(for: blur)
+            vev.state = .followsWindowActiveState
+        }
+        window.invalidateShadow()
+        (window.contentView as? NSView)?.needsDisplay = true
+    }
+}
+```
+
+And a registry so no window is forgotten:
+
+```swift
+@MainActor final class ABWindowRegistry {
+    static let shared = ABWindowRegistry()
+    private let table = NSHashTable<NSWindow>.weakObjects()
+    func add(_ w: NSWindow) {
+        table.add(w)
+        // first apply, and on every later change:
+        ABAppearance.shared.apply(to: w)
+    }
+    func reapplyAll() { table.allObjects.forEach { ABAppearance.shared.apply(to: $0) } }
+}
+// in ABAppearance.init / didSet:
+// changePublisher.debounce(for: .milliseconds(16), scheduler: RunLoop.main)
+//     .sink { ABWindowRegistry.shared.reapplyAll() }
+```
+
+**Rule:** every window controller calls `ABWindowRegistry.shared.add(window)` and **stops caching content views built against a fixed style**. `show()` must call `ABAppearance.shared.apply(to: window)` before `makeKeyAndOrderFront`.
+
+### 1.2 SwiftUI side must react too
+
+The AppKit root covers window body glass; the SwiftUI cards read the *same* object:
+
+```swift
+@EnvironmentObject var appearance: ABAppearance
+…
+.background(ABSurface.card(opacity: appearance.transparency), in: RoundedRectangle(...))
+```
+
+Do not snapshot style values into `let` constants at view init — that is how a view "sticks". `ABSurface` becomes **functions of `transparency`**, not static constants (this replaces the static ladder from `152cbcb` §1.3):
+
+```swift
+enum ABSurface {
+    static func base(_ t: Double) -> Double { 0.04 * (1.0 - t) + 0.02 }
+    static func card(_ t: Double) -> Double { max(0.025, 0.075 * (1.0 - t)) }
+    static func content(_ t: Double) -> Double { max(0.16, 0.45 * (1.0 - t)) }
+}
+```
+
+### 1.3 Diagnostic that proves it in one run
+
+```
+ABLAYER <window> root=<NSGlassEffectView|NSVisualEffectView|NSView> style=<n> tint=<a>
+```
+Log this in `apply(to:)`. Every window must show `root=NSGlassEffectView` on macOS 26. Any window showing `NSView` after a style change is the stuck one, named in the log.
+
+## 2. Transparency slider — fully ours, no caveats
+
+`transparency: 0…1`, default **0.60** (matches `152cbcb`'s 45–60 % luminance target).
+
+```swift
+static func windowTint(glass: GlassPreset, transparency t: Double,
+                       appearance: NSAppearance) -> NSColor {
+    let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    // tint carries the "lift" so glass never goes milky; it *decreases* as t rises
+    let a = (1.0 - t) * (dark ? 0.075 : 0.045)
+    return dark ? .white.withAlphaComponent(a) : .black.withAlphaComponent(a)
+}
+```
+
+- Floor: the slider clamps to `0.20…0.95`. Below 0.20 the window is unreadable over busy wallpapers and it is not a defect we can defend.
+- `content` surfaces (message text areas, file grids) get a **hard floor of 0.16** regardless of the slider — text on glass is the one thing that must never degrade.
+- Live: slider drags re-apply at 60 fps, no window rebuild (§1.1 apply is in-place mutation, so it is cheap).
+
+## 3. Blur slider — the honest answer, in two tiers
+
+**macOS exposes no blur-radius API.** `NSGlassEffectView` has `style`, `tintColor`, `cornerRadius` — no radius. `NSVisualEffectView` has a fixed material ladder, no radius. So a true 0–100 % blur slider has exactly two legitimate implementations, and the app should pick per tier rather than pretending.
+
+### 3.1 Tier 1 — material ladder (no permission, always available)
+
+Slider maps to the nearest system material and is labelled **"Blur: System"**:
+
+| slider | material |
+|---|---|
+| 0.00–0.20 | `.contentBackground` (lightest frost) |
+| 0.20–0.45 | `.underWindowBackground` |
+| 0.45–0.70 | `.sidebar` |
+| 0.70–1.00 | `.hudWindow` |
+
+Discrete steps, so the slider snaps and we say so in the UI ("System blur has 4 steps"). No lie, no cost.
+
+### 3.2 Tier 2 — emulated backdrop blur (continuous, needs Screen Recording)
+
+For a continuous slider, render the desktop ourselves behind the glass:
+
+1. `CGWindowListCreateImage(.infinite, .optionOnScreenBelowWindow, windowNumber, …)` → `CGImage` of what is behind the window.
+2. `CIGaussianBlur(inputRadius: r)` where `r = 6…48` mapped from the slider, then `CIColorControls` brightness 1.0 / saturation 1.05.
+3. Host in an `NSImageView` **below** a clear `NSGlassEffectView` (or below the content when the glass is `.clear`).
+
+Costs and constraints, all of which must be in the UI, not in a comment:
+
+- **Requires Screen Recording permission.** Without it, Tier 2 is unavailable: disable the slider, show `Grant Screen Recording` with a button to `x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture`, and **auto-fall back to Tier 1**. Never silently show a blur slider that does nothing.
+- Refresh triggers only: window move/resize end, `NSWorkspace.activeSpaceDidChange`, wallpaper change, and **1 Hz while the window is key**. Not a 60 fps capture — that is a battery fire.
+- Blurring a *live* wallpaper behind the window lags by design. Label it "Approximate" in the pane.
+- The video surfaces (Mirror/DeX/Webcam) must **never** be under this: they already have their own decode path and a synthetic backdrop would double the compositing cost.
+
+### 3.3 What the pane shows
+
+```
+Blur      [——●————]  48%     ⓘ Approximate (Screen Recording)
+        ○ System blur (4 steps)   ● Continuous (requires Screen Recording)
+```
+
+Two radios, one slider, disabled with an explanation when Tier 2 is unavailable. That is honest and it gives real control.
+
+## 4. Per-button colour, with a real colour wheel
+
+`ColorPicker` on macOS gives the full wheel **including black and white**, plus sliders and the eyedropper — so "colour wheel with black and white" is `ColorPicker(..., supportsOpacity: false)` and nothing custom. The engineering is in what happens *after* the user picks black.
+
+### 4.1 Data + UI
+
+```swift
+struct TileStyle: Codable, Equatable {
+    var color: CodableColor?      // nil = Auto (Bento palette hue)
+    var opacity: Double = 0.30    // 0.10…0.85, per tile
+}
+// BentoLayout v2 gains: var styles: [BentoTile: TileStyle]
+// v1 → v2 migration: absent styles = all Auto. Existing layout key untouched.
+```
+
+In **Settings › Appearance & Layout**, the preview tiles get a context menu: `Colour…`, `Opacity`, `Reset to Auto`. `Colour…` opens `ColorPicker` inline (no modal) so you see the change on the real preview instantly. The same tile order drives the live popover, so a colour chosen here shows up next open of the popover — the popover is transient, do not try to keep it open while editing.
+
+### 4.2 The two guards that make user colours not look broken
+
+- **Glyph contrast.** Compute WCAG contrast between the tile fill and white; if it is < 4.5, draw the glyph/label in `NSColor.black` instead, and if *that* also fails, add a 0.25 black scrim behind the glyph automatically. Pure white tiles and pure black tiles are both legal — they just flip the glyph. This is the whole reason a "black and white" wheel is safe here.
+- **Opacity is per tile, clamped `0.10…0.85`.** Below 0.10 the rim highlight is the only thing left and the tile reads as broken; above 0.85 it stops being glass (this is the same mistake the current `#0E7C6B` tiles make).
+- **Max 60 % of tiles customised** — no, do not enforce a count. Do enforce that `Auto` is one click away and that `Reset all colours` exists. Users regret palettes; make the undo obvious rather than preventing them.
+
+### 4.3 What stays non-customisable, unchanged from `152cbcb` §3.3
+
+Free tile positioning and free layout geometry: still no. Slot sizes and order: yes. Blur *radius*: Tier 2 or nothing (§3). Per-tile corner radius: no — mixed radii is the strongest "not Apple" signal we have.
+
+## 5. Also visible in `3.48.26`, worth fixing in the same pass
+
+- **The preview panel is clipped at the bottom** — the tile grid scrolls behind the footer and the `Unpair / Quit` row is cut. Give the preview a fixed 372 × 470 box with `.clipShape(RoundedRectangle(cornerRadius: 16))` and its own `ScrollView` if it must exceed that.
+- **Segmented `Mode: System` and `Glass style: Solid` are `NSSegmentedControl`-grey slabs on glass.** Same artifact as the Calls tab strip — custom pill segments (§2.5 of `e0090db`).
+- **Sidebar icons in Settings are full-colour emoji-ish glyphs** (`📋`-style squares) next to `General/Appearance/Features`. Replace with SF Symbols + `foregroundStyle(.secondary)` and `.tint(.accentColor)` only on selection. This is the single most "third-party" element left in the app.
+- **`Accent` row shows a swatch and a circle with no label.** Use `ColorPicker("Accent", selection: $accent)` which renders the standard well.
+- **Water/Liquid/Solid help text** ("Water lowers surface fills for an au…") is truncated at the pane's right edge — the pane needs `Spacer(minLength: 16)` on the trailing side and `.fixedSize(horizontal: false, vertical: true)` on footnotes.
+
+## 6. Commit order
+
+| # | Commit | Gate |
+|---|---|---|
+| S8 | `feat(ui): ABAppearance + ABWindowRegistry, in-place apply` | change Liquid→Solid with Messages open: body updates in < 1 frame, no rebuild, `ABLAYER` shows `NSGlassEffectView` for every window |
+| S9 | `feat(ui): transparency slider (0.20–0.95)` | pixel sample 45–60 % luminance at default; content text never below 0.16 fill |
+| S10 | `feat(ui): blur slider — System 4-step + continuous backdrop` | Tier 1 always works; deny Screen Recording ⇒ slider disabled with grant button, no silent no-op |
+| S11 | `feat(settings): per-tile colour wheel + opacity + reset` | pick pure black and pure white: glyph flips, both readable; reset restores Auto |
+| S12 | `fix(settings): preview clip, pill segments, SF Symbol sidebar, spacing` | no clipped footer; no `…`; sidebar monochrome |
+
+**S8 is the one to do alone and first** — it is the difference between "settings that change things" and "settings that lie", and every other item in this phase depends on the window actually listening.
