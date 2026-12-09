@@ -825,7 +825,7 @@ private struct DialerRootView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Capsule())
+            .background(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier), in: Capsule())
             .rimHighlight(ABRadius.pill)
             .padding(.horizontal, ABSpace.m)
 
@@ -972,7 +972,7 @@ private struct DialerKeyCircleButton: View {
                     .foregroundStyle(.secondary)
             }
             .frame(width: 68, height: 68)
-            .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Circle())
+            .background(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier), in: Circle())
             .rimHighlight(ABRadius.pill)
             .contentShape(Circle())
         }

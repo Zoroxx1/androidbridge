@@ -540,7 +540,7 @@ struct SmsView: View {
                 .font(.body)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Capsule())
+                .background(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier), in: Capsule())
                 .rimHighlight(ABRadius.pill)
                 .onSubmit(startConversation)
 
@@ -550,7 +550,7 @@ struct SmsView: View {
         }
         .padding(.horizontal, ABSpace.s)
         .padding(.vertical, 7)
-        .background(Color.white.opacity(ABSurface.chrome * appearance.surfaceOpacityMultiplier))
+        .background(Color.white.opacity(ABSurface.base(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
     }
 
     private var suggestionsBar: some View {
@@ -589,7 +589,7 @@ struct SmsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
-        .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier))
+        .background(Color.white.opacity(ABSurface.content(appearance.effectiveTransparency)))
         .rimHighlight(ABRadius.card)
     }
 
@@ -624,7 +624,7 @@ struct SmsView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Capsule())
+            .background(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier), in: Capsule())
             .rimHighlight(ABRadius.pill)
             .padding(.horizontal, ABSpace.xs)
 
@@ -669,7 +669,7 @@ struct SmsView: View {
                 .padding(.vertical, 3)
                 .listRowBackground(
                     isSelected
-                        ? RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.white.opacity(ABSurface.cardHover * appearance.surfaceOpacityMultiplier))
+                        ? RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.white.opacity(ABSurface.cardHover(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
                         : RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.clear)
                 )
                 .tag(conversation.threadId)
@@ -679,7 +679,7 @@ struct SmsView: View {
             .tint(.clear)
             .background(Color.clear)
         }
-        .background(Color.white.opacity(ABSurface.chrome * appearance.surfaceOpacityMultiplier))
+        .background(Color.white.opacity(ABSurface.base(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
     }
 
     private var messagePane: some View {
@@ -901,8 +901,8 @@ struct SmsView: View {
                     .background(
                         bubbleShape.fill(
                             message.outgoing
-                                ? appearance.effectiveAccentColor.opacity(0.22)
-                                : Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier)
+                                ? appearance.effectiveAccentColor.opacity(0.24)
+                                : Color.white.opacity(ABSurface.content(appearance.effectiveTransparency))
                         )
                     )
                     .overlay(

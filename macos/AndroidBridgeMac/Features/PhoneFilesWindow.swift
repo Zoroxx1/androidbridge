@@ -318,7 +318,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         gridScroll.drawsBackground = false
         gridScroll.backgroundColor = .clear
         gridScroll.wantsLayer = true
-        gridScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.chrome)).cgColor
+        gridScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.content(ABAppearance.shared.effectiveTransparency))).cgColor
         gridScroll.focusRingType = .none
         gridScroll.translatesAutoresizingMaskIntoConstraints = false
 
@@ -356,7 +356,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         listScroll.drawsBackground = false
         listScroll.backgroundColor = .clear
         listScroll.wantsLayer = true
-        listScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.chrome)).cgColor
+        listScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.content(ABAppearance.shared.effectiveTransparency))).cgColor
         listScroll.focusRingType = .none
         listScroll.isHidden = true
         listScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -452,7 +452,15 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         ])
 
         LiquidGlassAppKit.applyGlassWindowRoot(to: win, contentView: root)
-        ABWindowRegistry.shared.add(win)
+        ABWindowRegistry.shared.add(win) { [weak self] in
+            self?.applySurfaceColors()
+        }
+    }
+
+    private func applySurfaceColors() {
+        let alpha = CGFloat(ABAppearance.shared.effectiveGlassIntensity == .solid ? 0.0 : ABSurface.content(ABAppearance.shared.effectiveTransparency))
+        gridScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
+        listScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
     }
 
     // ------------------------------------------------------------- Directory & Search

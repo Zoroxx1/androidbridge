@@ -196,9 +196,10 @@ extension View {
     func abSurfaceCard(
         cornerRadius: CGFloat = ABDesignTokens.Radius.card,
         tint: Color? = nil,
-        borderTint: Color? = nil
+        borderTint: Color? = nil,
+        isContent: Bool = false
     ) -> some View {
-        modifier(ABSurfaceCardModifier(cornerRadius: cornerRadius, tint: tint, borderTint: borderTint))
+        modifier(ABSurfaceCardModifier(cornerRadius: cornerRadius, tint: tint, borderTint: borderTint, isContent: isContent))
     }
 
     func abHoverLift(scale: CGFloat = 1.02) -> some View {
@@ -229,13 +230,12 @@ enum ABSpace {
 }
 
 enum ABSurface {
-    // Opacity ladder — capped at 0.30 so Liquid Glass windows stay within 45-60% wallpaper luminance.
-    static let glassTint: Double = 0.030
-    static let chrome: Double = 0.020
-    static let card: Double = 0.040
-    static let cardHover: Double = 0.065
-    static let cardActive: Double = 0.085
-    static let content: Double = 0.30
+    // Dynamic opacity ladder driven by ABAppearance.transparency (0.20...0.95, default 0.60).
+    // Content/text surfaces stay >= 0.16 regardless of slider position.
+    static func base(_ t: Double) -> Double { 0.04 * (1.0 - t) + 0.02 }
+    static func card(_ t: Double) -> Double { max(0.025, 0.075 * (1.0 - t)) }
+    static func cardHover(_ t: Double) -> Double { max(0.045, 0.11 * (1.0 - t)) }
+    static func content(_ t: Double) -> Double { max(0.16, 0.45 * (1.0 - t)) }
     static let separator: Double = 0.080
 }
 
@@ -412,6 +412,7 @@ final class ABAppearance: ObservableObject {
     private static let modeKey = "ab.appearanceMode.v1"
     private static let glassKey = "ab.glassIntensity.v1"
     private static let accentKey = "ab.accentPreset.v1"
+    private static let transparencyKey = "ab.transparency.v1"
     private static let layoutKey = "ab.bentoLayout.v1"
 
     private var cancellables = Set<AnyCancellable>()
@@ -427,6 +428,17 @@ final class ABAppearance: ObservableObject {
         didSet {
             UserDefaults.standard.set(glassIntensity.rawValue, forKey: Self.glassKey)
             ABWindowRegistry.shared.reapplyAll()
+        }
+    }
+
+    @Published var transparency: Double {
+        didSet {
+            let clamped = min(max(transparency, 0.20), 0.95)
+            if clamped != transparency {
+                transparency = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Self.transparencyKey)
         }
     }
 
@@ -447,6 +459,8 @@ final class ABAppearance: ObservableObject {
     private init() {
         let m = UserDefaults.standard.string(forKey: Self.modeKey).flatMap(AppearanceMode.init(rawValue:)) ?? .system
         let g = UserDefaults.standard.string(forKey: Self.glassKey).flatMap(GlassIntensity.init(rawValue:)) ?? .liquid
+        let storedT = UserDefaults.standard.object(forKey: Self.transparencyKey) as? Double ?? 0.60
+        let t = min(max(storedT, 0.20), 0.95)
         let a = UserDefaults.standard.string(forKey: Self.accentKey).flatMap(AccentPreset.init(rawValue:)) ?? .system
         let l: BentoLayout = {
             guard let data = UserDefaults.standard.data(forKey: Self.layoutKey),
@@ -457,6 +471,7 @@ final class ABAppearance: ObservableObject {
         }()
         self.mode = m
         self.glassIntensity = g
+        self.transparency = t
         self.accentPreset = a
         self.layout = l
 
@@ -490,11 +505,20 @@ final class ABAppearance: ObservableObject {
         }
     }
 
+    var effectiveTransparency: Double {
+        let base = min(max(transparency, 0.20), 0.95)
+        switch effectiveGlassIntensity {
+        case .solid: return 0.20
+        case .liquid: return base
+        case .water: return min(0.95, base + 0.12)
+        }
+    }
+
     var glassTintAlpha: Double {
         switch effectiveGlassIntensity {
-        case .solid: return 0.0
-        case .liquid: return ABSurface.glassTint
-        case .water: return 0.010
+        case .solid: return 0.96
+        case .liquid: return (1.0 - effectiveTransparency) * 0.075
+        case .water: return (1.0 - effectiveTransparency) * 0.035
         }
     }
 
@@ -502,8 +526,26 @@ final class ABAppearance: ObservableObject {
         switch effectiveGlassIntensity {
         case .solid: return 1.0
         case .liquid: return 1.0
-        case .water: return 0.60
+        case .water: return 0.65
         }
+    }
+
+    static func windowTintColor(
+        glassIntensity: GlassIntensity,
+        transparency t: Double,
+        appearance: NSAppearance
+    ) -> NSColor {
+        let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if glassIntensity == .solid {
+            return dark
+                ? NSColor(calibratedWhite: 0.12, alpha: 0.96)
+                : NSColor(calibratedWhite: 0.96, alpha: 0.96)
+        }
+        let scale = glassIntensity == .water ? 0.50 : 1.0
+        let a = (1.0 - min(max(t, 0.20), 0.95)) * (dark ? 0.075 : 0.045) * scale
+        return dark
+            ? NSColor.white.withAlphaComponent(a)
+            : NSColor.black.withAlphaComponent(a)
     }
 
     func resetLayout() {
@@ -513,20 +555,13 @@ final class ABAppearance: ObservableObject {
 
     @available(macOS 26.0, *)
     func applyGlassProperties(to glass: NSGlassEffectView) {
-        let solid = effectiveGlassIntensity == .solid
+        let intensity = effectiveGlassIntensity
+        let solid = intensity == .solid
+        let effT = effectiveTransparency
         glass.style = solid ? .regular : .clear
         glass.cornerRadius = ABRadius.window
-        let tintAlpha = solid ? 0.96 : glassTintAlpha
         glass.tintColor = NSColor(name: nil) { app in
-            let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            if solid {
-                return isDark
-                    ? NSColor(calibratedWhite: 0.12, alpha: tintAlpha)
-                    : NSColor(calibratedWhite: 0.96, alpha: tintAlpha)
-            }
-            return isDark
-                ? NSColor.white.withAlphaComponent(tintAlpha)
-                : NSColor.black.withAlphaComponent(tintAlpha * 0.4)
+            Self.windowTintColor(glassIntensity: intensity, transparency: effT, appearance: app)
         }
     }
 
@@ -586,20 +621,29 @@ final class ABWindowRegistry {
     static let shared = ABWindowRegistry()
 
     private let table = NSHashTable<NSWindow>.weakObjects()
+    private var hooks: [ObjectIdentifier: () -> Void] = [:]
 
     private init() {}
 
-    func add(_ window: NSWindow) {
+    func add(_ window: NSWindow, onApply: (() -> Void)? = nil) {
         if window is NSPanel || window.title == "AndroidBridge Webcam Feed" {
             return
         }
         table.add(window)
+        if let onApply {
+            hooks[ObjectIdentifier(window)] = onApply
+            onApply()
+        }
         ABAppearance.shared.apply(to: window)
     }
 
     func reapplyAll() {
-        for window in table.allObjects {
+        let activeWindows = table.allObjects
+        let liveIDs = Set(activeWindows.map { ObjectIdentifier($0) })
+        hooks = hooks.filter { liveIDs.contains($0.key) }
+        for window in activeWindows {
             ABAppearance.shared.apply(to: window)
+            hooks[ObjectIdentifier(window)]?()
         }
         MenuBarManager.shared?.refreshAppearance()
     }
@@ -640,6 +684,7 @@ struct ABSurfaceCardModifier: ViewModifier {
     let cornerRadius: CGFloat
     let tint: Color?
     let borderTint: Color?
+    var isContent: Bool = false
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -648,7 +693,9 @@ struct ABSurfaceCardModifier: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let solidFallback = reduceTransparency || contrast == .increased || appearance.effectiveGlassIntensity == .solid
+        let t = appearance.effectiveTransparency
         let mult = appearance.surfaceOpacityMultiplier
+        let fillAlpha = isContent ? ABSurface.content(t) : ABSurface.card(t) * mult
 
         if solidFallback {
             content
@@ -667,7 +714,7 @@ struct ABSurfaceCardModifier: ViewModifier {
             content
                 .background(
                     ZStack {
-                        shape.fill(Color.white.opacity(ABSurface.card * mult))
+                        shape.fill(Color.white.opacity(fillAlpha))
                         if let tint {
                             shape.fill(tint.opacity(0.14 * mult))
                         }

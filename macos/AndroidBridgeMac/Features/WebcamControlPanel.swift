@@ -86,6 +86,8 @@ final class WebcamControlPanel: NSObject {
     private var torchActive = false
     private var micActive = true
     private var zoomDebounceTimer: Timer?
+    private weak var controlsCardView: NSView?
+    private var pillHolders: [NSView] = []
 
     private override init() {
         super.init()
@@ -318,8 +320,9 @@ final class WebcamControlPanel: NSObject {
         ])
 
         let glassControlsCard = NSView()
+        self.controlsCardView = glassControlsCard
         glassControlsCard.wantsLayer = true
-        glassControlsCard.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.card)).cgColor
+        glassControlsCard.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.card(ABAppearance.shared.effectiveTransparency))).cgColor
         glassControlsCard.layer?.cornerRadius = ABRadius.card
         glassControlsCard.layer?.borderWidth = 0.75
         glassControlsCard.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
@@ -360,8 +363,19 @@ final class WebcamControlPanel: NSObject {
             minSize: NSSize(width: 360, height: 560),
             initialSize: initialRect.size
         )
-        ABWindowRegistry.shared.add(win)
+        ABWindowRegistry.shared.add(win) { [weak self] in
+            self?.applySurfaceColors()
+        }
         panel = win
+    }
+
+    private func applySurfaceColors() {
+        let alpha = CGFloat(ABAppearance.shared.effectiveGlassIntensity == .solid ? 0.0 : ABSurface.card(ABAppearance.shared.effectiveTransparency))
+        let bg = NSColor.white.withAlphaComponent(alpha).cgColor
+        controlsCardView?.layer?.backgroundColor = bg
+        for holder in pillHolders {
+            holder.layer?.backgroundColor = bg
+        }
     }
 
     private func makeSingleLayerActionButton(title: String, symbol: String, fillColor: NSColor, action: Selector) -> NSView {
@@ -396,7 +410,8 @@ final class WebcamControlPanel: NSObject {
     private func wrapControlPill(_ button: NSButton) -> NSView {
         let holder = NSView()
         holder.wantsLayer = true
-        holder.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.card)).cgColor
+        holder.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.card(ABAppearance.shared.effectiveTransparency))).cgColor
+        pillHolders.append(holder)
         holder.layer?.cornerRadius = 8
         holder.layer?.borderWidth = 0.75
         holder.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor

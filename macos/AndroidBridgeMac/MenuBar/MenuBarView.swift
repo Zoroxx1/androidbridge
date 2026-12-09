@@ -487,7 +487,7 @@ struct MenuBarView: View {
             .frame(height: 58)
             .background(
                 ZStack {
-                    shape.fill(Color.white.opacity(ABSurface.card * mult))
+                    shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
                     shape.fill(
                         LinearGradient(
                             colors: [hue.opacity(0.30 * mult), hue.opacity(0.16 * mult)],
@@ -551,7 +551,7 @@ struct MenuBarView: View {
             .frame(height: 70)
             .background(
                 ZStack {
-                    shape.fill(Color.white.opacity(ABSurface.card * mult))
+                    shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
                     shape.fill(
                         LinearGradient(
                             colors: [hue.opacity(0.24 * mult), hue.opacity(0.12 * mult)],
@@ -622,7 +622,7 @@ struct MenuBarView: View {
             .frame(height: 36)
             .background(
                 ZStack {
-                    shape.fill(Color.white.opacity(ABSurface.card * mult))
+                    shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
                     shape.fill(
                         LinearGradient(
                             colors: [hue.opacity(0.18 * mult), hue.opacity(0.08 * mult)],
@@ -673,7 +673,7 @@ struct MenuBarView: View {
                 .padding(.horizontal, ABSpace.s)
                 .frame(maxWidth: .infinity)
                 .frame(height: 34)
-                .background(shape.fill(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier)))
+                .background(shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier)))
                 .clipShape(shape)
                 .rimHighlight(ABRadius.control)
                 .contentShape(shape)

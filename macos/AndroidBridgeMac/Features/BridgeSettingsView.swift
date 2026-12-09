@@ -830,6 +830,35 @@ private struct AppearanceAndLayoutTabView: View {
             Text(glassStyleCaption)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+                .opacity(0.35)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Text("Transparency")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 90, alignment: .leading)
+                    Slider(value: $appearance.transparency, in: 0.20...0.95, step: 0.01)
+                        .disabled(appearance.effectiveGlassIntensity == .solid)
+                    Text("\(Int((appearance.transparency * 100).rounded()))%")
+                        .font(.system(.callout, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 40, alignment: .trailing)
+                    if abs(appearance.transparency - 0.60) > 0.01 {
+                        Button("Default") {
+                            appearance.transparency = 0.60
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                Text("Controls wallpaper see-through (20–95%). Message text and file grids keep a 16% minimum fill for legibility.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1012,7 +1041,7 @@ private struct AppearanceAndLayoutTabView: View {
         .frame(width: 372)
         .background(
             RoundedRectangle(cornerRadius: ABRadius.window, style: .continuous)
-                .fill(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier))
+                .fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
         )
         .rimHighlight(ABRadius.window, topOpacity: 0.24)
     }
@@ -1089,7 +1118,7 @@ private struct AppearanceAndLayoutTabView: View {
         .frame(height: height)
         .background(
             ZStack {
-                shape.fill(Color.white.opacity(ABSurface.card * mult))
+                shape.fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * mult))
                 shape.fill(
                     LinearGradient(
                         colors: [hue.opacity(0.28 * mult), hue.opacity(0.14 * mult)],
@@ -1160,7 +1189,7 @@ private struct AppearanceAndLayoutTabView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
-                .fill(Color.white.opacity(ABSurface.chrome * appearance.surfaceOpacityMultiplier))
+                .fill(Color.white.opacity(ABSurface.base(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
                 .overlay(
                     RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
                         .strokeBorder(

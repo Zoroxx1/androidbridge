@@ -640,7 +640,7 @@ private struct NotificationsCenterView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .background(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier), in: Capsule())
+        .background(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier), in: Capsule())
         .overlay(
             Group {
                 if let tint {
@@ -741,7 +741,7 @@ private struct NotificationsCenterView: View {
             HStack(alignment: .top, spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
-                        .fill(Color.white.opacity(ABSurface.card * appearance.surfaceOpacityMultiplier))
+                        .fill(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
                         .frame(width: 28, height: 28)
                         .overlay(
                             RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
@@ -896,7 +896,7 @@ private struct NotificationsCenterView: View {
             }
         }
         .padding(12)
-        .abSurfaceCard(cornerRadius: 14)
+        .abSurfaceCard(cornerRadius: 14, isContent: true)
         .abHoverLift(scale: 1.006)
     }
 
