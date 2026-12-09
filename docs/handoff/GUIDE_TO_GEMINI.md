@@ -2600,3 +2600,156 @@ Return the trimmed string or `nil`. Then have `sendAndroidKeyEvent` **call the h
 With `display_id` resolved, R3's gate gains one line: on the **first** DeX drag of a cast session, the log must show a non-`-1` `display_id` and `countSource` from that drag. If it still shows `-1`, the resolver is querying too early — not an R3 bug, and do not work around it inside R3.
 
 Everything else in `dca5db8` §4 and §5 stands. Order: `display_id` fix → R3 → R4 → R5 → R6, gates per commit.
+# PHASE 4 — the seven fixes: verdicts first, then commit plan
+
+Cast/DeX/drag work is **paused at `aac91e3`**. R3–R6 stay unbuilt and unblocked; nothing below touches `CastProfileTable`, `ScrcpyProcessGroup`, `AdbTransportCoordinator`, `CastPacer`, `DragBridgeController`, `CastControlBar`, or `ScreenMirrorWindow`. `Perfect 2` is untouched.
+
+Two of the seven are **impossible as asked** and I say so first so no one builds them. Three are **smaller than they look**. Two are real work.
+
+| # | Ask | Verdict |
+|---|---|---|
+| 1 | SMS read state + Liquid Glass Messages UI | **Partly.** Read state: yes. *Writing* read state: only if we are the default SMS app. Unread **receive-side** is fine. |
+| 2 | Windows stay on the current full-screen Space | **Yes**, and the root cause is narrower than you think |
+| 3 | Persistent endpoint + auto-reconnect | **Yes**, both sides |
+| 4 | Menu bar cleanup | **Yes**, trivial — do it first, it de-risks the rest |
+| 5a | Dialing vs answered | **No**, not exactly — but "honest dialing" is achievable |
+| 5b | Stuck banner / missed IDLE | **Yes**, properly |
+| 5c | Two-way **cellular** call audio | **No.** Not on non-rooted Android. VoIP: yes. |
+| 6 | Send Tab / Firefox | **Yes**, and the `-1743` fix is signing, not AppleScript |
+| 7 | Real Liquid Glass everywhere | **Yes**, and the reason it looks flat is a specific mistake |
+
+## 1. SMS — read state, threads, and the honest limit
+
+**(a) Schema.** `SmsHandler.queryBox` projection gains `_ID`, `THREAD_ID`, `READ`, `TYPE`, `DATE_SENT`. Plus `Telephony.Sms.PERSON` is not needed (we resolve contacts already).
+
+```
+sms_history frame gains: message_id, thread_id, read (bool), direction (in|out|draft)
+new frame  SMS_READ_STATE  {thread_id, read}        ← phone → Mac
+new frame  SMS_MARK_READ   {thread_id | message_ids} ← Mac → phone
+new frame  SMS_THREADS     {thread_id, address, contact_name, snippet, unread_count, last_ts}  ← optional, for the list view
+```
+
+`Packet.kt`: three new constants, no signature changes to existing frames. Old Macs ignore unknown types — confirm the Mac-side dispatcher drops unknown `type` silently (it does; `switch` default falls through to `NSLog`).
+
+**(b) The limit you must accept.** `Telephony.Sms.READ` is readable with `READ_SMS`. **Writing** `content://sms` was closed to non-default apps in Android 4.4 and is fully blocked on 10+ — a `ContentResolver.update()` on `Telephony.Sms.CONTENT_URI` from a non-default-SMS app returns **0 rows affected and does not throw**. So "Mark all as read" from the Mac silently does nothing unless one of these is true:
+
+1. we hold `RoleManager.ROLE_SMS` (default SMS app) — **do not ask for this**; taking the role means we must implement full SMS sending/receiving UI and we would break Samsung Messages;
+2. we route the tap through the user: deep-link to the thread (`Intent.ACTION_VIEW` + `content://mms-sms/conversations/<thread_id>`), let One UI mark it read, then re-query and sync back. **Two taps, always correct.** This is the recommendation.
+
+So the feature is: **authoritative read state flows phone → Mac; the Mac never lies about having changed it.** Show real unread dots, and make "Mark all as read" a *sync* button that opens the thread(s) and re-reads. Log `sms_mark_read outcome=delegated|blocked` so it is never a silent no-op.
+
+**(c) Also missing today, and it matters more than the glass:** history is capped at 500 rows *per box* with `ORDER BY date DESC`, so a busy phone silently shows a truncated thread with no marker. Send `sms_history_truncated {box, shown, total_probe}` (one `COUNT(*)` per box) and render "earlier messages not loaded" rather than a fake conversation start. Grouping must key on `thread_id`, not on address — group MMS has multiple senders per thread and address-keyed grouping splits conversations.
+
+**(d) The UI.** Apple-Messages layout in SwiftUI, with the glass layered *on top of* a solid content layer (see §7 — never glass-on-glass):
+
+- `ScrollView` + `LazyVStack`, date dividers computed on *local* calendar days from `timestamp`, sticky via `pinnedViews: [.sectionHeaders]`.
+- Bubble: right-aligned tinted for `out`, left-aligned neutral for `in`, tail via `UnevenRoundedRectangle`, max width 72 % of the pane. Consecutive same-sender messages within 2 min collapse into a group (tail only on the last).
+- Unread: 7 pt red dot to the left of the row + `.bold()` body, driven by `read == false && direction == "in"`. Never a count beside every row — one dot.
+- Timestamps: time under the last bubble of a group only, plus a separator on day change. Do not put a timestamp on every message; that is the single biggest "not Apple Messages" tell.
+- `.glassEffect(.regular.interactive(), in: .capsule)` on the composer and the toolbar only. Bubbles stay solid — Apple's own Messages bubbles are not glass, and making them glass destroys legibility on a photo background. This is the one place I will overrule "make everything glass".
+
+## 2. Full-screen Space switching — the cause is two lines, not the collection behavior
+
+Your diagnosis is close but the `collectionBehavior` is not the culprit; `.managed` + `.fullScreenPrimary` + `.participatesInCycle` is the **correct** set for a normal app window. Two other things force the Space change:
+
+- `NSRunningApplication.current.activate(options: [.activateAllWindows])` — `.activateAllWindows` literally means "bring every window of this app to the front", so WindowServer must move to whichever Space holds them, or drag the user out of full screen to show them all. **Delete it.**
+- `NSApp.setActivationPolicy(.regular)` **while a full-screen app is frontmost**. Changing activation policy rebuilds the app's window-server space membership; done at the wrong moment it kicks the user out of the full-screen Space. This is the real reason it happens "sometimes" and especially on first window open after launch.
+
+**The pattern that works:**
+
+```swift
+// One collectionBehavior for EVERY window, set in one place. Divergence is what
+// puts windows on different Spaces.
+window.collectionBehavior = [.moveToActiveSpace, .managed, .fullScreenPrimary, .participatesInCycle]
+```
+
+- `.moveToActiveSpace` = "if I must appear, come to where the user already is" — this is the whole fix.
+- **Never** `.canJoinAllSpaces` on a window that also has `.fullScreenPrimary`: they conflict and produce exactly the "window half on the desktop, half over the full-screen app" artifact.
+- Activation: `window.makeKeyAndOrderFront(nil)` then `NSApp.activate(ignoringOtherApps: true)` **only**. If you need macOS 14+, `NSApp.activate()`.
+- **Utilities should not be `NSWindow` at all.** `WebcamControlPanel`, `DragReadyChip`, `CastControlBar`, call HUD → `NSPanel` with `styleMask [.titled, .nonactivatingPanel, .fullSizeContentView]`, `isFloatingPanel = true`, `level = .floating`, `becomesKeyOnlyIfNeeded = true`, `hidesOnDeactivate = false`, and `collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]`. A non-activating panel joins the full-screen Space as an auxiliary window **without** an activation-policy change and without stealing focus. That is the correct AppKit answer for "floats over a full-screen app".
+- **Activation policy discipline:** start `.accessory`. Flip to `.regular` only when a *document-style* window (Mirror, SMS, Files, Settings) is presented, and do it **before** the window is ordered front, never while it is already on screen. Flip back on last close (you already do). Never call `setActivationPolicy` from a notification handler while the frontmost app is full-screen.
+- Delete `.activateAllWindows` from `restoreMinimizedWindowsIfNeeded` too — it is the same bug in the "reopen from Dock" path.
+
+**Gate:** open every window type while Safari is full-screen; the user stays in Safari's Space; the window appears over it; no Space switch; windows never split across Spaces.
+
+## 3. Reconnect — the phone is the side that actually needs fixing
+
+**Mac side (small):**
+- Persist `(host, port, deviceName, pairedAt)` in UserDefaults under `lastEndpoint` and seed `endpoint` at init, before mDNS resolves. That alone kills "re-enter the IP after every rebuild".
+- Reconnect triggers: `NSWorkspace.shared.notificationCenter` `didWakeNotification`, `screensDidWakeNotification`, `NWPathMonitor` (`path.status == .satisfied` transitions), and mDNS re-resolution. Each calls the existing `reconnect()`.
+- Backoff: keep 3 s for the first 12 attempts, then **cap at 10 s, not 20**, and reset the counter on any successful `pair_ok`/`status`. 20 s is why it "feels dead".
+- Menu bar staleness: you already noted device/battery only update on `:8765`. Add a `pollStatus()` on a 20 s `Timer` that runs **only while disconnected-or-idle and only when the endpoint is cached** — cheap, and it makes the menu bar honest instead of frozen.
+
+**Android side (the real bug):** after a distance drop, the *phone* never re-initiates because there is nothing telling it the link went away. Two mechanisms, both cheap:
+- `ConnectivityManager.registerDefaultNetworkCallback` → on `onAvailable`/`onLinkPropertiesChanged`, if `BridgeService` is running and a paired Mac host is known, kick a reconnect attempt (WS to the last Mac IP, and NSD re-register). One callback, no polling.
+- A `BOOT_COMPLETED` (`RECEIVE_BOOT_COMPLETED`) receiver that restarts `BridgeService` if the SMS/Calls/Notifications features were enabled — right now a reboot leaves the service down until the app is opened.
+- Keep the existing `wifiLock`; add `SoftwareKeyboard`-style… no — the one thing missing is **`PowerManager.WakeLock` acquisition around the reconnect attempt** so a retry during Doze is not delayed by minutes. Hold it 15 s only.
+- **Do not** add `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` silently. Offer it in Settings with an explanation; silent request is a Play policy problem and the user rightly distrusts it.
+
+## 4. Menu bar — do this first, it is the cheapest win
+
+- Move the six toggles to `BridgeSettingsView` under a "Features" section, bound to the **same** `BridgeSettingsStore` properties. Do not create new state; the menu bar keeps showing status dots, not switches.
+- Bottom row: five `.buttonStyle(.plain)` + `.abLiquidGlass(cornerRadius: 8, interactive: true)` chips in an `HStack`, `Reconnect` calls `connection.reconnect()` (**delete the `Restart` path entirely** — a restart that drops the whole service is not a reconnect).
+- One disagreement: you asked for **Quit in yellow**. macOS convention is red for destructive, and yellow reads as "warning/degraded" next to the status dots. I would use `.red` for Quit and **amber for Unpair** (which is the genuinely destructive one — it costs the user a re-pair). Your call; say the word and I will spec yellow.
+- Keep the popover's `.glassEffect(..., interactive: false)` on the **container** and `interactive: true` on the buttons — that is correct, not a bug (see §7).
+
+## 5. Calls
+
+**5a — "answered" is not observable without the default-dialer role.** `CALL_STATE_OFFHOOK` fires at dial time and covers dialing + active + hold. `PreciseCallState` is `@hide` and reflection to it is blocked by the non-SDK API list on modern Android. `InCallService` gives you exact `Call.Details` states — but it only binds if we are the **default dialer**, which we are not and should not be.
+
+What *is* reliable, and what I will spec: **you already have `NotificationListenerService`.** Samsung's InCallUI posts a persistent ongoing notification whose chronometer starts at connect. So:
+
+- `onCallOffhook` → emit `state: "dialing"` (not `"active"`), start the Mac timer in `.dialing` (elapsed shown greyed, no ticking colour).
+- `NotificationHandler` watches packages `com.samsung.android.incallui`, `com.android.dialer`, `com.google.android.dialer`; when the ongoing call notification appears **with** `extras[Notification.EXTRA_SHOW_CHRONOMETER] == true` or its `when` starts advancing, emit `state: "active"` → Mac switches the timer to running.
+- Fallback if NLS is off: after 8 s of OFFHOOK with audio mode `MODE_IN_CALL`, promote to `active` and log `call_phase source=timeout` so the log tells you it was a guess.
+- One honest cost: the chronometer heuristic mis-detects "answered by voicemail" as active. That is acceptable; a timer that starts at dial is not.
+
+**5b — stuck banner.** Two independent fixes:
+- Store the notification identifier (`call-<UUID>`) on `CallState`; `handleCallEnded()` calls `removeDeliveredNotifications(withIdentifiers:)` **and** `removePendingNotificationRequests(withIdentifiers:)`, then `CallState.shared.beginPhase(.idle)`. Also clear on `.idle` phase transitions generally, so a `stopAudio` without `call_ended` still cleans up.
+- **Watchdog for missed IDLE:** Android sends `call_state` heartbeat every 5 s while `callActiveOrRinging`. Mac: if no `call_state`/`call_ended` for 15 s while phase is `.ringing`/`.active`, force `.idle` and log `call_watchdog fired`. This is the fix for the whole class of "stuck", not just this instance.
+
+**5c — two-way cellular audio: no.** Be clear about why, because it is not a bug we can fix:
+- During a **cellular** call the modem owns the voice path. `MediaRecorder.AudioSource.VOICE_CALL` (downlink+uplink mix) requires `CAPTURE_AUDIO_OUTPUT`, which is a signature permission held only by system apps — unavailable to us on a retail Samsung device.
+- What actually happens with the current code if you wire `startAudio()` on accept: `AudioRecord` with `VOICE_COMMUNICATION` captures **the mic, not the far end**. So the Mac would hear the phone's mic (i.e. the user themselves) and the far end would hear nothing new. Then `MODE_IN_COMMUNICATION` + `isSpeakerphoneOn = true` moves the cellular audio to the loudspeaker, so the user loses earpiece privacy and the Mac still hears only the room. Net effect: worse call, no audio on the Mac.
+- macOS cannot be an HFP Hands-Free sink either — there is no public API to make a Mac accept an HFP connection as an audio endpoint (BlueZ's HFP profile has no CoreAudio equivalent). So the Bluetooth route is closed too.
+- **What works and is worth building:** the existing 16 kHz relay for **VoIP** apps (WhatsApp/Signal/Telegram), where audio is ordinary app audio on `MODE_IN_COMMUNICATION`. Wire `startAudio()` on accept **only when the call is not telephony** (we know: Samsung InCallUI present ⇒ telephony ⇒ relay disabled and the Mac shows a mic-muted state with the reason). That is honest, and it delivers the feature the user actually wants in the case where it is technically possible.
+- Optional, later: on Samsung `MODE_IN_COMMUNICATION` the call audio *is* routed to the app-visible path for some carrier/VoLTE configs — do not bet on it, and do not ship it as a promise.
+
+## 6. Send Tab — the `-1743` is a signing problem, and Firefox is an AX problem
+
+- **Root cause of the flakiness:** ad-hoc signing gives the binary a new code signature each build, so TCC sees a different app and revokes Automation/Accessibility. No AppleScript rewrite fixes that; it will reappear every build. **Fix: sign with a persistent self-signed or Developer ID identity** (`codesign -s "AndroidBridge Local" --deep`, identity kept in the login keychain). Then `-1743` appears once and stays granted. This is the single highest-value change in item 6 and it is not code.
+- **Reading the URL without Automation:** `AXUIElementCreateApplication(pid)` → focused window → walk to the first `AXWebArea` → `kAXURLAttribute`. Works on Safari and all Chromium browsers **and Firefox** (Gecko exposes `AXURL` on the web area), and it is gated by Accessibility, which this app already requires for its event tap. Costs no per-app script, no "Allow JavaScript from Apple Events" setting, no browser-specific branch.
+- **Order of attempts:** AX → AppleScript (existing scripts, kept as fallback) → window title (last resort, prefix-strip `" - Mozilla Firefox"`, `" - Google Chrome"`) → give up with a clear message. Never silently open a search engine.
+- **Bundle ids to add:** `org.mozilla.firefox`, `org.mozilla.firefoxdevelopernightly`, `app.zen-browser.zen`, plus `com.brave.Browser` variants. Drive the list from `NSWorkspace.shared.frontmostApplication` at capture time — do not enumerate installed apps.
+- **Delivery fix:** the current "prefer `adb shell am start` when `hasActiveDevice`" is backwards. Prefer the **`:8765` WS `handoff` frame** (zero adb, instant, no TCC), fall back to `am start` only if WS is down, and only then surface an error. Also: `am start -a android.intent.action.VIEW -d <url>` must be run as the *user* on the right display in DeX (`-d <displayId>`), which we now resolve (see the `display_id` work).
+
+## 7. Real Liquid Glass — you have the API, and one mistake is cancelling it
+
+`NSGlassEffectView` and `.glassEffect` are the real thing on macOS 26; they are already in the tree. The reason it still looks like flat frosted blur is **double blur**: `LiquidGlassStyle.swift:108` and `:240` set `NSVisualEffectView.material = .underWindowBackground` as the window background, and the glass is layered on top of *that*. Glass needs something with contrast behind it. Blur behind blur = grey mush, and no amount of `tintColor` fixes it.
+
+**The rule: exactly one blur per stack, and the window's own background is clear.**
+
+- **Window backdrop** (macOS 26+): `window.isOpaque = false`, `window.backgroundColor = .clear`, `hasShadow = true`, `.fullSizeContentView`, titlebar transparent, and the content root is an `NSGlassEffectView` (AppKit) or `.glassEffect` on the root container (SwiftUI). **Remove the `NSVisualEffectView`** in that path — keep it only in the `else` branch for macOS < 26.
+- **Cards/rows/chips**: solid or semi-opaque fill, no blur. Glass belongs to *chrome* (toolbars, composer, panels, buttons), not to content. Apple's own Messages/Notes do exactly this.
+- **`interactive: false`**: `.glassEffect(.regular.interactive())` adds hover/press response — correct for **buttons and toggles**, wrong for **containers, backdrops, and the popover shell** (interactive containers swallow hover and cost tracking areas). Your `MenuBarView` split is already right; don't "fix" it.
+- **`GlassEffectContainer`** is not optional for grouped glass: multiple `.glassEffect` siblings without a container each sample independently and produce the "each chip has its own halo" look. Wrap the button row in a container with a shared `spacing` so adjacent glass shapes merge like Apple's.
+- **Third-party Liquid Glass libraries: no.** They reimplement the look as shaders/Metal, so they cannot track the OS (parallax, lensing, accessibility "Reduce Transparency", increased contrast), and they will break on the next macOS release. We already have the first-party API; using a clone beside it would look *less* Apple, not more.
+- **Accessibility is not optional**: honour `NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency` → swap glass for `NSColor.windowBackgroundColor`. Ship this in the same commit as the glass, not later.
+
+**Commit order for §7:** window backdrop → container wrapping for grouped glass → reduce-transparency fallback → per-view `.interactive()` audit. Four small commits, no new dependency.
+
+## 8. Order of work, and what I want back
+
+Do them in this order — each one is independently revertable, and the early ones make the later ones easier to judge:
+
+1. **F1 — Menu bar cleanup (§4).** Trivial, zero risk, removes six toggles that otherwise confuse every later screen.
+2. **F2 — Space fix (§2).** `NSPanel` for utilities, `.moveToActiveSpace` everywhere, delete `.activateAllWindows`, policy discipline. This one *changes behaviour visibly*, so do it alone.
+3. **F3 — Signing identity + Send Tab (§6).** One command, then AX-based capture. Verify Firefox.
+4. **F4 — Reconnect (§3).** Mac persistence + triggers, then Android `NetworkCallback` + boot receiver.
+5. **F5 — Calls (§5a, §5b).** Dialing state, clearing notifications, watchdog. **Skip 5c for cellular**; VoIP relay gated separately.
+6. **F6 — SMS (§1).** Schema + threads + unread, "Mark as read" as delegated sync, truncation marker.
+7. **F7 — Liquid Glass (§7).** Last, because until §2 stops windows landing on the wrong Space, you cannot judge a visual pass.
+
+Report per step, and for F2 specifically: open each window type while Safari is full-screen and tell me whether the Space holds. That single test decides whether the AppKit pattern is right, and everything in F7 is wasted effort if it is wrong.
+
+One thing I need from you before F5: **is `NotificationListenerService` currently granted and enabled?** The answered-vs-dialing heuristic depends on it, and if it is off the fallback is the 8 s guess.
