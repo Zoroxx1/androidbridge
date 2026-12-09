@@ -84,15 +84,17 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
 struct LiquidGlassContainer<Content: View>: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    private let spacing: CGFloat
     private let content: () -> Content
 
-    init(@ViewBuilder content: @escaping () -> Content) {
+    init(spacing: CGFloat = 8, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
         self.content = content
     }
 
     var body: some View {
         if !reduceTransparency && contrast != .increased, #available(macOS 26.0, *) {
-            GlassEffectContainer {
+            GlassEffectContainer(spacing: spacing) {
                 content()
             }
         } else {

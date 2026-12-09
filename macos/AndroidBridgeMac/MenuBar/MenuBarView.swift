@@ -176,7 +176,10 @@ struct MenuBarView: View {
         }
         .padding(10)
         .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .abLiquidGlass(cornerRadius: 10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.green.opacity(0.28), lineWidth: 0.75)
+        )
     }
 
     private var callStatusSubtitle: String {
@@ -293,7 +296,11 @@ struct MenuBarView: View {
             }
         }
         .padding(8)
-        .abLiquidGlass(cornerRadius: 8)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+        )
     }
 
     // ------------------------------------------------------------ PAIRING
@@ -335,90 +342,92 @@ struct MenuBarView: View {
     // ------------------------------------------------------------ ACTION BUTTONS (80x44)
 
     private var quickActionsGrid: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                actionButton(
-                    title: "Mirror",
-                    symbol: "iphone",
-                    color: Color(red: 0.0, green: 0.537, blue: 0.482) // #00897B
-                ) {
-                    menuBar.closePopover()
-                    ScreenMirrorWindow.shared.requestStartAndShow()
+        LiquidGlassContainer(spacing: 8) {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    actionButton(
+                        title: "Mirror",
+                        symbol: "iphone",
+                        color: Color(red: 0.0, green: 0.537, blue: 0.482) // #00897B
+                    ) {
+                        menuBar.closePopover()
+                        ScreenMirrorWindow.shared.requestStartAndShow()
+                    }
+
+                    actionButton(
+                        title: "Messages",
+                        symbol: "message.fill",
+                        color: Color(red: 0.082, green: 0.396, blue: 0.753) // #1565C0
+                    ) {
+                        menuBar.openMessages()
+                    }
+
+                    actionButton(
+                        title: "Send File",
+                        symbol: "folder.fill",
+                        color: Color(red: 0.902, green: 0.318, blue: 0.0) // #E65100
+                    ) {
+                        menuBar.closePopover()
+                        FileTransfer.shared.pickAndSend()
+                    }
                 }
 
-                actionButton(
-                    title: "Messages",
-                    symbol: "message.fill",
-                    color: Color(red: 0.082, green: 0.396, blue: 0.753) // #1565C0
-                ) {
-                    menuBar.openMessages()
+                HStack(spacing: 8) {
+                    actionButton(
+                        title: notifStore.entries.isEmpty ? "Notifications" : "Alerts (\(notifStore.entries.count))",
+                        symbol: notifStore.entries.isEmpty ? "bell.fill" : "bell.badge.fill",
+                        color: Color(red: 0.416, green: 0.106, blue: 0.604) // #6A1B9A
+                    ) {
+                        menuBar.closePopover()
+                        NotificationsPanel.shared.show()
+                    }
+
+                    actionButton(
+                        title: "Calls",
+                        symbol: "phone.fill",
+                        color: Color(red: 0.180, green: 0.490, blue: 0.196) // #2E7D32
+                    ) {
+                        menuBar.closePopover()
+                        DialerPanel.shared.show()
+                    }
+
+                    actionButton(
+                        title: "Webcam",
+                        symbol: "camera.fill",
+                        color: Color(red: 0.157, green: 0.208, blue: 0.576) // #283593
+                    ) {
+                        menuBar.closePopover()
+                        WebcamControlPanel.shared.show()
+                    }
                 }
 
-                actionButton(
-                    title: "Send File",
-                    symbol: "folder.fill",
-                    color: Color(red: 0.902, green: 0.318, blue: 0.0) // #E65100
-                ) {
-                    menuBar.closePopover()
-                    FileTransfer.shared.pickAndSend()
-                }
-            }
+                HStack(spacing: 8) {
+                    actionButton(
+                        title: "DeX Cast",
+                        symbol: "desktopcomputer",
+                        color: Color(red: 0.16, green: 0.28, blue: 0.44)
+                    ) {
+                        menuBar.closePopover()
+                        ScreenMirrorWindow.shared.requestStartAndShow(dexMode: true)
+                    }
 
-            HStack(spacing: 8) {
-                actionButton(
-                    title: notifStore.entries.isEmpty ? "Notifications" : "Alerts (\(notifStore.entries.count))",
-                    symbol: notifStore.entries.isEmpty ? "bell.fill" : "bell.badge.fill",
-                    color: Color(red: 0.416, green: 0.106, blue: 0.604) // #6A1B9A
-                ) {
-                    menuBar.closePopover()
-                    NotificationsPanel.shared.show()
-                }
+                    actionButton(
+                        title: "Phone Files",
+                        symbol: "folder.badge.person.crop",
+                        color: Color(red: 0.0, green: 0.44, blue: 0.54)
+                    ) {
+                        menuBar.closePopover()
+                        PhoneFilesWindow.shared.show()
+                    }
 
-                actionButton(
-                    title: "Calls",
-                    symbol: "phone.fill",
-                    color: Color(red: 0.180, green: 0.490, blue: 0.196) // #2E7D32
-                ) {
-                    menuBar.closePopover()
-                    DialerPanel.shared.show()
-                }
-
-                actionButton(
-                    title: "Webcam",
-                    symbol: "camera.fill",
-                    color: Color(red: 0.157, green: 0.208, blue: 0.576) // #283593
-                ) {
-                    menuBar.closePopover()
-                    WebcamControlPanel.shared.show()
-                }
-            }
-
-            HStack(spacing: 8) {
-                actionButton(
-                    title: "DeX Cast",
-                    symbol: "desktopcomputer",
-                    color: Color(red: 0.16, green: 0.28, blue: 0.44)
-                ) {
-                    menuBar.closePopover()
-                    ScreenMirrorWindow.shared.requestStartAndShow(dexMode: true)
-                }
-
-                actionButton(
-                    title: "Phone Files",
-                    symbol: "folder.badge.person.crop",
-                    color: Color(red: 0.0, green: 0.44, blue: 0.54)
-                ) {
-                    menuBar.closePopover()
-                    PhoneFilesWindow.shared.show()
-                }
-
-                actionButton(
-                    title: "Send Tab",
-                    symbol: "safari.fill",
-                    color: Color(red: 0.09, green: 0.46, blue: 0.42)
-                ) {
-                    menuBar.closePopover()
-                    HandoffHandler.shared.sendActiveBrowserURLNow()
+                    actionButton(
+                        title: "Send Tab",
+                        symbol: "safari.fill",
+                        color: Color(red: 0.09, green: 0.46, blue: 0.42)
+                    ) {
+                        menuBar.closePopover()
+                        HandoffHandler.shared.sendActiveBrowserURLNow()
+                    }
                 }
             }
         }
@@ -530,34 +539,40 @@ struct MenuBarView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .abLiquidGlass(cornerRadius: 8)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+        )
     }
 
     // ------------------------------------------------------------ BOTTOM ROW & LIVE STATS
 
     private var bottomRow: some View {
-        HStack(spacing: 5) {
-            footerPillButton("Settings", tint: nil) {
-                menuBar.closePopover()
-                SettingsWindowController.shared.show()
-            }
+        LiquidGlassContainer(spacing: 5) {
+            HStack(spacing: 5) {
+                footerPillButton("Settings", tint: nil) {
+                    menuBar.closePopover()
+                    SettingsWindowController.shared.show()
+                }
 
-            footerPillButton("Pair QR", tint: nil) {
-                menuBar.closePopover()
-                QRPairingWindowController.shared.show()
-            }
+                footerPillButton("Pair QR", tint: nil) {
+                    menuBar.closePopover()
+                    QRPairingWindowController.shared.show()
+                }
 
-            footerPillButton("Reconnect", tint: Color(red: 0.0, green: 0.54, blue: 0.48)) {
-                connection.reconnect()
-            }
+                footerPillButton("Reconnect", tint: Color(red: 0.0, green: 0.54, blue: 0.48)) {
+                    connection.reconnect()
+                }
 
-            footerPillButton("Unpair", tint: .orange, textColor: .orange) {
-                connection.unpair()
-                ui.pairingCode = ""
-            }
+                footerPillButton("Unpair", tint: .orange, textColor: .orange) {
+                    connection.unpair()
+                    ui.pairingCode = ""
+                }
 
-            footerPillButton("Quit", tint: .red, textColor: .red) {
-                NSApplication.shared.terminate(nil)
+                footerPillButton("Quit", tint: .red, textColor: .red) {
+                    NSApplication.shared.terminate(nil)
+                }
             }
         }
         .frame(maxWidth: .infinity)

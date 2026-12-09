@@ -549,7 +549,7 @@ struct SmsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .abLiquidGlass(cornerRadius: 0)
+        .background(Color.primary.opacity(0.03))
     }
 
     private var suggestionsBar: some View {
@@ -652,51 +652,52 @@ struct SmsView: View {
         VStack(spacing: 0) {
             if let conversation = selected {
                 let headerTitle = ContactsStore.shared.contactName(for: conversation.id) ?? conversation.displayName
-                LiquidGlassContainer {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(headerTitle)
-                                .font(.system(size: 13, weight: .semibold))
-                            if headerTitle != conversation.id && !conversation.id.hasPrefix("thread-") {
-                                Text(conversation.id)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(headerTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                        if headerTitle != conversation.id && !conversation.id.hasPrefix("thread-") {
+                            Text(conversation.id)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        if unreadThreads.count > 1 || (!conversation.isRead && conversation.threadId > 0) {
-                            Button {
-                                if unreadThreads.count > 1 {
-                                    input.showUnreadSheet = true
-                                } else {
-                                    store.delegateMarkRead(threadIds: [conversation.threadId])
+                    }
+                    Spacer()
+                    LiquidGlassContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            if unreadThreads.count > 1 || (!conversation.isRead && conversation.threadId > 0) {
+                                Button {
+                                    if unreadThreads.count > 1 {
+                                        input.showUnreadSheet = true
+                                    } else {
+                                        store.delegateMarkRead(threadIds: [conversation.threadId])
+                                    }
+                                } label: {
+                                    Text(unreadThreads.count > 1 ? "Unread (\(unreadThreads.count))" : "Open on Phone")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .abLiquidGlass(cornerRadius: 12, isCapsule: true, interactive: true)
                                 }
+                                .buttonStyle(.plain)
+                                .help("Opens the thread on your phone to clear unread status (Android limits marking read to default SMS apps)")
+                            }
+                            Button {
+                                CallHandler.dialOut(number: conversation.id)
                             } label: {
-                                Text(unreadThreads.count > 1 ? "Unread (\(unreadThreads.count))" : "Open on Phone")
+                                Label("Call", systemImage: "phone.fill")
                                     .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4)
-                                    .abLiquidGlass(cornerRadius: 12, isCapsule: true, interactive: true)
+                                    .abLiquidGlass(cornerRadius: 12, isCapsule: true, tint: Color(red: 0.18, green: 0.49, blue: 0.20).opacity(0.8), interactive: true)
                             }
                             .buttonStyle(.plain)
-                            .help("Opens the thread on your phone to clear unread status (Android limits marking read to default SMS apps)")
                         }
-                        Button {
-                            CallHandler.dialOut(number: conversation.id)
-                        } label: {
-                            Label("Call", systemImage: "phone.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .abLiquidGlass(cornerRadius: 12, isCapsule: true, tint: Color(red: 0.18, green: 0.49, blue: 0.20).opacity(0.8), interactive: true)
-                        }
-                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .abLiquidGlass(cornerRadius: 0)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
                 Divider()
             }
 
@@ -756,7 +757,7 @@ struct SmsView: View {
 
             Divider()
 
-            LiquidGlassContainer {
+            LiquidGlassContainer(spacing: 8) {
                 HStack(spacing: 8) {
                     TextField("iMessage / SMS", text: $input.draft)
                         .textFieldStyle(.plain)

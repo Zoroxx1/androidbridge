@@ -175,11 +175,14 @@ final class ActiveCallHUD {
             let hosting = NSHostingController(rootView: ActiveCallHUDView())
             let p = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 290, height: 112),
-                styleMask: [.titled, .nonactivatingPanel, .hudWindow],
+                styleMask: [.titled, .nonactivatingPanel, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
             p.title = "AndroidBridge Call"
+            p.titleVisibility = .hidden
+            p.titlebarAppearsTransparent = true
+            LiquidGlassAppKit.configureGlassWindowAppearance(p)
             p.contentViewController = hosting
             p.isFloatingPanel = true
             p.level = .floating

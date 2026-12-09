@@ -121,7 +121,11 @@ struct BridgeSettingsView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .abLiquidGlass(cornerRadius: 10)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                    )
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
                 }
@@ -244,7 +248,11 @@ struct BridgeSettingsView: View {
                     .controlSize(.small)
                 }
                 .padding(10)
-                .abLiquidGlass(cornerRadius: 10, tint: .accentColor.opacity(0.18))
+                .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.75)
+                )
             }
 
             GroupBox("Stream Quality & Input") {

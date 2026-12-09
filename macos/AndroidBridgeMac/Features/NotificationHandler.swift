@@ -544,31 +544,29 @@ private struct NotificationsCenterView: View {
     }
 
     var body: some View {
-        LiquidGlassContainer {
-            VStack(spacing: 12) {
-                headerBar
-                if !store.phoneAccessGranted {
-                    permissionBanner
-                }
-                searchBar
-                if filteredEntries.isEmpty {
-                    emptyState
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 10) {
-                            ForEach(filteredEntries) { entry in
-                                notificationCard(entry)
-                            }
+        VStack(spacing: 12) {
+            headerBar
+            if !store.phoneAccessGranted {
+                permissionBanner
+            }
+            searchBar
+            if filteredEntries.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(filteredEntries) { entry in
+                            notificationCard(entry)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 16)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 16)
                 }
             }
-            .padding(.top, 8)
-            .frame(minWidth: 420, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
-            .abLiquidGlassWindow()
         }
+        .padding(.top, 8)
+        .frame(minWidth: 420, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
+        .abLiquidGlassWindow()
     }
 
     private var headerBar: some View {
@@ -586,45 +584,49 @@ private struct NotificationsCenterView: View {
                     .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .accentColor.opacity(0.45))
             }
             Spacer()
-            if !settings.mutedNotificationApps.isEmpty {
-                Button {
-                    ui.showMutedPopover.toggle()
-                } label: {
-                    Label("Muted (\(settings.mutedNotificationApps.count))", systemImage: "bell.slash.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .orange.opacity(0.35), interactive: true)
-                }
-                .buttonStyle(.plain)
-                .help("View or unmute silenced apps")
-                .popover(isPresented: $ui.showMutedPopover, arrowEdge: .bottom) {
-                    mutedAppsPopover
-                }
-            }
-            Button {
-                store.requestSyncNow()
-            } label: {
-                Label("Sync", systemImage: "arrow.clockwise")
-                    .font(.system(size: 11, weight: .semibold))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
-            }
-            .buttonStyle(.plain)
-            .help("Sync active notifications from phone")
+            LiquidGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    if !settings.mutedNotificationApps.isEmpty {
+                        Button {
+                            ui.showMutedPopover.toggle()
+                        } label: {
+                            Label("Muted (\(settings.mutedNotificationApps.count))", systemImage: "bell.slash.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .orange.opacity(0.35), interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .help("View or unmute silenced apps")
+                        .popover(isPresented: $ui.showMutedPopover, arrowEdge: .bottom) {
+                            mutedAppsPopover
+                        }
+                    }
+                    Button {
+                        store.requestSyncNow()
+                    } label: {
+                        Label("Sync", systemImage: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Sync active notifications from phone")
 
-            if !store.entries.isEmpty {
-                Button {
-                    store.clearAllLocal(alsoDismissOnPhone: true)
-                } label: {
-                    Text("Clear All")
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                    if !store.entries.isEmpty {
+                        Button {
+                            store.clearAllLocal(alsoDismissOnPhone: true)
+                        } label: {
+                            Text("Clear All")
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 14)
@@ -647,7 +649,12 @@ private struct NotificationsCenterView: View {
             }
             .controlSize(.small)
         }
-        .abLiquidGlassCard(cornerRadius: 12, padding: 10, tint: .orange.opacity(0.22))
+        .padding(10)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+        )
         .padding(.horizontal, 14)
     }
 
@@ -671,7 +678,11 @@ private struct NotificationsCenterView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .abLiquidGlass(cornerRadius: 10)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+        )
         .padding(.horizontal, 14)
     }
 
@@ -716,7 +727,7 @@ private struct NotificationsCenterView: View {
                         .font(.system(size: 20))
                         .foregroundStyle(Color.accentColor)
                         .frame(width: 34, height: 34)
-                        .abLiquidGlass(cornerRadius: 8)
+                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -765,68 +776,70 @@ private struct NotificationsCenterView: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                if let otp = entry.otp {
+            LiquidGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    if let otp = entry.otp {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(otp, forType: .string)
+                            ui.copiedOTPForID = entry.id
+                        } label: {
+                            Label(ui.copiedOTPForID == entry.id ? "Copied \(otp)" : "Copy \(otp)", systemImage: "key.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .green.opacity(0.45), interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(otp, forType: .string)
-                        ui.copiedOTPForID = entry.id
+                        store.sendAction(id: entry.id, action: "open")
                     } label: {
-                        Label(ui.copiedOTPForID == entry.id ? "Copied \(otp)" : "Copy \(otp)", systemImage: "key.fill")
-                            .font(.system(size: 11, weight: .semibold))
+                        Text("Open")
+                            .font(.system(size: 11, weight: .medium))
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, tint: .green.opacity(0.45), interactive: true)
+                            .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
                     }
                     .buttonStyle(.plain)
-                }
 
-                Button {
-                    store.sendAction(id: entry.id, action: "open")
-                } label: {
-                    Text("Open")
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
-                }
-                .buttonStyle(.plain)
-
-                if settings.notifShowQuickActions {
-                    if entry.hasReply {
-                        Button {
-                            if ui.replyingID == entry.id {
-                                ui.replyingID = nil
-                            } else {
-                                ui.replyingID = entry.id
-                                ui.replyDraft = ""
+                    if settings.notifShowQuickActions {
+                        if entry.hasReply {
+                            Button {
+                                if ui.replyingID == entry.id {
+                                    ui.replyingID = nil
+                                } else {
+                                    ui.replyingID = entry.id
+                                    ui.replyDraft = ""
+                                }
+                            } label: {
+                                Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
                             }
-                        } label: {
-                            Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
-                                .font(.system(size: 11, weight: .medium))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+
+                        ForEach(entry.actions.filter { !$0.localizedCaseInsensitiveContains("reply") }.prefix(2), id: \.self) { act in
+                            Button {
+                                store.sendAction(id: entry.id, action: act)
+                            } label: {
+                                Text(act)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
 
-                    ForEach(entry.actions.filter { !$0.localizedCaseInsensitiveContains("reply") }.prefix(2), id: \.self) { act in
-                        Button {
-                            store.sendAction(id: entry.id, action: act)
-                        } label: {
-                            Text(act)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .abLiquidGlass(cornerRadius: 8, isCapsule: true, interactive: true)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    Spacer()
                 }
-
-                Spacer()
             }
 
             if ui.replyingID == entry.id {
@@ -846,7 +859,12 @@ private struct NotificationsCenterView: View {
                 .padding(.top, 2)
             }
         }
-        .abLiquidGlassCard(cornerRadius: 14, padding: 12)
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.76), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+        )
     }
 
     private var mutedAppsPopover: some View {

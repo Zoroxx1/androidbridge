@@ -280,12 +280,16 @@ final class WebcamControlPanel: NSObject {
             controlsStack.bottomAnchor.constraint(equalTo: controlsInner.bottomAnchor, constant: -14),
         ])
 
-        let glassControlsCard = LiquidGlassAppKit.makeGlassContainer(
-            frame: .zero,
-            cornerRadius: 14,
-            contentView: controlsInner
-        )
+        let glassControlsCard = NSView()
+        glassControlsCard.wantsLayer = true
+        glassControlsCard.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.55).cgColor
+        glassControlsCard.layer?.cornerRadius = 14
+        glassControlsCard.layer?.borderWidth = 0.75
+        glassControlsCard.layer?.borderColor = NSColor.separatorColor.cgColor
         glassControlsCard.translatesAutoresizingMaskIntoConstraints = false
+        controlsInner.frame = glassControlsCard.bounds
+        controlsInner.autoresizingMask = [.width, .height]
+        glassControlsCard.addSubview(controlsInner)
 
         contentHost.addSubview(previewContainer)
         contentHost.addSubview(glassControlsCard)
