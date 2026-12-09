@@ -6,26 +6,32 @@ import UserNotifications
 ///
 /// - Handles `handoff_from_android` (and `handoff`) packets: posts a "Continue on Mac"
 ///   notification with an "Open" action and updates `HandoffState` for the Menu Bar popover.
-/// - Explicit one-shot `sendActiveBrowserURLNow()` replaces continuous 2s AppleScript polling (SEC-03).
-/// - FIX-RC2-8: Tracks last active browser across MenuBar focus shifts, surfaces AppleScript -1743
-///   Automation permission errors clearly, and delivers via ADB `am start` (BAL-exempt on Android 17)
-///   or Wi-Fi TLS when ADB is unavailable.
+/// - `sendActiveBrowserURLNow()` queries Accessibility first (`BrowserURLCapture`), then
+///   background-thread `NSAppleScript`, then window title parsing; prefers `:8765` WS
+///   `handoff_to_android` delivery first and falls back to ADB `am start --user 0`.
 @MainActor
 final class HandoffHandler {
     static let shared = HandoffHandler()
 
-    private nonisolated static let supportedBrowsers: [(bundleID: String, script: String)] = [
+    private nonisolated static let browserEntries: [(bundleID: String, script: String?)] = [
         ("com.apple.Safari", "tell application \"Safari\" to get URL of front document"),
         ("com.google.Chrome", "tell application \"Google Chrome\" to get URL of active tab of front window"),
+        ("com.google.Chrome.beta", "tell application \"Google Chrome Beta\" to get URL of active tab of front window"),
+        ("com.google.Chrome.canary", "tell application \"Google Chrome Canary\" to get URL of active tab of front window"),
         ("company.thebrowser.Browser", "tell application \"Arc\" to get URL of active tab of front window"),
         ("com.brave.Browser", "tell application \"Brave Browser\" to get URL of active tab of front window"),
+        ("com.brave.Browser.beta", "tell application \"Brave Browser Beta\" to get URL of active tab of front window"),
+        ("com.brave.Browser.nightly", "tell application \"Brave Browser Nightly\" to get URL of active tab of front window"),
         ("com.microsoft.edgemac", "tell application \"Microsoft Edge\" to get URL of active tab of front window"),
         ("com.vivaldi.Vivaldi", "tell application \"Vivaldi\" to get URL of active tab of front window"),
         ("com.operasoftware.Opera", "tell application \"Opera\" to get URL of active tab of front window"),
         ("com.kagi.kagimacOS", "tell application \"Orion\" to get URL of current tab of front window"),
+        ("org.mozilla.firefox", nil),
+        ("org.mozilla.firefoxdevelopernightly", nil),
+        ("app.zen-browser.zen", nil),
     ]
 
-    private nonisolated static let supportedBundleIDs: Set<String> = Set(supportedBrowsers.map(\.bundleID))
+    private nonisolated static let supportedBundleIDs: Set<String> = Set(browserEntries.map(\.bundleID))
 
     private var lastActiveBrowserBundleID: String?
     private var activateObserver: NSObjectProtocol?
@@ -80,7 +86,14 @@ final class HandoffHandler {
         UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 
-    /// Explicitly queries the last active / running browser tab once and opens it on Android.
+    private struct BrowserCandidate: Sendable {
+        let bundleID: String
+        let pid: pid_t
+        let script: String?
+    }
+
+    /// Explicitly captures the active browser tab (AX first, AppleScript off-main fallback, then title)
+    /// and sends it over `:8765` WS first, falling back to ADB `am start`.
     func sendActiveBrowserURLNow() {
         let wifiConnected: Bool
         if case .connected = ConnectionManager.shared.state {
@@ -95,27 +108,93 @@ final class HandoffHandler {
             return
         }
 
-        let runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        var candidates: [(bundleID: String, script: String)] = []
-
-        if let lastID = lastActiveBrowserBundleID,
-           runningIDs.contains(lastID),
-           let match = Self.supportedBrowsers.first(where: { $0.bundleID == lastID }) {
-            candidates.append(match)
-        }
-        if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-           let match = Self.supportedBrowsers.first(where: { $0.bundleID == frontID }),
-           !candidates.contains(where: { $0.bundleID == match.bundleID }) {
-            candidates.append(match)
-        }
-        for entry in Self.supportedBrowsers where runningIDs.contains(entry.bundleID) && !candidates.contains(where: { $0.bundleID == entry.bundleID }) {
-            candidates.append(entry)
+        let runningApps = NSWorkspace.shared.runningApplications
+        var runningByBundle: [String: pid_t] = [:]
+        for app in runningApps {
+            if let bid = app.bundleIdentifier, Self.supportedBundleIDs.contains(bid), runningByBundle[bid] == nil {
+                runningByBundle[bid] = app.processIdentifier
+            }
         }
 
+        var ordered: [BrowserCandidate] = []
+        func appendCandidate(bundleID: String?, pidOverride: pid_t? = nil) {
+            guard let bundleID,
+                  let entry = Self.browserEntries.first(where: { $0.bundleID == bundleID }),
+                  let pid = pidOverride ?? runningByBundle[bundleID],
+                  pid > 0,
+                  !ordered.contains(where: { $0.bundleID == bundleID }) else { return }
+            ordered.append(BrowserCandidate(bundleID: bundleID, pid: pid, script: entry.script))
+        }
+
+        // Order: 1. frontmost browser -> 2. last active browser -> 3. any running browser
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        appendCandidate(bundleID: frontApp?.bundleIdentifier, pidOverride: frontApp?.processIdentifier)
+        appendCandidate(bundleID: lastActiveBrowserBundleID)
+        for entry in Self.browserEntries {
+            appendCandidate(bundleID: entry.bundleID)
+        }
+
+        let frontBundle = frontApp?.bundleIdentifier
+        let frontPID = frontApp?.processIdentifier ?? 0
+        let orderedSnap = ordered
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = Self.resolveActiveTabInBackground(
+                candidates: orderedSnap,
+                frontBundleID: frontBundle,
+                frontPID: frontPID
+            )
+            Task { @MainActor in
+                switch outcome {
+                case .found(let tab):
+                    let host = tab.url.host ?? tab.url.absoluteString
+                    NSLog("AndroidBridge/Handoff: captured \(tab.method.rawValue) url from \(tab.bundleID)")
+                    HandoffHandler.shared.deliverURLToPhone(tab.url, host: host)
+                case .needsAccessibility:
+                    ConnectionManager.shared.recordActivity("Allow Accessibility for Send Tab in System Settings › Privacy & Security › Accessibility")
+                    if let prefURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                        NSWorkspace.shared.open(prefURL)
+                    }
+                case .needsAutomation:
+                    ConnectionManager.shared.recordActivity("Allow Browser Automation in System Settings › Privacy & Security › Automation")
+                    if let prefURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                        NSWorkspace.shared.open(prefURL)
+                    }
+                case .noPageFound:
+                    ConnectionManager.shared.recordActivity("Send Tab: Open an http/https webpage in Safari, Chrome, Firefox, Arc, Brave, or Edge first")
+                }
+            }
+        }
+    }
+
+    private enum CaptureOutcome: Sendable {
+        case found(BrowserURLCapture.CapturedTab)
+        case needsAccessibility
+        case needsAutomation
+        case noPageFound
+    }
+
+    nonisolated private static func resolveActiveTabInBackground(
+        candidates: [BrowserCandidate],
+        frontBundleID: String?,
+        frontPID: pid_t
+    ) -> CaptureOutcome {
+        let axTrusted = BrowserURLCapture.isAccessibilityTrusted()
+
+        // 1-3: Accessibility path (frontmost -> last active -> running)
+        if axTrusted {
+            for candidate in candidates {
+                if let tab = BrowserURLCapture.capture(bundleID: candidate.bundleID, pid: candidate.pid) {
+                    return .found(tab)
+                }
+            }
+        }
+
+        // 4: AppleScript fallback on background queue
         var sawAutomationDenied = false
-
         for candidate in candidates {
-            guard let script = NSAppleScript(source: candidate.script) else { continue }
+            guard let source = candidate.script,
+                  let script = NSAppleScript(source: source) else { continue }
             var errorDict: NSDictionary?
             let result = script.executeAndReturnError(&errorDict)
             if let errorDict {
@@ -125,40 +204,61 @@ final class HandoffHandler {
                 }
                 continue
             }
-            guard let raw = result.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  let parsed = URL(string: raw),
-                  let scheme = parsed.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let host = parsed.host,
-                  !host.isEmpty else {
-                continue
+            if let url = BrowserURLCapture.validWebURL(from: result.stringValue as CFTypeRef?) {
+                return .found(BrowserURLCapture.CapturedTab(url: url, bundleID: candidate.bundleID, method: .script))
             }
+        }
 
-            deliverURLToPhone(parsed, host: host, adbOnline: adbOnline)
+        // 5: Frontmost browser window title fallback
+        if let frontBundleID, frontPID > 0,
+           let tab = BrowserURLCapture.captureFromWindowTitle(bundleID: frontBundleID, pid: frontPID) {
+            return .found(tab)
+        }
+        if let first = candidates.first,
+           let tab = BrowserURLCapture.captureFromWindowTitle(bundleID: first.bundleID, pid: first.pid) {
+            return .found(tab)
+        }
+
+        if !axTrusted && !candidates.isEmpty {
+            return .needsAccessibility
+        }
+        if sawAutomationDenied {
+            return .needsAutomation
+        }
+        return .noPageFound
+    }
+
+    private func deliverURLToPhone(_ parsed: URL, host: String) {
+        // 1. Prefer existing :8765 TLS WebSocket (instant, zero ADB contention during wireless cast)
+        if ConnectionManager.shared.send(
+            type: .handoffToAndroid,
+            fields: ["url": parsed.absoluteString, "source": "mac"]
+        ) {
+            ConnectionManager.shared.recordActivity("Sent tab to phone: \(host)")
             return
         }
 
-        if sawAutomationDenied {
-            ConnectionManager.shared.recordActivity("Allow Browser Automation in System Settings › Privacy & Security › Automation")
-            if let prefURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
-                NSWorkspace.shared.open(prefURL)
-            }
-        } else {
-            ConnectionManager.shared.recordActivity("Send Tab: Open an http/https webpage in Safari, Chrome, Arc, Brave, or Edge first")
-        }
-    }
-
-    private func deliverURLToPhone(_ parsed: URL, host: String, adbOnline: Bool) {
+        // 2. Fallback: ADB am start --user 0 (with --display in DeX) when connected over USB/ADB
         let serial = TransferEngine.shared.currentActiveSerial
-        if adbOnline, !serial.isEmpty {
+        if TransferEngine.shared.hasActiveDevice, !serial.isEmpty {
             let urlString = parsed.absoluteString
             let adbPath = TransferEngine.resolveAdbPath()
+            let isDexActive = ScreenMirrorWindow.shared.isCasting && ScreenMirrorWindow.shared.activeDexMode
+            let cachedDid = CastControlBar.shared.cachedDexDisplayId
             // Single-quote escape for Android /system/bin/sh so '&', '?', ';' are never interpreted by sh (SEC-02).
             let safeSingleQuotedURL = "'" + urlString.replacingOccurrences(of: "'", with: "'\\''") + "'"
             DispatchQueue.global(qos: .userInitiated).async {
+                var args = ["-s", serial, "shell", "am", "start", "--user", "0"]
+                if isDexActive {
+                    let did = cachedDid ?? ScrcpyEnvironment.resolveDeXDisplayId(adbPath: adbPath, serial: serial)
+                    if let did, !did.isEmpty {
+                        args.append(contentsOf: ["--display", did])
+                    }
+                }
+                args.append(contentsOf: ["-a", "android.intent.action.VIEW", "-d", safeSingleQuotedURL])
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: adbPath)
-                p.arguments = ["-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", safeSingleQuotedURL]
+                p.arguments = args
                 p.standardOutput = Pipe()
                 p.standardError = Pipe()
                 do {
@@ -173,10 +273,6 @@ final class HandoffHandler {
             return
         }
 
-        ConnectionManager.shared.send(
-            type: .handoffToAndroid,
-            fields: ["url": parsed.absoluteString, "source": "mac"]
-        )
-        ConnectionManager.shared.recordActivity("Sent tab to phone: \(host)")
+        ConnectionManager.shared.recordActivity("Send Tab: Phone is offline")
     }
 }
