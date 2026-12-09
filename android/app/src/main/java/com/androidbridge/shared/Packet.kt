@@ -16,6 +16,9 @@ object Packet {
     const val SMS = "sms"
     const val SMS_HISTORY = "sms_history"
     const val SMS_HISTORY_DONE = "sms_history_done"
+    const val SMS_THREADS = "sms_threads"
+    const val SMS_READ_STATE = "sms_read_state"
+    const val SMS_TRUNCATED = "sms_truncated"
     const val INCOMING_CALL = "incoming_call"
     const val NOTIFICATION = "notification"
     const val NOTIF_REMOVED = "notif_removed"
@@ -55,6 +58,8 @@ object Packet {
     // Mac -> Android
     const val SEND_SMS = "send_sms"
     const val SYNC_SMS = "sync_sms"
+    const val SYNC_SMS_THREAD = "sync_sms_thread"
+    const val SMS_MARK_READ = "sms_mark_read"
     const val CALL_ACTION = "call_action"
     const val DIAL_OUT = "dial_out"
     const val NOTIF_ACTION = "notif_action"
