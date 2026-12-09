@@ -813,6 +813,10 @@ class MainActivity : Activity(), BridgeService.StatusListener {
     private fun hasFeaturePermission(feature: Feature): Boolean = when (feature) {
         Feature.NOTIFICATIONS -> notificationsAccessGranted()
         Feature.CLIPBOARD, Feature.SCREEN_MIRROR -> isAccessibilityEnabled()
+        Feature.CALLS -> {
+            val required = permissionsFor(feature).filter { it != Manifest.permission.BLUETOOTH_CONNECT }
+            required.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        }
         else -> {
             val perms = permissionsFor(feature)
             perms.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
@@ -894,10 +898,19 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
 
-        if (missing.isEmpty()) {
+        val requiredMissing = if (feature == Feature.CALLS) {
+            missing.filter { it != Manifest.permission.BLUETOOTH_CONNECT }
+        } else {
+            missing
+        }
+
+        if (requiredMissing.isEmpty()) {
             commitFeature(feature, statusView)
             if (feature == Feature.SCREEN_MIRROR) ensureAccessibilityThenCapture()
             if (feature == Feature.WEBCAM) ensureOverlayThenStartWebcam()
+            if (feature == Feature.CALLS && missing.contains(Manifest.permission.BLUETOOTH_CONNECT)) {
+                requestPermissions(missing.toTypedArray(), requestCodeFor(feature))
+            }
             return
         }
 
@@ -935,8 +948,12 @@ class MainActivity : Activity(), BridgeService.StatusListener {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         val feature = featureFor(requestCode) ?: return
-        val allGranted = grantResults.isNotEmpty() &&
-            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        val allGranted = if (feature == Feature.CALLS) {
+            // BLUETOOTH_CONNECT is optional (only needed for BT SCO VoIP routing).
+            hasFeaturePermission(Feature.CALLS)
+        } else {
+            grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        }
 
         if (allGranted) {
             val statusView = statusLabels[feature] ?: return
@@ -1042,14 +1059,26 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             Manifest.permission.SEND_SMS,
         )
 
-        Feature.CALLS -> arrayOf(
-            Manifest.permission.READ_CALL_LOG,
-            Manifest.permission.ANSWER_PHONE_CALLS,
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.READ_PHONE_STATE,
-            Manifest.permission.READ_CONTACTS,
-            Manifest.permission.RECORD_AUDIO,
-        )
+        Feature.CALLS -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.ANSWER_PHONE_CALLS,
+                Manifest.permission.CALL_PHONE,
+                Manifest.permission.READ_PHONE_STATE,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.ANSWER_PHONE_CALLS,
+                Manifest.permission.CALL_PHONE,
+                Manifest.permission.READ_PHONE_STATE,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.RECORD_AUDIO,
+            )
+        }
 
         Feature.NOTIFICATIONS -> emptyArray()
 

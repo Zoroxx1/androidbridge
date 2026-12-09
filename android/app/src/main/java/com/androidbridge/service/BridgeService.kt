@@ -745,6 +745,18 @@ class BridgeService : Service() {
         bindNotificationSink()
     }
 
+    fun onDialerNotificationPosted(key: String, ongoing: Boolean, hasChronometer: Boolean) {
+        if (feature(Feature.CALLS)) {
+            calls.onDialerNotificationPosted(key, ongoing, hasChronometer)
+        }
+    }
+
+    fun onDialerNotificationRemoved(key: String) {
+        if (feature(Feature.CALLS)) {
+            calls.onDialerNotificationRemoved(key)
+        }
+    }
+
     fun sendRawJson(rawJson: String) {
         if (connected) {
             connection.sendPacket(rawJson)

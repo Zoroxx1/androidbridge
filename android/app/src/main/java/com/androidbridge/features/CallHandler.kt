@@ -59,6 +59,16 @@ class CallHandler(
         private const val SAMPLE_RATE = 16_000
         private const val CHUNK_BYTES = 640 // 20ms @ 16kHz 16-bit mono
         private const val RING_DEBOUNCE_MS = 4_000L
+        private const val DIALING_TIMEOUT_MS = 8_000L
+        private const val HEARTBEAT_INTERVAL_MS = 5_000L
+    }
+
+    enum class CallPhase(val wireName: String) {
+        IDLE("idle"),
+        RINGING("ringing"),
+        DIALING("dialing"),
+        ACTIVE("active"),
+        HELD("held"),
     }
 
     private val appContext = context.applicationContext
@@ -91,6 +101,17 @@ class CallHandler(
     @Volatile
     private var emittedActiveNumber: String? = null
 
+    @Volatile
+    private var currentPhase: CallPhase = CallPhase.IDLE
+
+    @Volatile
+    private var hasSystemInCallNotification: Boolean = false
+
+    private val activeDialerKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var dialingTimeoutJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var scoStarted = false
+
     private val callGeneration = AtomicLong(0L)
     private val stateMutex = Mutex()
 
@@ -119,6 +140,114 @@ class CallHandler(
         lastCallEndedAt = System.currentTimeMillis()
     }
 
+    private fun transitionPhase(newPhase: CallPhase, source: String) {
+        val prev = currentPhase
+        if (prev != newPhase) {
+            currentPhase = newPhase
+            Log.i(TAG, "call_phase from=${prev.wireName} to=${newPhase.wireName} source=$source")
+        }
+        if (newPhase == CallPhase.DIALING) {
+            armDialingTimeout(callGeneration.get())
+        } else {
+            dialingTimeoutJob?.cancel()
+            dialingTimeoutJob = null
+        }
+        if (newPhase == CallPhase.IDLE) {
+            heartbeatJob?.cancel()
+            heartbeatJob = null
+        } else {
+            ensureHeartbeatRunning()
+        }
+    }
+
+    private fun armDialingTimeout(gen: Long) {
+        dialingTimeoutJob?.cancel()
+        dialingTimeoutJob = ioScope.launch {
+            kotlinx.coroutines.delay(DIALING_TIMEOUT_MS)
+            if (callGeneration.get() == gen && callActiveOrRinging && currentPhase == CallPhase.DIALING) {
+                transitionPhase(CallPhase.ACTIVE, "timeout")
+                emitPhaseStateLocked(CallPhase.ACTIVE, lastNumber ?: lastRingNumber ?: "")
+            }
+        }
+    }
+
+    private fun ensureHeartbeatRunning() {
+        if (heartbeatJob?.isActive == true) return
+        heartbeatJob = ioScope.launch {
+            while (isActive && callActiveOrRinging && currentPhase != CallPhase.IDLE) {
+                kotlinx.coroutines.delay(HEARTBEAT_INTERVAL_MS)
+                if (!callActiveOrRinging || currentPhase == CallPhase.IDLE) break
+                val num = lastNumber ?: lastRingNumber ?: ""
+                emitPhaseStateLocked(currentPhase, num, includePhoto = false)
+            }
+        }
+    }
+
+    private suspend fun emitPhaseStateLocked(phase: CallPhase, num: String, includePhoto: Boolean = true) {
+        stateMutex.withLock {
+            if (!callActiveOrRinging && phase != CallPhase.IDLE) return
+            sink.sendPacket(
+                Packet.build(
+                    Packet.TYPE to Packet.CALL_STATE,
+                    "state" to phase.wireName,
+                    "phase" to phase.wireName,
+                    "from" to num,
+                    "contact_name" to contactName(num),
+                    "contact_photo" to (if (includePhoto) contactPhoto(num) else ""),
+                ),
+            )
+        }
+    }
+
+    fun onDialerNotificationPosted(
+        key: String,
+        ongoing: Boolean,
+        hasChronometer: Boolean,
+    ) {
+        if (ongoing) {
+            activeDialerKeys.add(key)
+        } else {
+            activeDialerKeys.remove(key)
+        }
+        hasSystemInCallNotification = activeDialerKeys.isNotEmpty()
+        if (!enabled() || !callActiveOrRinging || !ongoing) return
+
+        val gen = callGeneration.get()
+        if (hasChronometer && (currentPhase == CallPhase.DIALING || currentPhase == CallPhase.RINGING || currentPhase == CallPhase.HELD)) {
+            transitionPhase(CallPhase.ACTIVE, "nls")
+            val num = lastNumber ?: lastRingNumber ?: ""
+            ioScope.launch {
+                if (callGeneration.get() == gen && callActiveOrRinging) {
+                    emitPhaseStateLocked(CallPhase.ACTIVE, num)
+                }
+            }
+        } else if (!hasChronometer && currentPhase == CallPhase.ACTIVE) {
+            transitionPhase(CallPhase.HELD, "nls")
+            val num = lastNumber ?: lastRingNumber ?: ""
+            ioScope.launch {
+                if (callGeneration.get() == gen && callActiveOrRinging) {
+                    emitPhaseStateLocked(CallPhase.HELD, num, includePhoto = false)
+                }
+            }
+        }
+    }
+
+    fun onDialerNotificationRemoved(key: String) {
+        activeDialerKeys.remove(key)
+        hasSystemInCallNotification = activeDialerKeys.isNotEmpty()
+        if (!hasSystemInCallNotification && callActiveOrRinging && hasPermission(Manifest.permission.READ_PHONE_STATE)) {
+            val isIdle = try {
+                @Suppress("DEPRECATION")
+                telephony.callState == TelephonyManager.CALL_STATE_IDLE
+            } catch (_: Throwable) {
+                false
+            }
+            if (isIdle) {
+                onCallIdle(source = "nls")
+            }
+        }
+    }
+
     private fun nextOrCurrentCallGeneration(): Long {
         if (!callActiveOrRinging) {
             emittedActiveForCurrentCall = false
@@ -132,6 +261,7 @@ class CallHandler(
         if (enabled()) {
             val gen = nextOrCurrentCallGeneration()
             callActiveOrRinging = true
+            transitionPhase(CallPhase.RINGING, "state")
             val resolved = number?.takeIf { it.isNotEmpty() } ?: lastNumber
             val now = System.currentTimeMillis()
             val isDuplicate = (now - lastRingAt < RING_DEBOUNCE_MS) &&
@@ -139,6 +269,7 @@ class CallHandler(
             if (!isDuplicate) {
                 lastRingAt = now
                 if (!resolved.isNullOrEmpty()) {
+                    lastNumber = resolved
                     lastRingNumber = resolved
                 }
                 emitIncomingCall(resolved, gen)
@@ -150,15 +281,23 @@ class CallHandler(
         if (!enabled()) return
         val gen = nextOrCurrentCallGeneration()
         callActiveOrRinging = true
+        // F5a: Always start OFFHOOK in dialing; NLS chronometer (primary) or 8s safety net promotes to active.
+        val phaseToEmit = if (currentPhase == CallPhase.ACTIVE || currentPhase == CallPhase.HELD) {
+            currentPhase
+        } else {
+            transitionPhase(CallPhase.DIALING, "state")
+            CallPhase.DIALING
+        }
         val directNum = lastNumber?.takeIf { it.isNotEmpty() }
             ?: lastRingNumber?.takeIf { it.isNotEmpty() }
         ioScope.launch {
-            emitActiveCallState(gen, directNum, retryOutgoingLookup = directNum == null)
+            emitOffhookCallState(gen, phaseToEmit, directNum, retryOutgoingLookup = directNum == null)
         }
     }
 
-    private suspend fun emitActiveCallState(
+    private suspend fun emitOffhookCallState(
         gen: Long,
+        phase: CallPhase,
         directNum: String?,
         retryOutgoingLookup: Boolean,
     ) {
@@ -173,7 +312,7 @@ class CallHandler(
             if (num.isNotEmpty()) {
                 lastNumber = num
             }
-            if (emittedActiveForCurrentCall && num == emittedActiveNumber) {
+            if (emittedActiveForCurrentCall && num == emittedActiveNumber && currentPhase == phase) {
                 return
             }
             if (num.isEmpty() && retryOutgoingLookup) {
@@ -184,7 +323,8 @@ class CallHandler(
             sink.sendPacket(
                 Packet.build(
                     Packet.TYPE to Packet.CALL_STATE,
-                    "state" to "active",
+                    "state" to phase.wireName,
+                    "phase" to phase.wireName,
                     "from" to num,
                     "contact_name" to contactName(num),
                     "contact_photo" to contactPhoto(num),
@@ -201,12 +341,14 @@ class CallHandler(
                     if (callGeneration.get() != gen || !callActiveOrRinging) return
                     lastNumber = lateNum
                     if (emittedActiveNumber != lateNum) {
+                        val cur = currentPhase
                         emittedActiveForCurrentCall = true
                         emittedActiveNumber = lateNum
                         sink.sendPacket(
                             Packet.build(
                                 Packet.TYPE to Packet.CALL_STATE,
-                                "state" to "active",
+                                "state" to cur.wireName,
+                                "phase" to cur.wireName,
                                 "from" to lateNum,
                                 "contact_name" to contactName(lateNum),
                                 "contact_photo" to contactPhoto(lateNum),
@@ -218,9 +360,12 @@ class CallHandler(
         }
     }
 
-    private fun onCallIdle() {
-        val wasActive = callActiveOrRinging || isAudioActive
+    private fun onCallIdle(source: String = "state") {
+        val wasActive = callActiveOrRinging || isAudioActive || currentPhase != CallPhase.IDLE
         callActiveOrRinging = false
+        activeDialerKeys.clear()
+        hasSystemInCallNotification = false
+        transitionPhase(CallPhase.IDLE, source)
         clearCallIdentifiers()
         callGeneration.incrementAndGet()
         stopAudioRelay()
@@ -229,7 +374,7 @@ class CallHandler(
             ioScope.launch {
                 stateMutex.withLock {
                     sink.sendPacket(Packet.build(Packet.TYPE to Packet.CALL_ENDED))
-                    Log.d("CallHandler", "Call ended — notified Mac")
+                    Log.d("CallHandler", "Call ended ($source) — notified Mac")
                     onCallEnded()
                 }
             }
@@ -403,6 +548,7 @@ class CallHandler(
             val gen = callGeneration.incrementAndGet()
             lastNumber = cleaned
             callActiveOrRinging = true
+            transitionPhase(CallPhase.DIALING, "state")
             ioScope.launch {
                 stateMutex.withLock {
                     if (callGeneration.get() != gen || !callActiveOrRinging) return@withLock
@@ -410,6 +556,7 @@ class CallHandler(
                         Packet.build(
                             Packet.TYPE to Packet.CALL_STATE,
                             "state" to "dialing",
+                            "phase" to "dialing",
                             "from" to cleaned,
                             "contact_name" to contactName(cleaned),
                             "contact_photo" to contactPhoto(cleaned),
@@ -440,6 +587,7 @@ class CallHandler(
             Log.i(TAG, "accepted from Mac")
             val gen = nextOrCurrentCallGeneration()
             val num = lastRingNumber ?: lastNumber ?: ""
+            transitionPhase(CallPhase.DIALING, "state")
             ioScope.launch {
                 stateMutex.withLock {
                     if (callGeneration.get() != gen) return@withLock
@@ -448,7 +596,8 @@ class CallHandler(
                     sink.sendPacket(
                         Packet.build(
                             Packet.TYPE to Packet.CALL_STATE,
-                            "state" to "active",
+                            "state" to "dialing",
+                            "phase" to "dialing",
                             "from" to num,
                             "contact_name" to contactName(num),
                             "contact_photo" to contactPhoto(num),
@@ -463,6 +612,9 @@ class CallHandler(
 
     private fun endOrDeclineCall() {
         callActiveOrRinging = false
+        activeDialerKeys.clear()
+        hasSystemInCallNotification = false
+        transitionPhase(CallPhase.IDLE, "state")
         clearCallIdentifiers()
         callGeneration.incrementAndGet()
         stopAudioRelay()
@@ -486,6 +638,16 @@ class CallHandler(
         synchronized(audioLock) {
             if (!callActiveOrRinging) {
                 Log.d(TAG, "Ignoring startAudioRelay while call is idle")
+                return
+            }
+            if (hasSystemInCallNotification) {
+                Log.i(TAG, "Gating mic relay: SIM/InCallUI telephony call is active")
+                sink.sendPacket(
+                    Packet.build(
+                        Packet.TYPE to Packet.AUDIO_STOP,
+                        "reason" to "sim_call_active",
+                    ),
+                )
                 return
             }
             if (audioJob != null || audioRecord != null) return
@@ -583,14 +745,38 @@ class CallHandler(
 
         audioTrack = track
         try {
+            val hasBtPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+            val hasScoTarget = hasBtPermission && hasBluetoothScoDevice()
+            if (hasScoTarget) {
+                @Suppress("DEPRECATION")
+                audioManager.startBluetoothSco()
+                @Suppress("DEPRECATION")
+                audioManager.isBluetoothScoOn = true
+                scoStarted = true
+            }
+            // Ordering rule: startBluetoothSco() MUST run before MODE_IN_COMMUNICATION.
             if (audioManager.mode != AudioManager.MODE_IN_CALL) {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             }
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = true
+            if (!hasScoTarget) {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = true
+            }
         } catch (_: Throwable) {
         }
         track.play()
+    }
+
+    private fun hasBluetoothScoDevice(): Boolean {
+        return try {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+                dev.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    dev.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun stopAudioRelay() {
@@ -630,6 +816,13 @@ class CallHandler(
     private fun resetPhoneAudioRoutingIfNeeded() {
         try {
             audioManager.isMicrophoneMute = false
+            if (scoStarted) {
+                @Suppress("DEPRECATION")
+                audioManager.isBluetoothScoOn = false
+                @Suppress("DEPRECATION")
+                audioManager.stopBluetoothSco()
+                scoStarted = false
+            }
             @Suppress("DEPRECATION")
             audioManager.isSpeakerphoneOn = false
             if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {

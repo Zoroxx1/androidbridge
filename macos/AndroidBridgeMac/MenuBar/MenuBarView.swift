@@ -108,7 +108,12 @@ struct MenuBarView: View {
                         .lineLimit(1)
                     Text(callStatusSubtitle)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(callState.phase == .dialing ? Color.secondary.opacity(0.75) : .secondary)
+                    if callState.isMicUnavailableForSim {
+                        Text("Mic unavailable during SIM call")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
             }
@@ -177,8 +182,9 @@ struct MenuBarView: View {
     private var callStatusSubtitle: String {
         switch callState.phase {
         case .ringing: return callState.callerNumber.isEmpty ? "Incoming call…" : "Incoming · \(callState.callerNumber)"
-        case .dialing: return "Calling… \(callState.callerNumber)"
+        case .dialing: return callState.callerNumber.isEmpty ? "Calling… 00:00" : "Calling… 00:00 · \(callState.callerNumber)"
         case .active: return "On Call · \(callState.formattedDuration)"
+        case .held: return "On Hold · \(callState.formattedDuration)"
         case .idle: return ""
         }
     }

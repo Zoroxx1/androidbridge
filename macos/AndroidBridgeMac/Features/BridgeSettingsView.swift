@@ -205,6 +205,20 @@ struct BridgeSettingsView: View {
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+
+            GroupBox("Call Audio Handoff") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("During calls, send Mac audio to:", selection: $settings.callAudioFallback) {
+                        Text("Built-in Speakers (Auto duck earbuds)").tag("builtin")
+                        Text("Keep Current Output").tag("keep")
+                    }
+                    Text("When your phone takes an active SIM call, Mac audio ducks out cleanly so multipoint earbuds don't strand Mac playback, then restores when the call ends.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 

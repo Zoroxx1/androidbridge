@@ -136,7 +136,7 @@ enum FeatureRouter {
             CallHandler.handleAudioStart()
 
         case PacketType.audioStop.rawValue:
-            CallHandler.stopAudio()
+            CallHandler.handleAudioStop(json)
 
         // Notifications ---------------------------------------------------
         case PacketType.notification.rawValue:

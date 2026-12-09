@@ -12,6 +12,7 @@ final class CallState: ObservableObject {
         case dialing
         case ringing
         case active
+        case held
     }
 
     static let shared = CallState()
@@ -22,6 +23,10 @@ final class CallState: ObservableObject {
     @Published var callerPhoto: NSImage?
     @Published var elapsedSeconds: Int = 0
     @Published var isMuted: Bool = false
+    @Published var isMicUnavailableForSim: Bool = false
+
+    var activeCallNotificationId: String?
+    var lastCallPacketAt: Date = Date()
 
     var isRinging: Bool { phase == .ringing }
     var isCallVisible: Bool { phase != .idle }
@@ -33,21 +38,29 @@ final class CallState: ObservableObject {
     }
 
     private var timer: Timer?
+    private var watchdogTimer: Timer?
 
     private init() {}
 
     func beginPhase(_ newPhase: Phase, name: String? = nil, number: String? = nil, photo: NSImage? = nil) {
         if newPhase == .idle {
             stopTimer()
+            stopWatchdog()
+            clearDeliveredCallBannerIfNeeded()
             elapsedSeconds = 0
             isMuted = false
+            isMicUnavailableForSim = false
             callerName = ""
             callerNumber = ""
             callerPhoto = nil
             phase = .idle
+            AudioHandoffCoordinator.shared.onCallPhaseChanged(.idle, isRelayAudio: false)
             ActiveCallHUD.shared.hide()
             return
         }
+
+        lastCallPacketAt = Date()
+        startWatchdogIfNeeded()
 
         let incomingNumber = number?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let incomingName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -55,7 +68,7 @@ final class CallState: ObservableObject {
         let numberChanged = (!incomingNumber.isEmpty && !callerNumber.isEmpty && !Self.numbersMatch(incomingNumber, callerNumber))
             || (numberProvided && incomingNumber.isEmpty && !callerNumber.isEmpty)
         let isNewCallStart = (phase == .idle)
-            || (newPhase == .dialing && phase != .dialing)
+            || (newPhase == .dialing && phase != .dialing && phase != .active && phase != .held)
             || (newPhase == .ringing && phase != .ringing)
 
         if isNewCallStart || numberChanged {
@@ -73,27 +86,63 @@ final class CallState: ObservableObject {
         switch newPhase {
         case .active:
             if timer == nil {
-                elapsedSeconds = 0
                 timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                     Task { @MainActor in
                         self?.elapsedSeconds += 1
                     }
                 }
             }
+            AudioHandoffCoordinator.shared.onCallPhaseChanged(.active, isRelayAudio: CallHandler.isAudioActive)
+            ActiveCallHUD.shared.show()
+        case .held:
+            stopTimer()
+            AudioHandoffCoordinator.shared.onCallPhaseChanged(.held, isRelayAudio: CallHandler.isAudioActive)
             ActiveCallHUD.shared.show()
         case .dialing:
             stopTimer()
             elapsedSeconds = 0
             isMuted = false
+            AudioHandoffCoordinator.shared.onCallPhaseChanged(.dialing, isRelayAudio: CallHandler.isAudioActive)
             ActiveCallHUD.shared.show()
         case .ringing:
             stopTimer()
             elapsedSeconds = 0
             isMuted = false
+            AudioHandoffCoordinator.shared.onCallPhaseChanged(.ringing, isRelayAudio: CallHandler.isAudioActive)
             ActiveCallHUD.shared.show()
         case .idle:
             break
         }
+    }
+
+    func noteCallPacketActivity() {
+        lastCallPacketAt = Date()
+    }
+
+    private func clearDeliveredCallBannerIfNeeded() {
+        guard let bannerId = activeCallNotificationId else { return }
+        activeCallNotificationId = nil
+        let center = UNUserNotificationCenter.current()
+        center.removeDeliveredNotifications(withIdentifiers: [bannerId])
+        center.removePendingNotificationRequests(withIdentifiers: [bannerId])
+    }
+
+    private func startWatchdogIfNeeded() {
+        guard watchdogTimer == nil else { return }
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.phase != .idle else { return }
+                if Date().timeIntervalSince(self.lastCallPacketAt) >= 15.0 {
+                    NSLog("AndroidBridge/Call: call_watchdog fired after 15s silence — forcing idle")
+                    CallHandler.handleCallEnded()
+                }
+            }
+        }
+    }
+
+    private func stopWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
     }
 
     private static func numbersMatch(_ a: String, _ b: String) -> Bool {
@@ -170,12 +219,19 @@ private struct ActiveCallHUDView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(call.callerName.isEmpty ? (call.callerNumber.isEmpty ? "Call" : call.callerNumber) : call.callerName)
-                        .font(.system(size: 13, weight: .bold))
-                        .lineLimit(1)
-                    Text(statusLine)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(call.callerName.isEmpty ? (call.callerNumber.isEmpty ? "Call" : call.callerNumber) : call.callerName)
+                            .font(.system(size: 13, weight: .bold))
+                            .lineLimit(1)
+                        Text(statusLine)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(call.phase == .dialing ? Color.secondary.opacity(0.75) : .secondary)
+                        if call.isMicUnavailableForSim {
+                            Text("Mic unavailable during SIM call")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 Spacer()
             }
@@ -244,8 +300,9 @@ private struct ActiveCallHUDView: View {
     private var statusLine: String {
         switch call.phase {
         case .ringing: return "Incoming call…"
-        case .dialing: return "Calling…"
+        case .dialing: return "Calling… 00:00"
         case .active: return "On Call · \(call.formattedDuration)"
+        case .held: return "On Hold · \(call.formattedDuration)"
         case .idle: return ""
         }
     }
@@ -302,9 +359,11 @@ enum CallHandler {
         )
     }
 
-    /// Handles `{"type":"call_state","state":"dialing"|"ringing"|"active",...}` from Android.
+    /// Handles `{"type":"call_state","state":...,"phase":"dialing"|"ringing"|"active"|"held"|"idle",...}` from Android.
     static func handleCallState(_ json: [String: Any]) {
-        let stateStr = Packet.string(json, "state")
+        CallState.shared.noteCallPacketActivity()
+        let rawPhase = Packet.string(json, "phase")
+        let phaseStr = rawPhase.isEmpty ? Packet.string(json, "state") : rawPhase
         let from = Packet.string(json, "from")
         let name = Packet.string(json, "contact_name")
         let photoBase64 = Packet.string(json, "contact_photo")
@@ -314,14 +373,21 @@ enum CallHandler {
         let decodedPhoto: NSImage? = (!photoBase64.isEmpty ? Data(base64Encoded: photoBase64).flatMap { NSImage(data: $0) } : nil)
         let photo = decodedPhoto ?? (!from.isEmpty ? ContactsStore.shared.contactPhoto(for: from) : nil)
 
-        switch stateStr {
+        switch phaseStr {
         case "dialing":
             CallState.shared.beginPhase(.dialing, name: resolvedName, number: from, photo: photo)
         case "ringing":
+            let wasIdle = (CallState.shared.phase == .idle)
             CallState.shared.beginPhase(.ringing, name: resolvedName, number: from, photo: photo)
-            onIncomingCall?()
+            if wasIdle {
+                onIncomingCall?()
+            }
         case "active":
             CallState.shared.beginPhase(.active, name: resolvedName, number: from, photo: photo)
+        case "held":
+            CallState.shared.beginPhase(.held, name: resolvedName, number: from, photo: photo)
+        case "idle":
+            handleCallEnded()
         default:
             break
         }
@@ -329,6 +395,7 @@ enum CallHandler {
 
     /// Handles an inbound `incoming_call` frame.
     static func handle(_ json: [String: Any]) {
+        CallState.shared.noteCallPacketActivity()
         let from = Packet.string(json, "from")
         let name = Packet.string(json, "contact_name")
         let photoBase64 = Packet.string(json, "contact_photo")
@@ -338,6 +405,9 @@ enum CallHandler {
 
         CallState.shared.beginPhase(.ringing, name: title, number: from, photo: photo)
         onIncomingCall?()
+
+        let bannerId = "call-\(UUID().uuidString)"
+        CallState.shared.activeCallNotificationId = bannerId
 
         let content = UNMutableNotificationContent()
         content.title = "Incoming call"
@@ -351,7 +421,7 @@ enum CallHandler {
         }
 
         let request = UNNotificationRequest(
-            identifier: "call-\(UUID().uuidString)",
+            identifier: bannerId,
             content: content,
             trigger: nil
         )
@@ -379,7 +449,7 @@ enum CallHandler {
             fields: ["action": value]
         )
         if value == "accept" {
-            CallState.shared.beginPhase(.active)
+            CallState.shared.beginPhase(.dialing)
         } else {
             stopAudio()
             CallState.shared.beginPhase(.idle)
@@ -387,9 +457,18 @@ enum CallHandler {
     }
 
     static func handleAudioStart() {
+        CallState.shared.noteCallPacketActivity()
         if CallState.shared.phase == .ringing || CallState.shared.phase == .dialing {
             CallState.shared.beginPhase(.active)
         }
+    }
+
+    static func handleAudioStop(_ json: [String: Any]) {
+        CallState.shared.noteCallPacketActivity()
+        if Packet.string(json, "reason") == "sim_call_active" {
+            CallState.shared.isMicUnavailableForSim = true
+        }
+        stopAudio()
     }
 
     private nonisolated static func installMicTap(
