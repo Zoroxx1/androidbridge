@@ -1046,7 +1046,6 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     private func finalizeCastTeardown(synchronous: Bool, exitStatus: Int32, lastStderrLine: String?) {
         let wasDex = activeDexMode
         let serialSnap = activeSerial
-        let adbSnap = activeAdbPath
         let startedAt = activeStartedAt
         let wasUserStop = userRequestedStop
         let finishedGroup = activeProcessGroup

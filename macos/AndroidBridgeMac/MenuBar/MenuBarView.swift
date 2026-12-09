@@ -67,7 +67,7 @@ struct MenuBarView: View {
                 startPulse()
             }
         }
-        .onChange(of: callState.isRinging) { ringing in
+        .onChange(of: callState.isRinging) { _, ringing in
             if ringing {
                 startPulse()
             } else {

@@ -355,57 +355,19 @@ final class AppVisibilityCoordinator: NSObject {
         minSize: NSSize,
         initialSize: NSSize
     ) {
-        let keepFullSize = window.styleMask.contains(.fullSizeContentView)
-        if let panel = window as? NSPanel {
-            var mask: NSWindow.StyleMask = [.titled, .closable, .resizable, .nonactivatingPanel]
-            if keepFullSize {
-                mask.insert(.fullSizeContentView)
-            }
-            panel.styleMask = mask
-            panel.isFloatingPanel = true
-            panel.becomesKeyOnlyIfNeeded = true
-            panel.hidesOnDeactivate = false
-            panel.level = .floating
-            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-        } else {
-            var mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
-            if keepFullSize {
-                mask.insert(.fullSizeContentView)
-            }
-            window.styleMask = mask
-            window.level = .normal
-            window.collectionBehavior = [.managed, .moveToActiveSpace, .fullScreenPrimary, .participatesInCycle]
-        }
-        window.isReleasedWhenClosed = false
+        applyWindowBehavior(to: window, replaceStyleMask: true)
         window.minSize = minSize
-        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
 
         let hasSavedFrame = UserDefaults.standard.string(forKey: "NSWindow Frame \(autosaveName)") != nil
         if !hasSavedFrame {
             window.setContentSize(initialSize)
             window.center()
         }
-        window.setFrameAutosaveName(autosaveName)
-        register(window, autosaveName: nil, minSize: minSize)
+        register(window, autosaveName: autosaveName, minSize: minSize)
     }
 
     func register(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
-        if let panel = window as? NSPanel {
-            panel.styleMask.insert([.titled, .closable, .resizable, .nonactivatingPanel])
-            panel.isFloatingPanel = true
-            panel.becomesKeyOnlyIfNeeded = true
-            panel.hidesOnDeactivate = false
-            panel.level = .floating
-            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-        } else {
-            window.styleMask.insert([.titled, .closable, .miniaturizable, .resizable])
-            window.level = .normal
-            window.collectionBehavior = [.managed, .moveToActiveSpace, .fullScreenPrimary, .participatesInCycle]
-        }
-        window.isReleasedWhenClosed = false
-        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        applyWindowBehavior(to: window, replaceStyleMask: false)
         if let minSize {
             window.minSize = minSize
         }
@@ -423,6 +385,41 @@ final class AppVisibilityCoordinator: NSObject {
             nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.didDeminiaturizeNotification, object: window)
             nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.didBecomeKeyNotification, object: window)
         }
+    }
+
+    private func applyWindowBehavior(to window: NSWindow, replaceStyleMask: Bool) {
+        let keepFullSize = window.styleMask.contains(.fullSizeContentView)
+        if let panel = window as? NSPanel {
+            var baseMask: NSWindow.StyleMask = [.titled, .closable, .resizable, .nonactivatingPanel]
+            if keepFullSize {
+                baseMask.insert(.fullSizeContentView)
+            }
+            if replaceStyleMask {
+                panel.styleMask = baseMask
+            } else {
+                panel.styleMask.insert(baseMask)
+            }
+            panel.isFloatingPanel = true
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.hidesOnDeactivate = false
+            panel.level = .floating
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        } else {
+            var baseMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+            if keepFullSize {
+                baseMask.insert(.fullSizeContentView)
+            }
+            if replaceStyleMask {
+                window.styleMask = baseMask
+            } else {
+                window.styleMask.insert(baseMask)
+            }
+            window.level = .normal
+            window.collectionBehavior = [.managed, .moveToActiveSpace, .fullScreenPrimary, .participatesInCycle]
+        }
+        window.isReleasedWhenClosed = false
+        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     }
 
     func present(_ window: NSWindow, autosaveName: String? = nil, minSize: NSSize? = nil) {
