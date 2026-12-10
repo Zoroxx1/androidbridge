@@ -33,6 +33,7 @@ class BridgeAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "AndroidBridge/input"
         private const val COPY_FORWARD_COOLDOWN_MS = 1_500L
+        private const val SELECTION_STALE_MS = 10_000L
 
         @Volatile
         var instance: BridgeAccessibilityService? = null
@@ -109,6 +110,7 @@ class BridgeAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        lastSelectedText = null
         clipListener?.let { l ->
             try {
                 (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
@@ -126,46 +128,120 @@ class BridgeAccessibilityService : AccessibilityService() {
     private var lastCopyForwardAt = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    /** Last non-password highlighted selection captured from the Accessibility UI tree. */
+    @Volatile
+    private var lastSelectedText: String? = null
+    @Volatile
+    private var lastSelectionAt = 0L
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Background clipboard sync: detect copy-to-clipboard events so we can forward
-        // instantly even when OnPrimaryClipChangedListener is suppressed by OS background
-        // restrictions (Android 10–16 blocks background reads of primaryClip).
+        // Background clipboard sync: capture text selections from AccessibilityNodeInfo and
+        // forward when a Copy click or "Copied to clipboard" toast occurs, bypassing Android 10-17's
+        // ClipboardService focus restriction without continuous scraping or password-node reads.
         if (event == null) return
         if (BridgeService.instance?.isExternalCastActive() == true) return
         if (BridgeService.instance?.isConnected() != true) return
         if (!BridgePrefs.featureEnabled(this, Feature.CLIPBOARD)) return
-        if (System.currentTimeMillis() - lastCopyForwardAt < COPY_FORWARD_COOLDOWN_MS) return
 
-        val copied = when (event.eventType) {
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
+                captureSelectedTextFrom(event)
+            }
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
-                // System "Copied to clipboard" toast / notification.
-                event.text?.joinToString(" ")
-                    ?.contains("copied to clipboard", ignoreCase = true) == true
+                val isCopyToast = event.text?.joinToString(" ")?.let { t ->
+                    t.contains("copied to clipboard", ignoreCase = true) ||
+                        (t.contains("copied", ignoreCase = true) && t.contains("clipboard", ignoreCase = true))
+                } == true
+                if (isCopyToast) {
+                    forwardLastSelectedText()
+                }
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                // "Copy" button tapped — check the clicked view's label (never inspect password fields).
-                event.source?.let { src ->
-                    val isCopy = if (src.isPassword) {
-                        false
-                    } else {
-                        val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
-                        label.contains("copy", ignoreCase = true)
+                // "Copy" button tapped — never inspect password fields (SEC-04).
+                val isCopy = event.source?.let { src ->
+                    try {
+                        if (src.isPassword) {
+                            false
+                        } else {
+                            val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
+                            label.contains("copy", ignoreCase = true)
+                        }
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        try { src.recycle() } catch (_: Throwable) {}
                     }
-                    @Suppress("DEPRECATION")
-                    try { src.recycle() } catch (_: Throwable) {}
-                    isCopy
                 } ?: false
+                if (isCopy) {
+                    forwardLastSelectedText()
+                }
             }
-            else -> false
+            else -> Unit
+        }
+    }
+
+    /** Capture highlighted selection indices from the Accessibility node tree (or event indices). */
+    private fun captureSelectedTextFrom(event: AccessibilityEvent) {
+        val src = event.source
+        if (src != null) {
+            try {
+                if (src.isPassword) return
+                val rawText = src.text?.toString()
+                val nodeStart = src.textSelectionStart
+                val nodeEnd = src.textSelectionEnd
+                val extracted: String? = when {
+                    !rawText.isNullOrEmpty() && nodeStart >= 0 && nodeEnd > nodeStart -> {
+                        val lo = nodeStart.coerceIn(0, rawText.length)
+                        val hi = nodeEnd.coerceIn(lo, rawText.length)
+                        if (hi > lo) rawText.substring(lo, hi) else null
+                    }
+                    !rawText.isNullOrEmpty() && event.fromIndex >= 0 && event.toIndex > event.fromIndex -> {
+                        val lo = event.fromIndex.coerceIn(0, rawText.length)
+                        val hi = event.toIndex.coerceIn(lo, rawText.length)
+                        if (hi > lo) rawText.substring(lo, hi) else null
+                    }
+                    else -> null
+                }
+                val trimmed = extracted?.trim()
+                if (!trimmed.isNullOrEmpty() && trimmed.length <= 50_000) {
+                    lastSelectedText = trimmed
+                    lastSelectionAt = System.currentTimeMillis()
+                    Log.d(TAG, "captured selected text (${trimmed.length} chars)")
+                }
+            } finally {
+                @Suppress("DEPRECATION")
+                try { src.recycle() } catch (_: Throwable) {}
+            }
+            return
         }
 
-        if (copied) {
-            lastCopyForwardAt = System.currentTimeMillis()
-            onCopyDetected()
-            if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-                mainHandler.postDelayed({ onCopyDetected() }, 120L)
+        val joined = event.text?.joinToString("") ?: return
+        if (event.fromIndex >= 0 && event.toIndex > event.fromIndex) {
+            val lo = event.fromIndex.coerceIn(0, joined.length)
+            val hi = event.toIndex.coerceIn(lo, joined.length)
+            val trimmed = if (hi > lo) joined.substring(lo, hi).trim() else ""
+            if (trimmed.isNotEmpty() && trimmed.length <= 50_000) {
+                lastSelectedText = trimmed
+                lastSelectionAt = System.currentTimeMillis()
+                Log.d(TAG, "captured event selected text (${trimmed.length} chars)")
             }
         }
+    }
+
+    private fun forwardLastSelectedText() {
+        val now = System.currentTimeMillis()
+        if (now - lastCopyForwardAt < COPY_FORWARD_COOLDOWN_MS) return
+
+        val text = lastSelectedText
+        if (text != null) {
+            lastSelectedText = null
+            if (now - lastSelectionAt <= SELECTION_STALE_MS) {
+                lastCopyForwardAt = now
+                ClipboardHandler.instance?.onBackgroundClip(text)
+                return
+            }
+        }
+        // Fallback when focused in-app (or if OS grants focus briefly during copy)
+        onCopyDetected()
     }
 
     /** Triggered when a copy action is detected in the background: read clipboard & forward. */
