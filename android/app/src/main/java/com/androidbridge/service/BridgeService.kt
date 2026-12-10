@@ -430,6 +430,14 @@ class BridgeService : Service() {
         if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
     }
 
+    /** Called by ClipboardIME when the clipboard changes in the background (IMEs are exempt
+     * from Android 10–17's ClipboardService focus restriction). */
+    fun clipboardSyncFromIME(text: String) {
+        if (!feature(Feature.CLIPBOARD)) return
+        clipboard.onBackgroundClip(text)
+        recordActivity("Clipboard synced (IME)")
+    }
+
     fun packetSink(): Packet.Sink = connection
 
     // ------------------------------------------------------------- lifecycle
