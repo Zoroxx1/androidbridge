@@ -70,6 +70,28 @@ class ClipboardSyncActivity : Activity() {
         // Auto-finish after a short delay so the flash is imperceptible.
         finishRunnable = Runnable { finish() }
         finishHandler.postDelayed(finishRunnable, AUTO_FINISH_DELAY_MS)
+
+        // Delayed re-read: Android may not have committed the new clip to
+        // primaryClip yet when this activity starts. Retry after 150 ms.
+        val retryRunnable = Runnable {
+            val retryText = cm.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(this@ClipboardSyncActivity)
+                ?.toString()
+            if (retryText?.isNotEmpty() == true && retryText.isNotBlank()) {
+                BridgeService.instance?.let { service ->
+                    if (!service.isClipboardLoopBack(retryText.trim())) {
+                        service.clearClipboardLoopBack()
+                        if (service.isConnected()) {
+                            service.clipboardSyncFromIME(retryText.trim())
+                            Log.i(TAG, "auto-synced clipboard on retry (${retryText.length} chars)")
+                        }
+                    }
+                }
+            }
+        }
+        finishHandler.postDelayed(retryRunnable, 150L)
     }
 
     override fun onDestroy() {
