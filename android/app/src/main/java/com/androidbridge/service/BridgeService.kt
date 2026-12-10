@@ -12,6 +12,9 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -121,6 +124,8 @@ class BridgeService : Service() {
 
     private var scrcpyDisplayListener: DisplayManager.DisplayListener? = null
     private val scrcpyDisplayIds = mutableSetOf<Int>()
+    /** Pairs of (NetworkCallback, ConnectivityManager) for cleanup on destroy. */
+    private val networkCallbacks = mutableListOf<Pair<ConnectivityManager.NetworkCallback, ConnectivityManager>>()
 
     private val castWsDisconnectGraceTask = Runnable {
         wsCastStateActive = false
@@ -426,6 +431,29 @@ class BridgeService : Service() {
 
         mdns = MdnsManager(this)
 
+        // Re-register mDNS and bind TLS server socket on Wi-Fi/Hotspot connectivity so the Mac
+        // can re-discover the phone immediately after a network transition (spec §2.2).
+        val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val caps = cm?.getNetworkCapabilities(network) ?: return
+                // Only re-advertise on non-cellular networks (Wi-Fi / Ethernet / Hotspot).
+                if (caps.hasTransport(ConnectivityManager.TRANSPORT_WIFI) ||
+                    caps.hasTransport(ConnectivityManager.TRANSPORT_ETHERNET)) {
+                    mdns.registerService()
+                    connection.start()
+                    Log.i(TAG, "network available — re-registered mDNS + TLS socket")
+                }
+            }
+
+            override fun onLost(network: Network) {
+                Log.i(TAG, "network lost")
+            }
+        }
+        connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+        networkCallbacks.add(networkCallback to connectivityManager)
+
         connection = ConnectionManager(
             context = this,
             onPacket = { json ->
@@ -561,6 +589,11 @@ class BridgeService : Service() {
         calls.unregister()
         connection.stop()
         webRtc.stop()
+        // Unregister network change callbacks (spec §2.2).
+        for ((callback, cm) in networkCallbacks) {
+            cm.unregisterNetworkCallback(callback)
+        }
+        networkCallbacks.clear()
         mdns.unregisterService()
         fileScope.cancel()
 

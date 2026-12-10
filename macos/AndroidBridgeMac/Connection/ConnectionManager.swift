@@ -44,6 +44,14 @@ final class ConnectionManager: ObservableObject {
     private var retries = 0
     private var pendingPairingCode: String?
     private var handshaking = false
+    private var networkMonitor: SCNetworkReachability?
+    private var wakeObserver: NSObjectProtocol?
+
+    // Persisted last-known connection info (spec §2.2: zero-config reconnect)
+    private static let endpointHostKey = "last_endpoint_host"
+    private static let endpointPortKey = "last_endpoint_port"
+    private static let endpointLanHostsKey = "last_endpoint_lan_hosts"
+    private static let endpointPhoneNameKey = "last_endpoint_phone_name"
 
     private var uploadBytesWindow: Int = 0
     private var downloadBytesWindow: Int = 0
@@ -54,6 +62,16 @@ final class ConnectionManager: ObservableObject {
         isPaired = KeychainManager.isPaired
         phoneName = UserDefaults.standard.string(forKey: Self.phoneNameKey)
             ?? "Android phone"
+
+        // Load persisted endpoint for zero-config reconnect (spec §2.2)
+        let persistedPort = UserDefaults.standard.integer(forKey: Self.endpointPortKey)
+        if let host = UserDefaults.standard.string(forKey: Self.endpointHostKey),
+           persistedPort > 0 {
+            endpoint = (host, persistedPort)
+        }
+        phoneLanHosts = UserDefaults.standard.stringArray(forKey: Self.endpointLanHostsKey) ?? []
+
+        setupNetworkMonitoring()
 
         let nc = NotificationCenter.default
         let onAdbReady: @Sendable (Notification) -> Void = { [weak self] _ in
@@ -104,6 +122,68 @@ final class ConnectionManager: ObservableObject {
         webRtc.onSendSignaling = { [weak self] json in
             Task { @MainActor in self?.sendHandshakeOr(json) }
         }
+
+        setupNetworkMonitoring()
+    }
+
+    /// Monitors network interface changes (Wi-Fi/Hotspot connect/disconnect) and Mac wake
+    /// to trigger immediate reconnection attempts using the persisted endpoint (spec §2.2).
+    private func setupNetworkMonitoring() {
+        // Reachability flag changes on Wi-Fi / Hotspot / LAN transitions.
+        var context = SCNetworkReachabilityContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        if let reachability = SCNetworkReachabilityCreateWithName(nil, "captive.apple.com") {
+            networkMonitor = reachability
+            SCNetworkReachabilitySetCallback(reachability, { _, flags, info in
+                guard let info else { return }
+                let selfRef = Unmanaged<ConnectionManager>.fromOpaque(info).takeUnretainedValue()
+                Task { @MainActor in
+                    selfRef.handleNetworkChange(flags: flags)
+                }
+            }, &context)
+            SCNetworkReachabilitySetDispatchQueue(reachability, DispatchQueue.main)
+            SCNetworkReachabilitySetDispatchQueue(reachability, DispatchQueue.main)
+            _ = SCNetworkReachabilityScheduleWithRunLoop(reachability, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        }
+
+        // Mac wake from sleep: re-probe cached endpoint immediately.
+        wakeObserver = NotificationCenter.default.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if case .connected = self.state { return }
+                if self.retries > 0 { self.retries = 0 }
+                if let endpoint = self.endpoint {
+                    self.connectSocket(host: endpoint.host, port: endpoint.port)
+                } else {
+                    self.start()
+                }
+            }
+        }
+    }
+
+    private func handleNetworkChange(flags: SCNetworkReachabilityFlags) {
+        guard flags.contains(.reachable) else { return }
+        // Only act when we're not already connected or searching.
+        guard case .idle = state || (case .searching = state, socket == nil) else { return }
+        // Reset backoff on any network change — try cached endpoint immediately.
+        retries = 0
+        if let endpoint = endpoint {
+            connectSocket(host: endpoint.host, port: endpoint.port)
+        } else {
+            start()
+        }
+    }
+
+    /// Persists the last-known endpoint so reconnect can skip discovery (spec §2.2).
+    private func saveEndpoint() {
+        guard let endpoint else { return }
+        UserDefaults.standard.set(endpoint.host, forKey: Self.endpointHostKey)
+        UserDefaults.standard.set(endpoint.port, forKey: Self.endpointPortKey)
+        UserDefaults.standard.set(phoneLanHosts, forKey: Self.endpointLanHostsKey)
+        UserDefaults.standard.set(phoneName, forKey: Self.endpointPhoneNameKey)
     }
 
     // ------------------------------------------------------------- activity & throughput
@@ -213,6 +293,8 @@ final class ConnectionManager: ObservableObject {
     }
 
     func reconnect() {
+        retryTimer?.invalidate()
+        retryTimer = nil
         closeSocket()
         retries = 0
         state = .searching
@@ -237,6 +319,14 @@ final class ConnectionManager: ObservableObject {
         closeSocket()
         mdns.stop()
         webRtc.stop()
+        if let monitor = networkMonitor {
+            SCNetworkReachabilityUnscheduleFromRunLoop(monitor, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        }
+        networkMonitor = nil
+        if let observer = wakeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        wakeObserver = nil
         state = .idle
     }
 
@@ -331,8 +421,12 @@ final class ConnectionManager: ObservableObject {
             return
         }
 
-        let delay: TimeInterval = retries < 12 ? 3 : 20
+        // Cap backoff at 10 s with jitter (spec §2.2). First retry is immediate-ish (1s),
+        // then exponential backoff with jitter, never exceeding 10 s.
         retries += 1
+        let baseDelay = min(pow(2.0, Double(retries - 1)), 10.0)
+        let jitter = Double.random(in: 0.0...1.0)
+        let delay = min(baseDelay + jitter, 10.0)
         retryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.state == .searching, self.socket == nil else { return }
@@ -374,6 +468,8 @@ final class ConnectionManager: ObservableObject {
         handshakeTimeoutTimer = nil
         handshaking = false
         state = .connected(description: description)
+        saveEndpoint()
+        retries = 0
     }
 
     // ------------------------------------------------------------- outbound
@@ -474,6 +570,8 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func route(_ json: [String: Any]) {
+        // Reset reconnect backoff on any inbound packet (spec §2.2).
+        retries = 0
         switch Packet.type(json) {
 
         case PacketType.pairOk.rawValue:
