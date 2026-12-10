@@ -30,6 +30,8 @@ class BridgeAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "AndroidBridge/input"
+        private const val COPY_FORWARD_COOLDOWN_MS = 1_500L
+        private const val COPY_RETRY_DELAY_MS = 120L
 
         @Volatile
         var instance: BridgeAccessibilityService? = null
@@ -100,6 +102,8 @@ class BridgeAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        copyRetryRunnable = null
         clipListener?.let { l ->
             try {
                 (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
@@ -115,7 +119,10 @@ class BridgeAccessibilityService : AccessibilityService() {
     /** Cooldown so a single copy action doesn't trigger multiple forwards. */
     @Volatile
     private var lastCopyForwardAt = 0L
-    private const val COPY_FORWARD_COOLDOWN_MS = 1_500L
+
+    /** Main handler for delayed clipboard re-read after a Copy tap (UI may not have committed yet). */
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var copyRetryRunnable: (() -> Unit)? = null
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // Background clipboard sync: detect copy-to-clipboard events so we can forward
@@ -135,11 +142,17 @@ class BridgeAccessibilityService : AccessibilityService() {
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 // "Copy" button tapped — check the clicked view's label.
+                // SEC-04: never read password fields.
                 event.source?.let { src ->
-                    val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
-                    val isCopy = label.contains("copy", ignoreCase = true)
-                    src.recycle()
-                    isCopy
+                    if (src.isPassword) {
+                        src.recycle()
+                        false
+                    } else {
+                        val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
+                        val isCopy = label.contains("copy", ignoreCase = true)
+                        src.recycle()
+                        isCopy
+                    }
                 } ?: false
             }
             else -> false
@@ -147,7 +160,16 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         if (copied) {
             lastCopyForwardAt = System.currentTimeMillis()
+            // Read immediately (covers most cases), then retry after 120 ms in case the
+            // framework hasn't committed the new clip to primaryClip yet on this Copy tap.
             onCopyDetected()
+            copyRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+            copyRetryRunnable = {
+                if (System.currentTimeMillis() - lastCopyForwardAt >= COPY_FORWARD_COOLDOWN_MS) {
+                    onCopyDetected()
+                }
+            }
+            copyRetryRunnable?.let { mainHandler.postDelayed(it, COPY_RETRY_DELAY_MS) }
         }
     }
 
