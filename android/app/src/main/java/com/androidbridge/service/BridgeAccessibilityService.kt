@@ -9,6 +9,8 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -30,6 +32,7 @@ class BridgeAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "AndroidBridge/input"
+        private const val COPY_FORWARD_COOLDOWN_MS = 1_500L
 
         @Volatile
         var instance: BridgeAccessibilityService? = null
@@ -105,6 +108,7 @@ class BridgeAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         clipListener?.let { l ->
             try {
                 (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
@@ -120,7 +124,7 @@ class BridgeAccessibilityService : AccessibilityService() {
     /** Cooldown so a single copy action doesn't trigger multiple forwards. */
     @Volatile
     private var lastCopyForwardAt = 0L
-    private const val COPY_FORWARD_COOLDOWN_MS = 1_500L
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // Background clipboard sync: detect copy-to-clipboard events so we can forward
@@ -139,11 +143,16 @@ class BridgeAccessibilityService : AccessibilityService() {
                     ?.contains("copied to clipboard", ignoreCase = true) == true
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                // "Copy" button tapped — check the clicked view's label.
+                // "Copy" button tapped — check the clicked view's label (never inspect password fields).
                 event.source?.let { src ->
-                    val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
-                    val isCopy = label.contains("copy", ignoreCase = true)
-                    src.recycle()
+                    val isCopy = if (src.isPassword) {
+                        false
+                    } else {
+                        val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
+                        label.contains("copy", ignoreCase = true)
+                    }
+                    @Suppress("DEPRECATION")
+                    try { src.recycle() } catch (_: Throwable) {}
                     isCopy
                 } ?: false
             }
@@ -153,6 +162,9 @@ class BridgeAccessibilityService : AccessibilityService() {
         if (copied) {
             lastCopyForwardAt = System.currentTimeMillis()
             onCopyDetected()
+            if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                mainHandler.postDelayed({ onCopyDetected() }, 120L)
+            }
         }
     }
 
