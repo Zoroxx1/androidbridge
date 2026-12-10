@@ -17,8 +17,10 @@ import com.androidbridge.shared.BridgePrefs
 import com.androidbridge.shared.Feature
 
 /**
- * Zero-event AccessibilityService (SEC-04):
- * - Zero continuous UI event scraping (`onAccessibilityEvent` is a no-op).
+ * AccessibilityService (SEC-04):
+ * - Zero continuous UI event scraping: `onAccessibilityEvent` only handles copy-to-clipboard
+ *   detection (notification toast "Copied to clipboard" / Copy button click) for instant
+ *   background phone → Mac clipboard sync. No continuous window-content scraping.
  * - Uses `OnPrimaryClipChangedListener` gated by `EXTRA_IS_SENSITIVE`, timestamp dedupe,
  *   active connection, and user clipboard toggle.
  * - Gates touch/key/inspection helpers strictly behind `isMirrorInputAuthorized()` and
@@ -110,8 +112,49 @@ class BridgeAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    /** Cooldown so a single copy action doesn't trigger multiple forwards. */
+    @Volatile
+    private var lastCopyForwardAt = 0L
+    private const val COPY_FORWARD_COOLDOWN_MS = 1_500L
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Intentionally no-op: zero continuous UI-event scraping.
+        // Background clipboard sync: detect copy-to-clipboard events so we can forward
+        // instantly even when OnPrimaryClipChangedListener is suppressed by OS background
+        // restrictions (Android 10–16 blocks background reads of primaryClip).
+        if (event == null) return
+        if (BridgeService.instance?.isExternalCastActive() == true) return
+        if (BridgeService.instance?.isConnected() != true) return
+        if (!BridgePrefs.featureEnabled(this, Feature.CLIPBOARD)) return
+        if (System.currentTimeMillis() - lastCopyForwardAt < COPY_FORWARD_COOLDOWN_MS) return
+
+        val copied = when (event.eventType) {
+            AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
+                // System "Copied to clipboard" toast / notification.
+                event.text?.joinToString(" ")
+                    ?.contains("copied to clipboard", ignoreCase = true) == true
+            }
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                // "Copy" button tapped — check the clicked view's label.
+                event.source?.let { src ->
+                    val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
+                    val isCopy = label.contains("copy", ignoreCase = true)
+                    src.recycle()
+                    isCopy
+                } ?: false
+            }
+            else -> false
+        }
+
+        if (copied) {
+            lastCopyForwardAt = System.currentTimeMillis()
+            onCopyDetected()
+        }
+    }
+
+    /** Triggered when a copy action is detected in the background: read clipboard & forward. */
+    private fun onCopyDetected() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        tryReadAndForwardClipboard(cm)
     }
 
     private fun tryReadAndForwardClipboard(cm: ClipboardManager) {
