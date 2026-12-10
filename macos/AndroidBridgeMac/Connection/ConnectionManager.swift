@@ -609,6 +609,7 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func route(_ json: [String: Any]) {
+        retries = 0
         switch Packet.type(json) {
 
         case PacketType.pairOk.rawValue:
