@@ -61,6 +61,9 @@ class BridgeService : Service() {
     const val ACTION_START_MIRROR = "com.androidbridge.ACTION_START_MIRROR"
     const val ACTION_STOP_WEBCAM = "com.androidbridge.ACTION_STOP_WEBCAM"
     const val ACTION_SYNC_CLIPBOARD = "com.androidbridge.ACTION_SYNC_CLIPBOARD"
+    const val ACTION_CONNECT = "com.androidbridge.ACTION_CONNECT"
+    const val ACTION_DISCONNECT = "com.androidbridge.ACTION_DISCONNECT"
+    const val ACTION_OPEN_APP = "com.androidbridge.ACTION_OPEN_APP"
 
         private const val CONTACTS_RESYNC_MS = 5 * 60_000L
         private const val IDLE_TIMEOUT_MS = 60_000L
@@ -201,13 +204,33 @@ class BridgeService : Service() {
                     notifyStatus()
                 }
                 ACTION_SYNC_CLIPBOARD -> {
-                    // One-tap clipboard sync from the persistent notification —
-                    // works without opening AndroidBridge (spec §2.1 workaround for
-                    // Android 10–17 ClipboardService focus restriction).
+                    // One-tap clipboard sync from the persistent notification.
                     wakeFromIdle()
                     if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
                     recordActivity("Clipboard synced (notification)")
                     notifyStatus()
+                }
+                ACTION_CONNECT -> {
+                    wakeFromIdle()
+                    if (!connected) {
+                        connection.reconnect()
+                    }
+                    recordActivity("Connect tapped (notification)")
+                    notifyStatus()
+                }
+                ACTION_DISCONNECT -> {
+                    wakeFromIdle()
+                    if (connected) {
+                        connection.dropActive()
+                    }
+                    recordActivity("Disconnect tapped (notification)")
+                    notifyStatus()
+                }
+                ACTION_OPEN_APP -> {
+                    val openIntent = Intent(this, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    startActivity(openIntent)
+                    recordActivity("Open app tapped (notification)")
                 }
             }
         }
@@ -218,6 +241,15 @@ class BridgeService : Service() {
     fun statusText(): String = statusDetail
     fun isScreenMirrorRunning(): Boolean = mirror.isRunning()
     fun isWebcamRunning(): Boolean = webcam.isRunning()
+
+    /** Called by BridgeAccessibilityService when a copy event is detected — updates the
+     *  persistent notification to show "📋 Copied — syncing…" so the user knows it's
+     *  being handled automatically. */
+    fun notifyClipboardCopied() {
+        recordActivity("Clipboard copy detected — syncing…")
+        notifyStatus()
+    }
+
     fun startWebcam() {
         wakeFromIdle()
         if (mirror.isRunning()) {
@@ -550,6 +582,9 @@ class BridgeService : Service() {
             addAction(ACTION_START_MIRROR)
             addAction(ACTION_STOP_WEBCAM)
             addAction(ACTION_SYNC_CLIPBOARD)
+            addAction(ACTION_CONNECT)
+            addAction(ACTION_DISCONNECT)
+            addAction(ACTION_OPEN_APP)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(mirrorActionReceiver, mirrorFilter, Context.RECEIVER_NOT_EXPORTED)
@@ -998,42 +1033,56 @@ class BridgeService : Service() {
             .setOnlyAlertOnce(true)
 
         if (BridgePrefs.showQuickActionsInNotification(this)) {
+            // --- Connect / Disconnect ---
+            val connectIntent = PendingIntent.getBroadcast(
+                this, 10, Intent(ACTION_CONNECT).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val disconnectIntent = PendingIntent.getBroadcast(
+                this, 11, Intent(ACTION_DISCONNECT).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            // --- Send File ---
             val sendFileIntent = PendingIntent.getActivity(
-                this,
-                1,
+                this, 1,
                 Intent(this, MainActivity::class.java)
                     .putExtra("action", "send_file")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val secondActionIntent = PendingIntent.getBroadcast(
-                this,
-                2,
+
+            // --- Mirror / Webcam toggle ---
+            val mirrorIntent = PendingIntent.getBroadcast(
+                this, 2,
                 Intent(if (webcam.isRunning()) ACTION_STOP_WEBCAM else ACTION_START_MIRROR).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
+            // --- Sync Clipboard (notification tap) ---
+            val syncClipboardIntent = PendingIntent.getBroadcast(
+                this, 3, Intent(ACTION_SYNC_CLIPBOARD).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            // --- Open App ---
+            val openAppIntent = PendingIntent.getBroadcast(
+                this, 12, Intent(ACTION_OPEN_APP).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            @Suppress("DEPRECATION")
+            builder.addAction(0, if (connected) "🔌 Disconnect" else "🔗 Connect",
+                if (connected) disconnectIntent else connectIntent)
             @Suppress("DEPRECATION")
             builder.addAction(0, "📁 Send File", sendFileIntent)
             @Suppress("DEPRECATION")
-            builder.addAction(
-                0,
-                if (webcam.isRunning()) "📷 Stop Webcam" else "📱 Mirror",
-                secondActionIntent,
-            )
-            @Suppress("DEPRECATION")
-            builder.addAction(0, "⚙ Open", openIntent)
-
-            // One-tap clipboard sync — user pulls down notification shade and taps,
-            // no need to open AndroidBridge (spec §2.1 workaround).
-            val syncClipboardIntent = PendingIntent.getBroadcast(
-                this,
-                3,
-                Intent(ACTION_SYNC_CLIPBOARD).setPackage(packageName),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
+            builder.addAction(0,
+                if (webcam.isRunning()) "📷 Stop Webcam" else "📱 Mirror", mirrorIntent)
             @Suppress("DEPRECATION")
             builder.addAction(0, "📋 Sync Clipboard", syncClipboardIntent)
+            @Suppress("DEPRECATION")
+            builder.addAction(0, "⚙ Open App", openAppIntent)
         }
 
         return builder.build()

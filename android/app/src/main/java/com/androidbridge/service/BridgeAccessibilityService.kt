@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.androidbridge.features.ClipboardHandler
 import com.androidbridge.shared.BridgePrefs
 import com.androidbridge.shared.Feature
+import com.androidbridge.ui.ClipboardSyncActivity
 
 /**
  * AccessibilityService (SEC-04):
@@ -228,8 +229,14 @@ class BridgeAccessibilityService : AccessibilityService() {
         lastSelectedText = null
         lastCopyForwardAt = System.currentTimeMillis()
 
-        // Forward directly via the clipboard handler's send path (bypasses ClipboardManager read).
-        sendCapturedTextToMac(text)
+        // Update persistent notification so the user sees "Copied — syncing…"
+        BridgeService.instance?.notifyClipboardCopied()
+
+        // CRITICAL: We CANNOT read primaryClip from AccessibilityService — ClipboardService
+        // blocks it ("application is not in focus"). Instead, we launch ClipboardSyncActivity,
+        // a translucent activity that momentarily gains foreground focus, reads the clipboard
+        // legally, forwards it to the Mac, and finishes — all in ~200 ms, no user tap needed.
+        ClipboardSyncActivity.start(this)
     }
 
     /** Send captured text to the Mac over the existing TLS WebSocket. */

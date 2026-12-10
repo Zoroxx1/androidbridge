@@ -121,6 +121,16 @@
             android:resizeableActivity="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- Translucent auto-sync activity: launched by BridgeAccessibilityService when a
+             copy event is detected. Momentarily gains focus so ClipboardManager.readPrimaryClip()
+             is allowed by ClipboardService, forwards text to Mac, then finishes. -->
+        <activity
+            android:name=".ui.ClipboardSyncActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Private cache-backed ContentProvider for inbound clipboard images (no Gallery pollution). -->
         <provider
             android:name=".shared.ClipboardCacheProvider"
