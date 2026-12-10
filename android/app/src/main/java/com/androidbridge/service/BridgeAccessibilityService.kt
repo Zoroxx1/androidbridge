@@ -100,6 +100,12 @@ class BridgeAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastCopyForwardAt = 0L
 
+    /** Last text we sent FROM phone TO Mac — used to break Mac→Phone→Mac loops. */
+    @Volatile
+    private var lastSentToMacText: String? = null
+    @Volatile
+    private var lastSentToMacAt = 0L
+
     /** Main handler for delayed clipboard re-read after a Copy tap (foreground path). */
     private val mainHandler = Handler(Looper.getMainLooper())
     private var copyRetryRunnable: (() -> Unit)? = null
@@ -231,6 +237,12 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         // Update persistent notification so the user sees "Copied — syncing…"
         BridgeService.instance?.notifyClipboardCopied()
+
+        // Mark this text as outgoing (phone → Mac) so we don't loop back when Mac
+        // echoes it to the phone clipboard. ClipboardSyncActivity checks this before
+        // forwarding — if the clipboard matches what we just sent, it's a loop-back,
+        // not a new user copy, so we skip it.
+        BridgeService.instance?.markClipboardSentToMac(text)
 
         // CRITICAL: We CANNOT read primaryClip from AccessibilityService — ClipboardService
         // blocks it ("application is not in focus"). Instead, we launch ClipboardSyncActivity,

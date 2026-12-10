@@ -47,7 +47,13 @@ class ClipboardSyncActivity : Activity() {
 
         if (text.isNotEmpty() && text.isNotBlank()) {
             BridgeService.instance?.let { service ->
-                if (service.isConnected) {
+                // Loop protection: if this clipboard text matches what we just sent
+                // from phone → Mac, it's an echo (Mac echoed it back to phone), not
+                // a new user copy. Skip it to prevent Mac→Phone→Mac infinite loops.
+                if (service.isClipboardLoopBack(text.trim())) {
+                    Log.i(TAG, "skipped loop-back clipboard echo")
+                    service.clearClipboardLoopBack()
+                } else if (service.isConnected) {
                     service.clipboardSyncFromIME(text.trim())
                     Log.i(TAG, "auto-synced clipboard (${text.length} chars)")
                 }

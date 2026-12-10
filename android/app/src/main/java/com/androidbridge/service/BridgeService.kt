@@ -466,9 +466,38 @@ class BridgeService : Service() {
      * from Android 10–17's ClipboardService focus restriction). */
     fun clipboardSyncFromIME(text: String) {
         if (!feature(Feature.CLIPBOARD)) return
+        // Clear the loop-back mark — this is a legitimate user copy, not an echo.
+        clearClipboardLoopBack()
         clipboard.onBackgroundClip(text)
         recordActivity("Clipboard synced (IME)")
     }
+
+    /** Marks text as outgoing (phone → Mac) so ClipboardSyncActivity can detect
+     *  Mac→Phone→Mac loop-backs and skip them. */
+    fun markClipboardSentToMac(text: String) {
+        lastSentToMacText = text
+        lastSentToMacAt = System.currentTimeMillis()
+    }
+
+    /** Returns true if `text` matches what we just sent to Mac (within 2 seconds),
+     *  indicating a Mac→Phone→Mac loop-back that should be skipped. */
+    fun isClipboardLoopBack(text: String): Boolean {
+        if (lastSentToMacText == null || lastSentToMacAt == 0L) return false
+        if (System.currentTimeMillis() - lastSentToMacAt > 2_000L) return false
+        return lastSentToMacText == text
+    }
+
+    /** Clears the loop-back mark. Called after a successful phone→Mac send. */
+    fun clearClipboardLoopBack() {
+        lastSentToMacText = null
+        lastSentToMacAt = 0L
+    }
+
+    /** Last text sent FROM phone TO Mac — used to break Mac→Phone→Mac loops. */
+    @Volatile
+    private var lastSentToMacText: String? = null
+    @Volatile
+    private var lastSentToMacAt = 0L
 
     fun packetSink(): Packet.Sink = connection
 
