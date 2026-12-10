@@ -89,7 +89,6 @@ public class ClipboardIME extends InputMethodService
         // SEC-04: Skip sensitive password-manager clips
         if (isSensitiveClip(desc)) return;
 
-        android.os.Build.VERSION.SDK_INT;
         long ts = 0L;
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             ts = desc.getTimestamp();

@@ -21,13 +21,20 @@ import com.androidbridge.service.BridgeService
  */
 class ClipboardSyncActivity : Activity() {
 
-    private companion object {
+    companion object {
         private const val TAG = "AndroidBridge/ClipboardSync"
         private const val AUTO_FINISH_DELAY_MS = 500L
+
+        fun start(context: Context) {
+            val intent = Intent(context, ClipboardSyncActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            }
+            context.startActivity(intent)
+        }
     }
 
     private val finishHandler = Handler(Looper.getMainLooper())
-    private var finishRunnable: (() -> Unit)? = null
+    private var finishRunnable: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,7 +52,7 @@ class ClipboardSyncActivity : Activity() {
             ?.coerceToText(this)
             ?.toString()
 
-        if (text.isNotEmpty() && text.isNotBlank()) {
+        if (text?.isNotEmpty() == true && text.isNotBlank()) {
             BridgeService.instance?.let { service ->
                 // Loop protection: if this clipboard text matches what we just sent
                 // from phone → Mac, it's an echo (Mac echoed it back to phone), not
@@ -53,7 +60,7 @@ class ClipboardSyncActivity : Activity() {
                 if (service.isClipboardLoopBack(text.trim())) {
                     Log.i(TAG, "skipped loop-back clipboard echo")
                     service.clearClipboardLoopBack()
-                } else if (service.isConnected) {
+                } else if (service.isConnected()) {
                     service.clipboardSyncFromIME(text.trim())
                     Log.i(TAG, "auto-synced clipboard (${text.length} chars)")
                 }
@@ -61,7 +68,7 @@ class ClipboardSyncActivity : Activity() {
         }
 
         // Auto-finish after a short delay so the flash is imperceptible.
-        finishRunnable = { finish() }
+        finishRunnable = Runnable { finish() }
         finishHandler.postDelayed(finishRunnable, AUTO_FINISH_DELAY_MS)
     }
 
@@ -69,14 +76,5 @@ class ClipboardSyncActivity : Activity() {
         finishHandler.removeCallbacks(finishRunnable)
         finishRunnable = null
         super.onDestroy()
-    }
-
-    companion object {
-        fun start(context: Context) {
-            val intent = Intent(context, ClipboardSyncActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-            }
-            context.startActivity(intent)
-        }
     }
 }
