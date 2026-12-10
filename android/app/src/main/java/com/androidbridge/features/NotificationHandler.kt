@@ -50,6 +50,12 @@ class NotificationHandler : NotificationListenerService() {
         private const val ICON_PX = 64
         private const val MAX_HYDRATED = 80
 
+        private val DIALER_PACKAGES = setOf(
+            "com.samsung.android.incallui",
+            "com.android.dialer",
+            "com.google.android.dialer",
+        )
+
         @Volatile
         var instance: NotificationHandler? = null
 
@@ -116,6 +122,32 @@ class NotificationHandler : NotificationListenerService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val cachedByKey = ConcurrentHashMap<String, StatusBarNotification>()
     private val iconCache = ConcurrentHashMap<String, String>()
+    private val lastDialerWhenByKey = ConcurrentHashMap<String, Long>()
+
+    private fun handleDialerNotificationPosted(sbn: StatusBarNotification) {
+        val pkg = sbn.packageName ?: return
+        if (!DIALER_PACKAGES.contains(pkg)) return
+        val notif = sbn.notification ?: return
+        val isCallNotif = notif.category == Notification.CATEGORY_CALL || sbn.isOngoing
+        if (!isCallNotif) return
+        val key = sbn.key ?: "$pkg:${sbn.id}"
+        val showChronometer = notif.extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER) == true
+        val prevWhen = lastDialerWhenByKey.put(key, notif.`when`)
+        val advancingWhen = notif.`when` > 0L && prevWhen != null && notif.`when` > prevWhen
+        BridgeService.instance?.onDialerNotificationPosted(
+            key = key,
+            ongoing = sbn.isOngoing,
+            hasChronometer = showChronometer || advancingWhen,
+        )
+    }
+
+    private fun handleDialerNotificationRemoved(sbn: StatusBarNotification) {
+        val pkg = sbn.packageName ?: return
+        if (!DIALER_PACKAGES.contains(pkg)) return
+        val key = sbn.key ?: "$pkg:${sbn.id}"
+        lastDialerWhenByKey.remove(key)
+        BridgeService.instance?.onDialerNotificationRemoved(key)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -132,6 +164,10 @@ class NotificationHandler : NotificationListenerService() {
         BridgeService.instance?.rebindNotifications()
         Log.i(TAG, "NotificationListenerService connected; hydrating active shade notifications")
         broadcastStatus(this)
+        try {
+            activeNotifications?.forEach { handleDialerNotificationPosted(it) }
+        } catch (_: Throwable) {
+        }
         syncActiveNotifications(initialSync = true)
     }
 
@@ -193,6 +229,7 @@ class NotificationHandler : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val current = sbn ?: return
+        handleDialerNotificationPosted(current)
         if (!isMirroringEnabled(this)) return
         scope.launch {
             val nonSummaryGroups: Set<String> = try {
@@ -213,6 +250,7 @@ class NotificationHandler : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val removed = sbn ?: return
+        handleDialerNotificationRemoved(removed)
         val key = removed.key ?: return
         cachedByKey.remove(key)
         if (!isMirroringEnabled(this)) return

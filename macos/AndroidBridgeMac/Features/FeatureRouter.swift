@@ -96,13 +96,31 @@ enum FeatureRouter {
             guard FeatureToggle.sms else { return }
             let from = Packet.string(json, "from")
             let contactName = Packet.string(json, "contact_name")
+            let threadId = Packet.int64(json, "thread_id")
+            let isRead = (json["read"] as? Bool) ?? false
             ConnectionManager.shared.recordActivity("SMS · \(contactName.isEmpty ? from : contactName)")
             SmsStore.shared.receive(
                 from: from,
                 body: Packet.string(json, "body"),
                 timestamp: Packet.int64(json, "timestamp"),
-                contactName: contactName
+                outgoing: Packet.string(json, "direction") == "out",
+                notify: true,
+                contactName: contactName,
+                threadId: threadId,
+                read: isRead
             )
+
+        case PacketType.smsThreads.rawValue:
+            guard FeatureToggle.sms else { return }
+            SmsStore.shared.applyThreads(json)
+
+        case PacketType.smsReadState.rawValue:
+            guard FeatureToggle.sms else { return }
+            SmsStore.shared.applyReadState(json)
+
+        case PacketType.smsTruncated.rawValue:
+            guard FeatureToggle.sms else { return }
+            SmsStore.shared.applyTruncated(json)
 
         case PacketType.smsHistory.rawValue:
             guard FeatureToggle.sms else { return }
@@ -112,12 +130,15 @@ enum FeatureRouter {
                 timestamp: Packet.int64(json, "timestamp"),
                 outgoing: Packet.string(json, "direction") == "out",
                 notify: false,
-                contactName: Packet.string(json, "contact_name")
+                contactName: Packet.string(json, "contact_name"),
+                messageId: Packet.int64(json, "message_id"),
+                threadId: Packet.int64(json, "thread_id"),
+                read: (json["read"] as? Bool) ?? true
             )
 
         case PacketType.smsHistoryDone.rawValue:
             guard FeatureToggle.sms else { return }
-            SmsStore.shared.sortConversations()
+            SmsStore.shared.sortConversations(threadId: Packet.int64(json, "thread_id"))
 
         // Calls ----------------------------------------------------------
         case PacketType.incomingCall.rawValue:
@@ -136,7 +157,7 @@ enum FeatureRouter {
             CallHandler.handleAudioStart()
 
         case PacketType.audioStop.rawValue:
-            CallHandler.stopAudio()
+            CallHandler.handleAudioStop(json)
 
         // Notifications ---------------------------------------------------
         case PacketType.notification.rawValue:

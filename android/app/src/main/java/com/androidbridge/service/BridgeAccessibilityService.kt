@@ -61,6 +61,11 @@ class BridgeAccessibilityService : AccessibilityService() {
             return service.inspectNodesInBox(x1, y1, x2, y2, dexMode)
         }
 
+        fun readSelectionHeaderCount(displayId: Int): Int? {
+            val service = instance ?: return null
+            return service.inspectSelectionHeaderCount(displayId)
+        }
+
         data class CheckedSelectionSnapshot(
             val groups: List<List<String>>,
             val selectAllChecked: Boolean,
@@ -676,6 +681,67 @@ class BridgeAccessibilityService : AccessibilityService() {
             groups = chosen.values.map { it.toList() }.filter { it.isNotEmpty() },
             selectAllChecked = selectAllChecked,
         )
+    }
+
+    fun inspectSelectionHeaderCount(displayId: Int): Int? {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                windowsOnAllDisplays.get(displayId)?.forEach { win ->
+                    win.root?.let { roots.add(it) }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (roots.isEmpty() && displayId == android.view.Display.DEFAULT_DISPLAY) {
+            rootInActiveWindow?.let { roots.add(it) }
+        }
+        if (roots.isEmpty()) return null
+
+        val parsedCounts = LinkedHashSet<Int>()
+        val singleIntRegex = Regex("^[\\d,\\s._]+$")
+        val digitsRegex = Regex("\\d+")
+
+        fun parseBoundedCount(raw: String): Int? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.length > 64) return null
+            val matches = digitsRegex.findAll(trimmed.replace(",", "")).toList()
+            if (matches.size != 1) return null
+            val value = matches.first().value.toIntOrNull() ?: return null
+            return if (value in 1..100_000) value else null
+        }
+
+        fun scanActionBar(node: AccessibilityNodeInfo, insideActionMode: Boolean) {
+            if (node.isPassword) return
+            val pkg = node.packageName?.toString() ?: ""
+            if (pkg.isNotEmpty() && pkg != "com.sec.android.app.myfiles") return
+            val vid = node.viewIdResourceName ?: ""
+            val nowInActionMode = insideActionMode || vid == "com.sec.android.app.myfiles:id/action_mode_bar"
+            if (nowInActionMode && vid == "com.sec.android.app.myfiles:id/title") {
+                node.text?.toString()?.let { parseBoundedCount(it) }?.let { parsedCounts.add(it) }
+                node.contentDescription?.toString()?.let { parseBoundedCount(it) }?.let { parsedCounts.add(it) }
+            }
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                try {
+                    scanActionBar(c, nowInActionMode)
+                } finally {
+                    @Suppress("DEPRECATION")
+                    c.recycle()
+                }
+            }
+        }
+
+        for (root in roots) {
+            try {
+                try { root.refresh() } catch (_: Throwable) {}
+                scanActionBar(root, false)
+            } finally {
+                @Suppress("DEPRECATION")
+                root.recycle()
+            }
+        }
+        return if (parsedCounts.size == 1) parsedCounts.first() else null
     }
 
     fun openSettings(context: Context) {

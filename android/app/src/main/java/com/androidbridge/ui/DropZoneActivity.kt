@@ -15,7 +15,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.TextView
+import android.widget.ImageView
+import com.androidbridge.R
 import com.androidbridge.service.BridgeAgentService
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -36,7 +37,7 @@ class DropZoneActivity : Activity() {
 
     private var activeDragId: String = ""
     private lateinit var stripView: FrameLayout
-    private lateinit var hintLabel: TextView
+    private lateinit var hintIcon: ImageView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,22 +59,24 @@ class DropZoneActivity : Activity() {
         }
 
         val bg = GradientDrawable().apply {
-            setColor(Color.argb(36, 0, 137, 123))
-            cornerRadius = 12f
+            setColor(Color.argb(180, 0, 105, 92))
+            setStroke((1.5f * resources.displayMetrics.density).toInt(), Color.argb(180, 102, 223, 151))
+            cornerRadius = 14f * resources.displayMetrics.density
         }
         stripView = FrameLayout(this).apply {
             background = bg
             alpha = 0.08f
         }
-        hintLabel = TextView(this).apply {
-            text = "⇢"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
+        hintIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_ab_send)
+            setColorFilter(Color.WHITE)
+            rotation = 90f
+            val pad = (10 * resources.displayMetrics.density).toInt()
+            setPadding(pad, 0, pad, 0)
             visibility = View.INVISIBLE
         }
         stripView.addView(
-            hintLabel,
+            hintIcon,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -97,7 +100,7 @@ class DropZoneActivity : Activity() {
                     }
                 }
                 stripView.alpha = 0.72f
-                hintLabel.visibility = View.VISIBLE
+                hintIcon.visibility = View.VISIBLE
                 val dm = resources.displayMetrics
                 val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.displayId ?: 0 else 0
                 BridgeAgentService.instance?.notifyDragStarted(
@@ -162,7 +165,7 @@ class DropZoneActivity : Activity() {
 
             DragEvent.ACTION_DRAG_ENDED -> {
                 stripView.alpha = 0.08f
-                hintLabel.visibility = View.INVISIBLE
+                hintIcon.visibility = View.INVISIBLE
                 val dragId = activeDragId
                 activeDragId = ""
                 if (dragId.isNotEmpty()) {

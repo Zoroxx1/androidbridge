@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Feature handlers come up before the socket, so no frame can arrive
         // before somebody is listening for it.
         CallHandler.activate()
+        AudioHandoffCoordinator.shared.activate()
         NotificationHandler.shared.activate()
         FeatureRouter.activate()
         if settings.clipboardEnabled {
@@ -124,6 +125,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if AppVisibilityCoordinator.shared.restoreMinimizedWindowsIfNeeded() {
             return false
+        }
+        if !flag {
+            MenuBarManager.shared?.openPopover()
         }
         return true
     }
@@ -220,6 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        AudioHandoffCoordinator.shared.restoreImmediately()
         ScreenMirrorWindow.shared.stopCast(synchronousTeardown: true)
         unregisterGlobalHotKey()
         Self.cleanupPrivateCaches()

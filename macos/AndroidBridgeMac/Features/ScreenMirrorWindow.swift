@@ -234,6 +234,15 @@ enum ScrcpyEnvironment {
         AdbTransportCoordinator.shared.selectBestSerial(preferredAdbPath: adbPath)
     }
 
+    static func resolveDeXDisplayId(adbPath: String, serial: String) -> String? {
+        let q = runAdb(
+            adbPath: adbPath,
+            args: ["-s", serial, "shell", "dumpsys window displays | sed -n 's/.*mDisplayId=\\([1-9][0-9]*\\).*/\\1/p' | tail -n 1"],
+            timeoutSeconds: 2.5
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return q.isEmpty ? nil : q
+    }
+
     /// Single-shot combined preflight probe + DeX desktop-mode staging in one `adb shell` round-trip.
     static func runPreflight(
         adbPath: String,
@@ -256,8 +265,9 @@ enum ScrcpyEnvironment {
             )
         }
 
+        let wakeupPrefix = dexMode ? "input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true; " : ""
         let probeCmd = """
-        pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true; \
+        \(wakeupPrefix)pkill -f '[c]om.genymobile.scrcpy.Server' >/dev/null 2>&1 || true; \
         W=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         S=$(ip -4 -o addr show swlan0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); \
         if [ -z "$S" ]; then S=$(ip -4 -o addr show ap0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1); fi; \
@@ -357,9 +367,10 @@ enum ScrcpyEnvironment {
             if !transport.isWireless {
                 // Keep USB scrcpy path untouched
                 args.append("--stay-awake")
-            } else if !effectiveTurnScreenOff {
+            } else if dexMode || !effectiveTurnScreenOff {
                 // Wireless on battery ignores --stay-awake; --keep-active prevents screen timeout / DOZE.
-                // When -S (--turn-screen-off) is requested, omit --keep-active so physical screen stays off.
+                // Lever 1 (ce5519d): keep --keep-active on wireless DeX even when -S is set so the
+                // virtual display stays alive when the phone screen is turned off.
                 args.append("--keep-active")
             }
         }
@@ -843,14 +854,15 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         Task.detached(priority: .userInitiated) {
             var resolvedDid = cachedDid
             if dex && resolvedDid == nil {
-                let q = ScrcpyEnvironment.runAdb(
-                    adbPath: adbSnap,
-                    args: ["-s", serialSnap, "shell", "dumpsys window displays | sed -n 's/.*mDisplayId=\\([1-9][0-9]*\\).*/\\1/p' | tail -n 1"],
-                    timeoutSeconds: 2.5
-                ).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !q.isEmpty {
+                if let q = ScrcpyEnvironment.resolveDeXDisplayId(adbPath: adbSnap, serial: serialSnap) {
                     resolvedDid = q
-                    await MainActor.run { CastControlBar.shared.cachedDexDisplayId = q }
+                    await MainActor.run {
+                        CastControlBar.shared.cachedDexDisplayId = q
+                        if let didInt = Int(q) {
+                            let isWireless = ScreenMirrorWindow.shared.isWirelessCastActive
+                            ConnectionManager.shared.notifyAndSetCastActive(true, dexMode: true, isWireless: isWireless, displayId: didInt)
+                        }
+                    }
                 }
             }
             var args = ["-s", serialSnap, "shell", "input"]
@@ -953,6 +965,9 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         let tierLabel = plan.dexMode ? "DeX" : "Mirror"
         let groupLabel = "\(tierLabel)/\(plan.transport.isWireless ? "wireless" : "usb")"
         let group = ScrcpyProcessGroup(label: groupLabel)
+        if plan.dexMode {
+            CastControlBar.shared.cachedDexDisplayId = nil
+        }
 
         // Engage full Mac + Android cast isolation BEFORE launching scrcpy
         applyIsolation(active: true, dexMode: plan.dexMode, isWireless: plan.transport.isWireless)
@@ -998,6 +1013,29 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                 scrcpyPID: pid
             )
             isControlBarVisible = true
+            if plan.dexMode {
+                let dexSerial = plan.serial
+                let dexAdb = plan.adbPath
+                let dexWireless = plan.transport.isWireless
+                Task.detached(priority: .userInitiated) { [weak self, weak group] in
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    var found = ScrcpyEnvironment.resolveDeXDisplayId(adbPath: dexAdb, serial: dexSerial)
+                    if found == nil {
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                        found = ScrcpyEnvironment.resolveDeXDisplayId(adbPath: dexAdb, serial: dexSerial)
+                    }
+                    await MainActor.run { [weak self, weak group] in
+                        guard let self, let group, self.activeProcessGroup === group, self.isCasting, self.activeDexMode else { return }
+                        if let q = found, let didInt = Int(q) {
+                            CastControlBar.shared.cachedDexDisplayId = q
+                            NSLog("AndroidBridge/DeX: display_id=%d source=resolved", didInt)
+                            ConnectionManager.shared.notifyAndSetCastActive(true, dexMode: true, isWireless: dexWireless, displayId: didInt)
+                        } else {
+                            NSLog("AndroidBridge/DeX: display_id=-1 source=unresolved")
+                        }
+                    }
+                }
+            }
         } catch {
             activeProcessGroup = nil
             finalizeCastTeardown(synchronous: false, exitStatus: -1, lastStderrLine: error.localizedDescription)
@@ -1008,7 +1046,6 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     private func finalizeCastTeardown(synchronous: Bool, exitStatus: Int32, lastStderrLine: String?) {
         let wasDex = activeDexMode
         let serialSnap = activeSerial
-        let adbSnap = activeAdbPath
         let startedAt = activeStartedAt
         let wasUserStop = userRequestedStop
         let finishedGroup = activeProcessGroup
@@ -1064,7 +1101,8 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
         isolationEngagedForCast = active
         ClipboardSync.shared.setCastActive(active)
         TransferEngine.shared.setCastStreamActive(active)
-        ConnectionManager.shared.notifyAndSetCastActive(active, dexMode: dexMode, isWireless: isWireless)
+        let castDisplayId: Int = active ? (dexMode ? (Int(CastControlBar.shared.cachedDexDisplayId ?? "") ?? -1) : 0) : -1
+        ConnectionManager.shared.notifyAndSetCastActive(active, dexMode: dexMode, isWireless: isWireless, displayId: castDisplayId)
         WirelessAdbAutoConnector.shared.setCastActive(active)
         // Keep DragBridgeController right-click (two-finger tap -> Send File / DragReadyChip) active in BOTH Mirror & DeX.
         DragBridgeController.shared.setDexCastActive(false)
@@ -1102,7 +1140,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     private func focusScrcpyWindow() {
         let pid: pid_t = activeProcessGroup?.leaderPID ?? 0
         guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
-        app.activate(options: [.activateAllWindows])
+        app.activate()
     }
 
     private func sanitizeStderrForAlert(_ raw: String) -> String {

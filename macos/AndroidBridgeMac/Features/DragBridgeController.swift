@@ -151,9 +151,9 @@ final class DragBridgeController: NSObject {
                 )
             }
         }
-        TransferEngine.shared.onCaptureArmed = { dragId in
+        TransferEngine.shared.onCaptureArmed = { dragId, armed in
             Task { @MainActor in
-                DragBridgeController.shared.handleCaptureArmed(dragId: dragId)
+                DragBridgeController.shared.handleCaptureArmed(dragId: dragId, armed: armed)
             }
         }
         TransferEngine.shared.onAgentStatus = { canDraw in
@@ -164,9 +164,18 @@ final class DragBridgeController: NSObject {
                 }
             }
         }
-        TransferEngine.shared.onDragPayload = { dragId, items in
+        TransferEngine.shared.onDragPayload = { dragId, items, countSource, found, reason, reportedCount, resolvedCount, folderCount in
             Task { @MainActor in
-                DragBridgeController.shared.handleDragPayload(dragId: dragId, items: items)
+                DragBridgeController.shared.handleDragPayload(
+                    dragId: dragId,
+                    items: items,
+                    countSource: countSource,
+                    found: found,
+                    reason: reason,
+                    reportedCount: reportedCount,
+                    resolvedCount: resolvedCount,
+                    folderCount: folderCount
+                )
             }
         }
         TransferEngine.shared.onDragEnded = { dragId, success in
@@ -297,17 +306,72 @@ final class DragBridgeController: NSObject {
         latencyTracker.begin(dragId: dragId, note: "est=\(estimatedCount) disp=\(displayWidth)x\(displayHeight) norm=(\(String(format: "%.2f", dropNormX)),\(String(format: "%.2f", dropNormY)))")
     }
 
-    private func handleCaptureArmed(dragId: String) {
+    private func handleCaptureArmed(dragId: String, armed: Bool) {
         guard exitTriggered, !dropInjectedForCurrentDrag, activeDragId == dragId else { return }
         captureFallbackTimer?.invalidate()
         captureFallbackTimer = nil
+        guard armed else {
+            NSLog("[DragBridge] capture_armed=false dragId=\(dragId) — skipping synthetic drop")
+            cancelActiveDrag()
+            return
+        }
         performSyntheticScrcpyMouseUp()
     }
 
-    private func handleDragPayload(dragId: String, items: [AgentDragItem]) {
-        guard !items.isEmpty else { return }
+    private static func humanRefusalMessage(reason: String) -> String {
+        switch reason {
+        case "multi_folder":
+            return "Selection spans multiple folders — use Share → AndroidBridge on your phone"
+        case "folder_mismatch":
+            return "Partial folder selection cannot be dragged — use Share → AndroidBridge on your phone"
+        case "count_unknown":
+            return "Selection count unreadable — use Share → AndroidBridge on your phone"
+        case "too_many":
+            return "Selection exceeds 100,000 item cap — use Share → AndroidBridge on your phone"
+        default:
+            return "Drag selection unavailable — use Share → AndroidBridge on your phone"
+        }
+    }
+
+    private func handleDragPayload(
+        dragId: String,
+        items: [AgentDragItem],
+        countSource: String,
+        found: Bool,
+        reason: String,
+        reportedCount: Int,
+        resolvedCount: Int,
+        folderCount: Int
+    ) {
+        placeholderTimer?.invalidate()
+        placeholderTimer = nil
+        adbReleaseFallbackTimer?.invalidate()
+        adbReleaseFallbackTimer = nil
+        pendingSafetyCleanupTimer?.invalidate()
+        pendingSafetyCleanupTimer = nil
+
+        guard found, !items.isEmpty else {
+            let effectiveReason = reason.isEmpty ? "no_items" : reason
+            NSLog(
+                "[DragBridge] drag_settled dragId=%@ ok=0 fail=0 refused=%@ reported=%d resolved=%d folder=%d",
+                dragId,
+                effectiveReason,
+                reportedCount,
+                resolvedCount,
+                folderCount
+            )
+            ConnectionManager.shared.recordActivity(Self.humanRefusalMessage(reason: effectiveReason))
+            DragReadyChip.shared.hide()
+            activePendingDelegate?.cancel()
+            activePendingDelegate = nil
+            phoneDragActive = false
+            exitTriggered = false
+            cleanupDrag(dragId: dragId)
+            return
+        }
+
         dragPayloadReceivedForCurrentDrag = true
-        NSLog("[DragBridge] 6_drag_payload dragId=\(dragId) items=\(items.count)")
+        NSLog("[DragBridge] 6_drag_payload dragId=\(dragId) items=\(items.count) countSource=\(countSource)")
         latencyTracker.mark("drag_payload_received", detail: "items=\(items.count)")
         placeholderTimer?.invalidate()
         placeholderTimer = nil
@@ -324,37 +388,58 @@ final class DragBridgeController: NSObject {
             return
         }
 
-        let preStageMaxBytes: Int64 = 25 * 1024 * 1024
-        let stageRoot = Self.dragStagingDir(for: dragId)
-        try? FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+        let isWireless = ScreenMirrorWindow.shared.isWirelessCastActive
+        let batchItems = items.map { DragTargetPolicy.BatchItem(index: $0.index, sizeBytes: $0.size, isDir: $0.isDir) }
+        let plan = DragTargetPolicy.planBatch(items: batchItems, isWireless: isWireless)
+        let preStageSet = Set(plan.preStageIndices)
+        NSLog(
+            "[DragBridge] batch_plan dragId=%@ wireless=%@ total=%d preStage=%d lazy=%d metaOnly=%d preStageBytes=%lld",
+            dragId,
+            isWireless ? "true" : "false",
+            items.count,
+            plan.preStageIndices.count,
+            plan.lazyIndices.count,
+            plan.metadataOnlyIndices.count,
+            plan.preStageTotalBytes
+        )
+
         let store = self.preStagedStore
         let stageGroup = DispatchGroup()
         var stagingCount = 0
-        for item in items where !item.isDir && item.size > 0 && item.size <= preStageMaxBytes {
-            let key = "\(dragId)#\(item.index)"
-            let itemDir = stageRoot.appendingPathComponent("\(item.index)", isDirectory: true)
-            try? FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
-            let safeName = Self.sanitizedLeafName(item.name)
-            let dest = itemDir.appendingPathComponent(safeName)
-            stagingCount += 1
-            stageGroup.enter()
-            TransferEngine.shared.fetch(
-                source: .dragItem(dragId: dragId, index: item.index),
-                isDir: false,
-                expectedSize: item.size,
-                to: dest
-            ) { err in
-                if err == nil {
-                    store.set(key, dest)
+        if !preStageSet.isEmpty {
+            let stageRoot = Self.dragStagingDir(for: dragId)
+            try? FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+            for item in items where preStageSet.contains(item.index) {
+                let key = DragTargetPolicy.promiseKey(dragId: dragId, index: item.index)
+                let itemDir = stageRoot.appendingPathComponent("\(item.index)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: 0o700)])
+                let safeName = Self.sanitizedLeafName(item.name)
+                let dest = itemDir.appendingPathComponent(safeName)
+                stagingCount += 1
+                stageGroup.enter()
+                TransferEngine.shared.fetch(
+                    source: .dragItem(dragId: dragId, index: item.index),
+                    isDir: false,
+                    expectedSize: item.size,
+                    to: dest
+                ) { err in
+                    if err == nil {
+                        store.set(key, dest)
+                    }
+                    stageGroup.leave()
                 }
-                stageGroup.leave()
             }
         }
 
         let launchNow: @MainActor () -> Void = { [weak self] in
             guard let self, !self.macSessionActive, self.activeDragId == dragId else { return }
             let mouseStillDown = (NSEvent.pressedMouseButtons & 1) != 0
-            if mouseStillDown {
+            let allowSeamless = DragTargetPolicy.shouldUseSeamlessDrag(
+                isWireless: isWireless,
+                itemCount: items.count,
+                phoneDragActive: self.phoneDragActive
+            )
+            if mouseStillDown && allowSeamless {
                 self.startSeamlessMacDrag(dragId: dragId, items: items)
             } else {
                 DragReadyChip.shared.showDragItems(dragId: dragId, items: items, near: NSEvent.mouseLocation) { key in
@@ -366,8 +451,9 @@ final class DragBridgeController: NSObject {
         }
 
         if stagingCount > 0 {
+            let waitMs = min(220, 40 + 6 * stagingCount)
             DispatchQueue.global(qos: .userInitiated).async {
-                _ = stageGroup.wait(timeout: .now() + .milliseconds(220))
+                _ = stageGroup.wait(timeout: .now() + .milliseconds(waitMs))
                 Task { @MainActor in launchNow() }
             }
         } else {
@@ -732,6 +818,35 @@ final class DragBridgeController: NSObject {
         var promiseCount = 0
         var usedFileURLWriter = false
 
+        if DragTargetPolicy.transferShape(itemCount: items.count) == .singleDirectory {
+            let folderName = "AndroidBridge-\(items.count)-files"
+            let dirDelegate = DirectoryBatchPromiseDelegate(
+                dragId: dragId,
+                folderName: folderName,
+                dragItems: items,
+                preStagedLookup: { key in store.get(key) },
+                onFinished: { finishedDragId in
+                    Task { @MainActor in
+                        DragBridgeController.shared.cleanupDrag(dragId: finishedDragId)
+                    }
+                }
+            )
+            let provider = NSFilePromiseProvider(fileType: UTType.folder.identifier, delegate: dirDelegate)
+            let dItem = NSDraggingItem(pasteboardWriter: provider)
+            let img = Self.renderDragImage(name: folderName, uti: .folder, isDir: true, badgeCount: items.count)
+            dItem.setDraggingFrame(NSRect(origin: .zero, size: img.size), contents: img)
+            launchDraggingSession(
+                win: win,
+                view: view,
+                draggingItems: [dItem],
+                retainedDelegate: dirDelegate,
+                dragId: dragId,
+                usedFileURLWriter: false,
+                hasPromises: true
+            )
+            return
+        }
+
         var writers: [(item: AgentDragItem, uti: String, stagedURL: URL?)] = []
         for item in items {
             let uti: String = item.isDir
@@ -739,7 +854,7 @@ final class DragBridgeController: NSObject {
                 : (UTType(mimeType: item.mime)?.identifier
                     ?? UTType(filenameExtension: (item.name as NSString).pathExtension)?.identifier
                     ?? UTType.data.identifier)
-            if let stagedURL = store.get("\(dragId)#\(item.index)"),
+            if let stagedURL = store.get(DragTargetPolicy.promiseKey(dragId: dragId, index: item.index)),
                FileManager.default.fileExists(atPath: stagedURL.path) {
                 usedFileURLWriter = true
                 writers.append((item, uti, stagedURL))
@@ -1513,6 +1628,8 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
     private let onAllPromisesFinished: (@Sendable (String) -> Void)?
     private let lock = NSLock()
     private var remainingPromises: Int
+    private var okCount: Int = 0
+    private var failCount: Int = 0
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.qualityOfService = .userInitiated
@@ -1532,14 +1649,28 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
         self.onAllPromisesFinished = onAllPromisesFinished
     }
 
-    private func markPromiseFinished() {
-        guard let dragId, let callback = onAllPromisesFinished else { return }
+    private func markPromiseFinished(succeeded: Bool) {
         lock.lock()
+        if succeeded {
+            okCount += 1
+        } else {
+            failCount += 1
+        }
         remainingPromises -= 1
         let doneAll = remainingPromises <= 0
+        let ok = okCount
+        let fail = failCount
         lock.unlock()
         if doneAll {
-            callback(dragId)
+            NSLog("[DragBridge] drag_settled dragId=%@ ok=%d fail=%d", dragId ?? "none", ok, fail)
+            if fail > 0 {
+                Task { @MainActor in
+                    ConnectionManager.shared.recordActivity("Drag settled with \(fail) failed (\(ok) succeeded)")
+                }
+            }
+            if let dragId, let callback = onAllPromisesFinished {
+                callback(dragId)
+            }
         }
     }
 
@@ -1564,7 +1695,8 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
     ) {
         nonisolated(unsafe) let done = completionHandler
         if let dragItem = filePromiseProvider.userInfo as? AgentDragItem, let dragId {
-            if let cached = preStagedLookup?("\(dragId)#\(dragItem.index)"),
+            let key = DragTargetPolicy.promiseKey(dragId: dragId, index: dragItem.index)
+            if let cached = preStagedLookup?(key),
                FileManager.default.fileExists(atPath: cached.path) {
                 do {
                     if FileManager.default.fileExists(atPath: url.path) {
@@ -1572,7 +1704,7 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
                     }
                     try FileManager.default.moveItem(at: cached, to: url)
                     done(nil)
-                    markPromiseFinished()
+                    markPromiseFinished(succeeded: true)
                     return
                 } catch {
                     // Fall through to live fetch.
@@ -1585,7 +1717,7 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
                 to: url
             ) { [weak self] err in
                 done(err)
-                self?.markPromiseFinished()
+                self?.markPromiseFinished(succeeded: err == nil)
             }
             return
         }
@@ -1598,13 +1730,169 @@ final class AgentPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unch
                 to: url
             ) { [weak self] err in
                 done(err)
-                self?.markPromiseFinished()
+                self?.markPromiseFinished(succeeded: err == nil)
             }
             return
         }
 
         done(NSError(domain: "AndroidBridge.Agent", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing promise metadata"]))
-        markPromiseFinished()
+        markPromiseFinished(succeeded: false)
+    }
+}
+
+/// R6: Single directory promise for >500 items so Finder receives one folder with progress
+/// instead of choking on thousands of individual pasteboard promises.
+final class DirectoryBatchPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
+    private let dragId: String
+    private let folderName: String
+    private let dragItems: [AgentDragItem]
+    private let fileItems: [AgentFileItem]
+    private let preStagedLookup: (@Sendable (String) -> URL?)?
+    private let onFinished: (@Sendable (String) -> Void)?
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
+
+    init(
+        dragId: String,
+        folderName: String,
+        dragItems: [AgentDragItem] = [],
+        fileItems: [AgentFileItem] = [],
+        preStagedLookup: (@Sendable (String) -> URL?)? = nil,
+        onFinished: (@Sendable (String) -> Void)? = nil
+    ) {
+        self.dragId = dragId
+        self.folderName = folderName
+        self.dragItems = dragItems
+        self.fileItems = fileItems
+        self.preStagedLookup = preStagedLookup
+        self.onFinished = onFinished
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        folderName
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        queue
+    }
+
+    private static func uniqueURL(in dir: URL, leafName: String) -> URL {
+        let clean = URL(fileURLWithPath: leafName).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        let baseName = (clean.isEmpty || clean == "." || clean == "..") ? "AndroidFile" : clean
+        let direct = dir.appendingPathComponent(baseName)
+        if !FileManager.default.fileExists(atPath: direct.path) { return direct }
+        let ns = baseName as NSString
+        let stem = ns.deletingPathExtension
+        let ext = ns.pathExtension
+        for n in 2...99999 {
+            let candidate = dir.appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
+            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return dir.appendingPathComponent("\(UUID().uuidString)_\(baseName)")
+    }
+
+    func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        writePromiseTo url: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        nonisolated(unsafe) let done = completionHandler
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        } catch {
+            done(error)
+            onFinished?(dragId)
+            return
+        }
+
+        let totalCount = dragItems.isEmpty ? fileItems.count : dragItems.count
+        let progress = Progress(totalUnitCount: Int64(max(1, totalCount)))
+        progress.kind = .file
+        progress.fileOperationKind = .copying
+        progress.fileURL = url
+        progress.publish()
+
+        final class BatchCounter: @unchecked Sendable {
+            private let l = NSLock()
+            var ok = 0
+            var fail = 0
+            var firstError: Error?
+            func record(_ err: Error?) {
+                l.lock()
+                if let err {
+                    fail += 1
+                    if firstError == nil { firstError = err }
+                } else {
+                    ok += 1
+                }
+                l.unlock()
+            }
+        }
+        let counter = BatchCounter()
+        let group = DispatchGroup()
+
+        if !dragItems.isEmpty {
+            for item in dragItems {
+                let dest = Self.uniqueURL(in: url, leafName: item.name)
+                let key = DragTargetPolicy.promiseKey(dragId: dragId, index: item.index)
+                if let cached = preStagedLookup?(key), FileManager.default.fileExists(atPath: cached.path) {
+                    do {
+                        try FileManager.default.moveItem(at: cached, to: dest)
+                        counter.record(nil)
+                        progress.completedUnitCount += 1
+                        continue
+                    } catch {
+                        // Fall through to live fetch.
+                    }
+                }
+                group.enter()
+                TransferEngine.shared.fetch(
+                    source: .dragItem(dragId: dragId, index: item.index),
+                    isDir: item.isDir,
+                    expectedSize: item.size,
+                    to: dest
+                ) { err in
+                    counter.record(err)
+                    progress.completedUnitCount += 1
+                    group.leave()
+                }
+            }
+        } else {
+            for item in fileItems {
+                let dest = Self.uniqueURL(in: url, leafName: item.name)
+                group.enter()
+                TransferEngine.shared.fetch(
+                    source: .path(item.path),
+                    isDir: item.isDir,
+                    expectedSize: item.size,
+                    to: dest
+                ) { err in
+                    counter.record(err)
+                    progress.completedUnitCount += 1
+                    group.leave()
+                }
+            }
+        }
+
+        group.wait()
+        progress.unpublish()
+        NSLog("[DragBridge] drag_settled dragId=%@ ok=%d fail=%d shape=single_directory", dragId, counter.ok, counter.fail)
+        if counter.fail > 0 {
+            let ok = counter.ok
+            let fail = counter.fail
+            Task { @MainActor in
+                ConnectionManager.shared.recordActivity("Folder transfer settled: \(ok) succeeded, \(fail) failed")
+            }
+        }
+        done(counter.firstError)
+        onFinished?(dragId)
     }
 }
 
@@ -1666,7 +1954,7 @@ final class DragReadyChip: NSObject {
             p.isOpaque = false
             p.backgroundColor = .clear
             p.hasShadow = true
-            p.collectionBehavior = [.moveToActiveSpace]
+            p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
 
             let v = ShareDragChipView(frame: NSRect(x: 0, y: 0, width: 290, height: 46))
             v.onDismiss = { [weak self] in self?.hide() }
@@ -1698,7 +1986,7 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
     private var dragId: String?
     private var dragItems: [AgentDragItem] = []
     private var preStagedLookup: (@Sendable (String) -> URL?)?
-    private var inFlightDelegates: [String: AgentPromiseDelegate] = [:]
+    private var inFlightDelegates: [String: any NSFilePromiseProviderDelegate & Sendable] = [:]
 
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -1790,9 +2078,13 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
         dragId = nil
         dragItems = []
         titleLabel.stringValue = items.count == 1 ? items[0].name : "\(items.count) items ready"
-        subtitleLabel.stringValue = "Drag anywhere on Mac (streams on drop)"
+        subtitleLabel.stringValue = DragTargetPolicy.transferShape(itemCount: items.count) == .singleDirectory
+            ? "Drag folder anywhere on Mac (\(items.count) files)"
+            : "Drag anywhere on Mac (streams on drop)"
         copyBtn.isHidden = true
-        if let first = items.first {
+        if DragTargetPolicy.transferShape(itemCount: items.count) == .singleDirectory {
+            iconView.image = NSWorkspace.shared.icon(for: .folder)
+        } else if let first = items.first {
             let uti = first.isDir ? UTType.folder : (UTType(mimeType: first.mime) ?? UTType(filenameExtension: (first.name as NSString).pathExtension) ?? .data)
             iconView.image = NSWorkspace.shared.icon(for: uti)
         }
@@ -1805,9 +2097,13 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
         self.dragItems = items
         self.preStagedLookup = preStagedLookup
         titleLabel.stringValue = items.count == 1 ? items[0].name : "\(items.count) items ready"
-        subtitleLabel.stringValue = "Drag anywhere on Mac (background transfer)"
+        subtitleLabel.stringValue = DragTargetPolicy.transferShape(itemCount: items.count) == .singleDirectory
+            ? "Drag folder anywhere on Mac (\(items.count) files)"
+            : "Drag anywhere on Mac (background transfer)"
         copyBtn.isHidden = true
-        if let first = items.first {
+        if DragTargetPolicy.transferShape(itemCount: items.count) == .singleDirectory {
+            iconView.image = NSWorkspace.shared.icon(for: .folder)
+        } else if let first = items.first {
             let uti = first.isDir ? UTType.folder : (UTType(mimeType: first.mime) ?? .data)
             iconView.image = NSWorkspace.shared.icon(for: uti)
         }
@@ -1825,53 +2121,96 @@ private final class ShareDragChipView: NSView, NSDraggingSource {
             }
         } else if !fileItems.isEmpty {
             let batchKey = "file_items_\(UUID().uuidString)"
-            let del = AgentPromiseDelegate(
-                dragId: batchKey,
-                expectedPromiseCount: fileItems.count,
-                onAllPromisesFinished: { [weak self] finishedKey in
-                    Task { @MainActor in
-                        self?.inFlightDelegates.removeValue(forKey: finishedKey)
+            if DragTargetPolicy.transferShape(itemCount: fileItems.count) == .singleDirectory {
+                let folderName = "AndroidBridge-\(fileItems.count)-files"
+                let del = DirectoryBatchPromiseDelegate(
+                    dragId: batchKey,
+                    folderName: folderName,
+                    fileItems: fileItems,
+                    onFinished: { [weak self] finishedKey in
+                        Task { @MainActor in
+                            self?.inFlightDelegates.removeValue(forKey: finishedKey)
+                        }
                     }
-                }
-            )
-            inFlightDelegates[batchKey] = del
-            for item in fileItems {
-                let uti: String = item.isDir
-                    ? UTType.folder.identifier
-                    : (UTType(mimeType: item.mime)?.identifier
-                        ?? UTType(filenameExtension: (item.name as NSString).pathExtension)?.identifier
-                        ?? UTType.data.identifier)
-                let prov = NSFilePromiseProvider(fileType: uti, delegate: del)
-                prov.userInfo = item
+                )
+                inFlightDelegates[batchKey] = del
+                let prov = NSFilePromiseProvider(fileType: UTType.folder.identifier, delegate: del)
                 let d = NSDraggingItem(pasteboardWriter: prov)
-                let icon = NSWorkspace.shared.icon(for: UTType(uti) ?? .data)
+                let icon = NSWorkspace.shared.icon(for: .folder)
                 icon.size = NSSize(width: 40, height: 40)
                 d.setDraggingFrame(NSRect(x: 0, y: 0, width: 40, height: 40), contents: icon)
                 out.append(d)
+            } else {
+                let del = AgentPromiseDelegate(
+                    dragId: batchKey,
+                    expectedPromiseCount: fileItems.count,
+                    onAllPromisesFinished: { [weak self] finishedKey in
+                        Task { @MainActor in
+                            self?.inFlightDelegates.removeValue(forKey: finishedKey)
+                        }
+                    }
+                )
+                inFlightDelegates[batchKey] = del
+                for item in fileItems {
+                    let uti: String = item.isDir
+                        ? UTType.folder.identifier
+                        : (UTType(mimeType: item.mime)?.identifier
+                            ?? UTType(filenameExtension: (item.name as NSString).pathExtension)?.identifier
+                            ?? UTType.data.identifier)
+                    let prov = NSFilePromiseProvider(fileType: uti, delegate: del)
+                    prov.userInfo = item
+                    let d = NSDraggingItem(pasteboardWriter: prov)
+                    let icon = NSWorkspace.shared.icon(for: UTType(uti) ?? .data)
+                    icon.size = NSSize(width: 40, height: 40)
+                    d.setDraggingFrame(NSRect(x: 0, y: 0, width: 40, height: 40), contents: icon)
+                    out.append(d)
+                }
             }
         } else if let dragId, !dragItems.isEmpty {
-            let del = AgentPromiseDelegate(
-                dragId: dragId,
-                expectedPromiseCount: dragItems.count,
-                preStagedLookup: preStagedLookup,
-                onAllPromisesFinished: { [weak self] finishedKey in
-                    Task { @MainActor in
-                        self?.inFlightDelegates.removeValue(forKey: finishedKey)
+            if DragTargetPolicy.transferShape(itemCount: dragItems.count) == .singleDirectory {
+                let folderName = "AndroidBridge-\(dragItems.count)-files"
+                let del = DirectoryBatchPromiseDelegate(
+                    dragId: dragId,
+                    folderName: folderName,
+                    dragItems: dragItems,
+                    preStagedLookup: preStagedLookup,
+                    onFinished: { [weak self] finishedKey in
+                        Task { @MainActor in
+                            self?.inFlightDelegates.removeValue(forKey: finishedKey)
+                        }
                     }
-                }
-            )
-            inFlightDelegates[dragId] = del
-            for item in dragItems {
-                let uti: String = item.isDir
-                    ? UTType.folder.identifier
-                    : (UTType(mimeType: item.mime)?.identifier ?? UTType.data.identifier)
-                let prov = NSFilePromiseProvider(fileType: uti, delegate: del)
-                prov.userInfo = item
+                )
+                inFlightDelegates[dragId] = del
+                let prov = NSFilePromiseProvider(fileType: UTType.folder.identifier, delegate: del)
                 let d = NSDraggingItem(pasteboardWriter: prov)
-                let icon = NSWorkspace.shared.icon(for: UTType(uti) ?? .data)
+                let icon = NSWorkspace.shared.icon(for: .folder)
                 icon.size = NSSize(width: 40, height: 40)
                 d.setDraggingFrame(NSRect(x: 0, y: 0, width: 40, height: 40), contents: icon)
                 out.append(d)
+            } else {
+                let del = AgentPromiseDelegate(
+                    dragId: dragId,
+                    expectedPromiseCount: dragItems.count,
+                    preStagedLookup: preStagedLookup,
+                    onAllPromisesFinished: { [weak self] finishedKey in
+                        Task { @MainActor in
+                            self?.inFlightDelegates.removeValue(forKey: finishedKey)
+                        }
+                    }
+                )
+                inFlightDelegates[dragId] = del
+                for item in dragItems {
+                    let uti: String = item.isDir
+                        ? UTType.folder.identifier
+                        : (UTType(mimeType: item.mime)?.identifier ?? UTType.data.identifier)
+                    let prov = NSFilePromiseProvider(fileType: uti, delegate: del)
+                    prov.userInfo = item
+                    let d = NSDraggingItem(pasteboardWriter: prov)
+                    let icon = NSWorkspace.shared.icon(for: UTType(uti) ?? .data)
+                    icon.size = NSSize(width: 40, height: 40)
+                    d.setDraggingFrame(NSRect(x: 0, y: 0, width: 40, height: 40), contents: icon)
+                    out.append(d)
+                }
             }
         }
         guard !out.isEmpty else { return }

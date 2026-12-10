@@ -3,6 +3,8 @@ package com.androidbridge.service
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 
 /**
@@ -23,6 +25,7 @@ class MdnsManager(context: Context) {
 
     private val nsdManager: NsdManager =
         context.applicationContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var registration: NsdServiceInfo? = null
@@ -79,6 +82,12 @@ class MdnsManager(context: Context) {
             registering = false
             Log.w(TAG, "registerService ignored: ${e.message}")
         }
+    }
+
+    /** Unregisters and freshly re-registers NSD after network transitions. */
+    fun reregisterService() {
+        unregisterService()
+        mainHandler.postDelayed({ registerService() }, 150L)
     }
 
     /** Unregisters the service. Idempotent. */

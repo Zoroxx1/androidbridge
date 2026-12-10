@@ -11,6 +11,9 @@ enum PacketType: String {
     case sms
     case smsHistory = "sms_history"
     case smsHistoryDone = "sms_history_done"
+    case smsThreads = "sms_threads"
+    case smsReadState = "sms_read_state"
+    case smsTruncated = "sms_truncated"
     case incomingCall = "incoming_call"
     case notification
     case notifRemoved = "notif_removed"
@@ -53,6 +56,8 @@ enum PacketType: String {
     // Mac -> Android
     case sendSms = "send_sms"
     case syncSms = "sync_sms"
+    case syncSmsThread = "sync_sms_thread"
+    case smsMarkRead = "sms_mark_read"
     case syncContacts = "sync_contacts"
     case callAction = "call_action"
     case dialOut = "dial_out"

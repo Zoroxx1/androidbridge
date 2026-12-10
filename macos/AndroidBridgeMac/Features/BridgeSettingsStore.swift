@@ -178,6 +178,9 @@ final class BridgeSettingsStore: ObservableObject {
     @Published var notifBannerSound: Bool {
         didSet { UserDefaults.standard.set(notifBannerSound, forKey: "settings_notif_banner_sound") }
     }
+    @Published var callAudioFallback: String {
+        didSet { UserDefaults.standard.set(callAudioFallback, forKey: "settings_call_audio_fallback") }
+    }
     @Published private(set) var mutedNotificationApps: Set<String> = []
     @Published private(set) var mutedAppDisplayNames: [String: String] = [:]
 
@@ -265,6 +268,8 @@ final class BridgeSettingsStore: ObservableObject {
         self.notifShowPreview = bool("settings_notif_show_preview", default: true)
         self.notifShowQuickActions = bool("settings_notif_quick_actions", default: true)
         self.notifBannerSound = bool("settings_notif_banner_sound", default: true)
+        let savedFallback = d.string(forKey: "settings_call_audio_fallback") ?? "builtin"
+        self.callAudioFallback = ["builtin", "keep"].contains(savedFallback) ? savedFallback : "builtin"
         let savedMuted = d.stringArray(forKey: "settings_notif_muted_apps") ?? []
         self.mutedNotificationApps = Set(savedMuted)
         self.mutedAppDisplayNames = (d.dictionary(forKey: "settings_notif_muted_app_names") as? [String: String]) ?? [:]

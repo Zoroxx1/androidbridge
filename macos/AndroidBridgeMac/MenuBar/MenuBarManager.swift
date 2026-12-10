@@ -79,8 +79,22 @@ final class MenuBarManager: NSObject, ObservableObject {
     }
 
     func showPopoverForIncomingCall() {
+        openPopover()
+    }
+
+    func openPopover() {
         guard !popover.isShown, let button = statusItem?.button, button.window != nil else { return }
-        button.performClick(nil)
+        popover.appearance = ABAppearance.shared.nsAppearance
+        popover.contentViewController?.view.window?.initialFirstResponder = nil
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.popover.isShown else { return }
+            let win = self.popover.contentViewController?.view.window
+            win?.initialFirstResponder = nil
+            win?.makeFirstResponder(nil)
+            win?.makeKey()
+        }
     }
 
     func stop() {
@@ -107,17 +121,26 @@ final class MenuBarManager: NSObject, ObservableObject {
         }
     }
 
+    func refreshAppearance() {
+        popover.appearance = ABAppearance.shared.nsAppearance
+    }
+
     @objc nonisolated private func togglePopover(_ sender: Any?) {
         MainActor.assumeIsolated {
             guard let button = statusItem?.button, button.window != nil else { return }
             if popover.isShown {
                 popover.performClose(nil)
             } else {
+                popover.appearance = ABAppearance.shared.nsAppearance
+                popover.contentViewController?.view.window?.initialFirstResponder = nil
                 NSApp.activate(ignoringOtherApps: true)
                 popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.popover.isShown else { return }
-                    self.popover.contentViewController?.view.window?.makeKey()
+                    let win = self.popover.contentViewController?.view.window
+                    win?.initialFirstResponder = nil
+                    win?.makeFirstResponder(nil)
+                    win?.makeKey()
                 }
             }
         }
@@ -133,7 +156,12 @@ final class MenuBarManager: NSObject, ObservableObject {
         }
         let anyConnected = wifiConnected || TransferEngine.shared.hasActiveDevice
         guard let button = statusItem?.button else { return }
-        button.image = Self.makeIcon(connected: wifiConnected, webcamActive: WebcamReceiver.shared.isStreaming)
+        let darkMenuBar = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        button.image = Self.makeIcon(
+            connected: wifiConnected,
+            webcamActive: WebcamReceiver.shared.isStreaming,
+            darkMenuBar: darkMenuBar
+        )
 
         let battery = BatteryStore.shared
         if anyConnected, battery.showInMenuBar, let text = battery.compactText {
@@ -159,30 +187,34 @@ final class MenuBarManager: NSObject, ObservableObject {
         }
     }
 
-    /// Draws the circle in code so the icon needs no asset catalog.
-    private static func makeIcon(connected: Bool, webcamActive: Bool = false) -> NSImage {
-        let size = NSSize(width: 14, height: 14)
-        let image = NSImage(size: size, flipped: false) { rect in
-            let inset = rect.insetBy(dx: 2, dy: 2)
-            let color: NSColor = connected
-                ? NSColor(srgbRed: 0.04, green: 0.48, blue: 0.25, alpha: 1)
-                : NSColor(srgbRed: 0.55, green: 0.52, blue: 0.47, alpha: 1)
-            color.setFill()
-            NSBezierPath(ovalIn: inset).fill()
-
-            if !connected {
-                NSColor.white.withAlphaComponent(0.9).setStroke()
-                let ring = NSBezierPath(ovalIn: inset.insetBy(dx: 3.5, dy: 3.5))
-                ring.lineWidth = 1.4
-                ring.stroke()
+    /// Draws a crisp phone-to-Mac link symbol with live connection dot for the menu bar.
+    private static func makeIcon(connected: Bool, webcamActive: Bool = false, darkMenuBar: Bool = true) -> NSImage {
+        let symbolName = connected ? "iphone.and.arrow.forward" : "iphone"
+        if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: "AndroidBridge") {
+            let fg: NSColor = darkMenuBar ? .white : .black
+            let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [fg]))
+            let configured = sym.withSymbolConfiguration(config) ?? sym
+            let size = NSSize(width: max(18, configured.size.width + 6), height: 18)
+            let composed = NSImage(size: size, flipped: false) { rect in
+                let drawRect = NSRect(
+                    x: 1,
+                    y: (rect.height - configured.size.height) * 0.5,
+                    width: configured.size.width,
+                    height: configured.size.height
+                )
+                configured.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: connected ? 0.96 : 0.62)
+                let dotColor: NSColor = webcamActive
+                    ? .systemRed
+                    : (connected ? NSColor(srgbRed: 0.08, green: 0.78, blue: 0.62, alpha: 1.0) : NSColor.systemGray)
+                dotColor.setFill()
+                let dotRect = NSRect(x: size.width - 5.5, y: 2.5, width: 5, height: 5)
+                NSBezierPath(ovalIn: dotRect).fill()
+                return true
             }
-            if webcamActive {
-                NSColor.systemGreen.setFill()
-                NSBezierPath(ovalIn: NSRect(x: size.width - 5.5, y: size.height - 5.5, width: 5, height: 5)).fill()
-            }
-            return true
+            composed.isTemplate = false
+            return composed
         }
-        image.isTemplate = false
-        return image
+        return NSImage(size: NSSize(width: 14, height: 14))
     }
 }

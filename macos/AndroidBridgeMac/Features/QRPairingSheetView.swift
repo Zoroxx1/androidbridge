@@ -423,13 +423,15 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
 
     func show() {
         if let existing = window {
+            ABWindowRegistry.shared.add(existing)
+            ABAppearance.shared.apply(to: existing)
             AppVisibilityCoordinator.shared.presentWindow(existing)
             return
         }
-        let hosting = NSHostingController(rootView: QRPairingSheetView { [weak self] in
+        let controller = LiquidGlassAppKit.makeGlassWindowController(rootView: QRPairingSheetView { [weak self] in
             self?.window?.close()
         })
-        let win = NSWindow(contentViewController: hosting)
+        let win = NSWindow(contentViewController: controller)
         win.title = "Pair via QR Code"
         win.titlebarAppearsTransparent = true
         win.delegate = self
@@ -439,6 +441,7 @@ final class QRPairingWindowController: NSObject, NSWindowDelegate {
             minSize: NSSize(width: 440, height: 520),
             initialSize: NSSize(width: 460, height: 560)
         )
+        ABWindowRegistry.shared.add(win)
         self.window = win
         AppVisibilityCoordinator.shared.presentWindow(win)
     }
@@ -465,11 +468,17 @@ struct QRPairingSheetView: View {
     let onClose: () -> Void
 
     @ObservedObject private var connection = ConnectionManager.shared
+    @ObservedObject private var appearance = ABAppearance.shared
     @StateObject private var adbPair = WirelessAdbPairingController()
     @StateObject private var ui = QRPairingUIState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            Text("Pair via QR Code")
+                .font(.system(size: 13, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, 2)
+
             Picker("Pairing Mode", selection: $ui.selectedTab) {
                 ForEach(Tab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
@@ -494,6 +503,7 @@ struct QRPairingSheetView: View {
         }
         .padding(18)
         .frame(minWidth: 440, minHeight: 500)
+        .abLiquidGlassWindow()
         .onDisappear {
             adbPair.stopBrowsers()
         }
@@ -528,14 +538,22 @@ struct QRPairingSheetView: View {
                 .multilineTextAlignment(.center)
 
             if let qrImg {
-                Image(nsImage: qrImg)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 196, height: 196)
-                    .padding(12)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                VStack(spacing: 8) {
+                    Image(nsImage: qrImg)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 192, height: 192)
+                        .padding(12)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(ABDesignTokens.Colors.brandTeal.opacity(0.35), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+                }
+                .padding(8)
+                .abSurfaceCard(cornerRadius: 18, tint: ABDesignTokens.Colors.brandTeal)
             }
 
             GroupBox("Mac Network Addresses") {
@@ -580,14 +598,22 @@ struct QRPairingSheetView: View {
                 .multilineTextAlignment(.center)
 
             if let qrImg = adbPair.qrImage {
-                Image(nsImage: qrImg)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 196, height: 196)
-                    .padding(12)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                VStack(spacing: 8) {
+                    Image(nsImage: qrImg)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 192, height: 192)
+                        .padding(12)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(ABDesignTokens.Colors.cobalt.opacity(0.35), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+                }
+                .padding(8)
+                .abSurfaceCard(cornerRadius: 18, tint: ABDesignTokens.Colors.cobalt)
             }
 
             HStack(spacing: 8) {

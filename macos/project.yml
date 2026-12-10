@@ -33,6 +33,8 @@ targets:
       path: AndroidBridgeMac/AndroidBridgeMac.entitlements
       properties:
         com.apple.security.app-sandbox: false
+        com.apple.security.automation.apple-events: true
+        com.apple.security.cs.disable-library-validation: true
         com.apple.security.network.client: true
         com.apple.security.device.audio-input: true
         com.apple.security.files.downloads.read-write: true
@@ -60,7 +62,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.androidbridge.mac
         PRODUCT_NAME: AndroidBridgeMac
         CODE_SIGN_STYLE: Manual
-        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_IDENTITY: "AndroidBridge Local Dev"
+        DEVELOPMENT_TEAM: ""
         ENABLE_HARDENED_RUNTIME: YES
 
   AndroidBridgeCamera:
@@ -80,5 +83,6 @@ targets:
         WRAPPER_EXTENSION: plugin
         MACH_O_TYPE: mh_bundle
         CODE_SIGN_STYLE: Manual
-        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_IDENTITY: "AndroidBridge Local Dev"
+        DEVELOPMENT_TEAM: ""
         INSTALL_PATH: /Library/CoreMediaIO/Plug-Ins/DAL

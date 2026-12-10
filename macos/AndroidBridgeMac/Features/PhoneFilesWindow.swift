@@ -62,10 +62,21 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
     // UI controls
     private let sidebarTable = NSTableView()
     private let breadcrumbStack = NSStackView()
-    private let viewToggle = NSSegmentedControl(labels: ["⊞", "☰"], trackingMode: .selectOne, target: nil, action: nil)
+    private let viewToggle: NSSegmentedControl = {
+        let images = [
+            NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "Grid View") ?? NSImage(),
+            NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "List View") ?? NSImage(),
+        ]
+        return NSSegmentedControl(images: images, trackingMode: .selectOne, target: nil, action: nil)
+    }()
     private let sortPopup = NSPopUpButton()
     private let searchField = NSSearchField()
-    private let refreshBtn = NSButton(title: "↻", target: nil, action: nil)
+    private let refreshBtn: NSButton = {
+        let b = NSButton(title: "", target: nil, action: nil)
+        b.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh")
+        b.imagePosition = .imageOnly
+        return b
+    }()
 
     private let gridScroll = NSScrollView()
     private let collectionView = PhoneGridCollectionView()
@@ -119,6 +130,8 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             currentPath = p
         }
         if let win = window {
+            ABWindowRegistry.shared.add(win)
+            ABAppearance.shared.apply(to: win)
             AppVisibilityCoordinator.shared.presentWindow(win)
         }
         loadDirectory(currentPath)
@@ -190,6 +203,12 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         let root = NSView(frame: win.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 920, height: 600))
         root.autoresizingMask = [.width, .height]
 
+        let headerTitle = NSTextField(labelWithString: "Phone Files")
+        headerTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        headerTitle.textColor = .labelColor
+        headerTitle.alignment = .center
+        headerTitle.translatesAutoresizingMaskIntoConstraints = false
+
         // Top toolbar strip
         let topBar = NSView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
@@ -234,20 +253,39 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         topBar.addSubview(searchField)
         topBar.addSubview(refreshBtn)
 
-        // Sidebar
+        // Sidebar (translucent NSVisualEffectView(material: .sidebar) — the one allowed Finder sidebar blur)
         let sideCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("sidebar"))
         sideCol.resizingMask = .autoresizingMask
         sidebarTable.addTableColumn(sideCol)
         sidebarTable.headerView = nil
         sidebarTable.rowHeight = 28
         sidebarTable.style = .sourceList
+        sidebarTable.backgroundColor = .clear
+        sidebarTable.focusRingType = .none
         sidebarTable.dataSource = self
         sidebarTable.delegate = self
 
         let sideScroll = NSScrollView()
         sideScroll.documentView = sidebarTable
         sideScroll.hasVerticalScroller = true
+        sideScroll.drawsBackground = false
+        sideScroll.backgroundColor = .clear
+        sideScroll.focusRingType = .none
         sideScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let vev = NSVisualEffectView()
+        vev.material = .sidebar
+        vev.blendingMode = .behindWindow
+        vev.state = .followsWindowActiveState
+        vev.translatesAutoresizingMaskIntoConstraints = false
+        vev.addSubview(sideScroll)
+        NSLayoutConstraint.activate([
+            sideScroll.topAnchor.constraint(equalTo: vev.topAnchor),
+            sideScroll.bottomAnchor.constraint(equalTo: vev.bottomAnchor),
+            sideScroll.leadingAnchor.constraint(equalTo: vev.leadingAnchor),
+            sideScroll.trailingAnchor.constraint(equalTo: vev.trailingAnchor),
+        ])
+        let sidebarContainer: NSView = vev
 
         // Grid (NSCollectionView with native rubber-band selection)
         let layout = NSCollectionViewFlowLayout()
@@ -260,6 +298,8 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         collectionView.isSelectable = true
         collectionView.allowsMultipleSelection = true
         collectionView.allowsEmptySelection = true
+        collectionView.backgroundColors = [.clear]
+        collectionView.focusRingType = .none
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.register(PhoneGridCell.self, forItemWithIdentifier: Self.gridItemID)
@@ -275,6 +315,11 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
 
         gridScroll.documentView = collectionView
         gridScroll.hasVerticalScroller = true
+        gridScroll.drawsBackground = false
+        gridScroll.backgroundColor = .clear
+        gridScroll.wantsLayer = true
+        gridScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.content(ABAppearance.shared.effectiveTransparency))).cgColor
+        gridScroll.focusRingType = .none
         gridScroll.translatesAutoresizingMaskIntoConstraints = false
 
         // List (NSTableView)
@@ -292,7 +337,9 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         listTable.addTableColumn(dateCol)
         listTable.rowHeight = 26
         listTable.allowsMultipleSelection = true
-        listTable.usesAlternatingRowBackgroundColors = true
+        listTable.usesAlternatingRowBackgroundColors = false
+        listTable.backgroundColor = .clear
+        listTable.focusRingType = .none
         listTable.dataSource = self
         listTable.delegate = self
         listTable.target = self
@@ -306,6 +353,11 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
 
         listScroll.documentView = listTable
         listScroll.hasVerticalScroller = true
+        listScroll.drawsBackground = false
+        listScroll.backgroundColor = .clear
+        listScroll.wantsLayer = true
+        listScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(CGFloat(ABSurface.content(ABAppearance.shared.effectiveTransparency))).cgColor
+        listScroll.focusRingType = .none
         listScroll.isHidden = true
         listScroll.translatesAutoresizingMaskIntoConstraints = false
 
@@ -335,14 +387,18 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
         bottomBar.addSubview(progressBar)
         bottomBar.addSubview(cancelPushBtn)
 
+        root.addSubview(headerTitle)
         root.addSubview(topBar)
-        root.addSubview(sideScroll)
+        root.addSubview(sidebarContainer)
         root.addSubview(gridScroll)
         root.addSubview(listScroll)
         root.addSubview(bottomBar)
 
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: root.topAnchor),
+            headerTitle.topAnchor.constraint(equalTo: root.topAnchor, constant: 9),
+            headerTitle.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+
+            topBar.topAnchor.constraint(equalTo: root.topAnchor, constant: 34),
             topBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             topBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             topBar.heightAnchor.constraint(equalToConstant: 40),
@@ -364,18 +420,18 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             viewToggle.trailingAnchor.constraint(equalTo: sortPopup.leadingAnchor, constant: -8),
             viewToggle.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
-            sideScroll.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            sideScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            sideScroll.widthAnchor.constraint(equalToConstant: 175),
-            sideScroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+            sidebarContainer.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            sidebarContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            sidebarContainer.widthAnchor.constraint(equalToConstant: 175),
+            sidebarContainer.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
 
             gridScroll.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            gridScroll.leadingAnchor.constraint(equalTo: sideScroll.trailingAnchor),
+            gridScroll.leadingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor),
             gridScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             gridScroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
 
             listScroll.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            listScroll.leadingAnchor.constraint(equalTo: sideScroll.trailingAnchor),
+            listScroll.leadingAnchor.constraint(equalTo: sidebarContainer.trailingAnchor),
             listScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             listScroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
 
@@ -395,7 +451,16 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             progressBar.widthAnchor.constraint(equalToConstant: 150),
         ])
 
-        win.contentView = root
+        LiquidGlassAppKit.applyGlassWindowRoot(to: win, contentView: root)
+        ABWindowRegistry.shared.add(win) { [weak self] in
+            self?.applySurfaceColors()
+        }
+    }
+
+    private func applySurfaceColors() {
+        let alpha = CGFloat(ABAppearance.shared.effectiveGlassIntensity == .solid ? 0.0 : ABSurface.content(ABAppearance.shared.effectiveTransparency))
+        gridScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
+        listScroll.layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
     }
 
     // ------------------------------------------------------------- Directory & Search
@@ -487,6 +552,7 @@ final class PhoneFilesWindow: NSWindowController, NSWindowDelegate, @preconcurre
             }
             let btn = NSButton(title: part, target: self, action: #selector(breadcrumbClicked(_:)))
             btn.isBordered = false
+            btn.focusRingType = .none
             btn.font = .systemFont(ofSize: 11.5, weight: idx == comps.count - 1 ? .semibold : .regular)
             btn.toolTip = targetPath
             breadcrumbStack.addArrangedSubview(btn)
