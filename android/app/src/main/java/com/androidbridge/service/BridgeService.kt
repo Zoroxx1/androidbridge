@@ -58,8 +58,9 @@ class BridgeService : Service() {
         private const val TAG = "AndroidBridge/service"
         private const val CHANNEL_ID = "bridge_status"
         private const val NOTIFICATION_ID = 4711
-        const val ACTION_START_MIRROR = "com.androidbridge.ACTION_START_MIRROR"
-        const val ACTION_STOP_WEBCAM = "com.androidbridge.ACTION_STOP_WEBCAM"
+    const val ACTION_START_MIRROR = "com.androidbridge.ACTION_START_MIRROR"
+    const val ACTION_STOP_WEBCAM = "com.androidbridge.ACTION_STOP_WEBCAM"
+    const val ACTION_SYNC_CLIPBOARD = "com.androidbridge.ACTION_SYNC_CLIPBOARD"
 
         private const val CONTACTS_RESYNC_MS = 5 * 60_000L
         private const val IDLE_TIMEOUT_MS = 60_000L
@@ -197,6 +198,15 @@ class BridgeService : Service() {
                 }
                 ACTION_STOP_WEBCAM -> {
                     webcam.stop()
+                    notifyStatus()
+                }
+                ACTION_SYNC_CLIPBOARD -> {
+                    // One-tap clipboard sync from the persistent notification —
+                    // works without opening AndroidBridge (spec §2.1 workaround for
+                    // Android 10–17 ClipboardService focus restriction).
+                    wakeFromIdle()
+                    if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
+                    recordActivity("Clipboard synced (notification)")
                     notifyStatus()
                 }
             }
@@ -531,6 +541,7 @@ class BridgeService : Service() {
         val mirrorFilter = IntentFilter().apply {
             addAction(ACTION_START_MIRROR)
             addAction(ACTION_STOP_WEBCAM)
+            addAction(ACTION_SYNC_CLIPBOARD)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(mirrorActionReceiver, mirrorFilter, Context.RECEIVER_NOT_EXPORTED)
@@ -1004,6 +1015,17 @@ class BridgeService : Service() {
             )
             @Suppress("DEPRECATION")
             builder.addAction(0, "⚙ Open", openIntent)
+
+            // One-tap clipboard sync — user pulls down notification shade and taps,
+            // no need to open AndroidBridge (spec §2.1 workaround).
+            val syncClipboardIntent = PendingIntent.getBroadcast(
+                this,
+                3,
+                Intent(ACTION_SYNC_CLIPBOARD).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            @Suppress("DEPRECATION")
+            builder.addAction(0, "📋 Sync Clipboard", syncClipboardIntent)
         }
 
         return builder.build()
