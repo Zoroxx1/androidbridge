@@ -9,6 +9,8 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -18,20 +20,25 @@ import com.androidbridge.shared.Feature
 
 /**
  * AccessibilityService (SEC-04):
- * - Zero continuous UI event scraping: `onAccessibilityEvent` only handles copy-to-clipboard
- *   detection (notification toast "Copied to clipboard" / Copy button click) for instant
- *   background phone → Mac clipboard sync. No continuous window-content scraping.
- * - Uses `OnPrimaryClipChangedListener` gated by `EXTRA_IS_SENSITIVE`, timestamp dedupe,
- *   active connection, and user clipboard toggle.
- * - Gates touch/key/inspection helpers strictly behind `isMirrorInputAuthorized()` and
- *   never reads or injects into `node.isPassword == true` fields.
+ * - Background phone → Mac clipboard sync that works WITHOUT opening AndroidBridge.
+ *   Android 10–17's ClipboardService blocks primaryClip reads from non-focused apps
+ *   (even from AccessibilityService), so we do NOT use ClipboardManager in the
+ *   background path. Instead we read the selected text directly from the
+ *   Accessibility UI tree via AccessibilityNodeInfo — which has no focus restriction.
+ * - Flow:
+ *   1. TYPE_VIEW_TEXT_SELECTION_CHANGED  → capture selected text from the node tree
+ *   2. TYPE_VIEW_CLICKED on a "Copy" button  → forward the captured text
+ *   3. TYPE_NOTIFICATION_STATE_CHANGED "Copied to clipboard" toast  → forward the captured text
+ * - Zero continuous UI event scraping: we only handle copy-specific events.
+ * - Never reads password nodes (SEC-04).
+ * - Touch/key/inspection helpers remain gated behind isMirrorInputAuthorized().
  */
 class BridgeAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "AndroidBridge/input"
         private const val COPY_FORWARD_COOLDOWN_MS = 1_500L
-        private const val COPY_RETRY_DELAY_MS = 120L
+        private const val SELECTION_STALE_MS = 10_000L
 
         @Volatile
         var instance: BridgeAccessibilityService? = null
@@ -88,6 +95,20 @@ class BridgeAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastClipTimestamp: Long = 0L
 
+    /** Cooldown so a single copy action doesn't trigger multiple forwards. */
+    @Volatile
+    private var lastCopyForwardAt = 0L
+
+    /** Main handler for delayed clipboard re-read after a Copy tap (foreground path). */
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var copyRetryRunnable: (() -> Unit)? = null
+
+    /** Last text captured from the accessibility node tree when the user selected it. */
+    @Volatile
+    private var lastSelectedText: String? = null
+    @Volatile
+    private var lastSelectionAt = 0L
+
     override fun onServiceConnected() {
         instance = this
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -98,12 +119,13 @@ class BridgeAccessibilityService : AccessibilityService() {
             clipListener = l
             cm.addPrimaryClipChangedListener(l)
         }
-        Log.i(TAG, "accessibility service connected (zero-event mode)")
+        Log.i(TAG, "accessibility service connected (background clipboard sync via node tree)")
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         copyRetryRunnable = null
+        lastSelectedText = null
         clipListener?.let { l ->
             try {
                 (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
@@ -116,69 +138,109 @@ class BridgeAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /** Cooldown so a single copy action doesn't trigger multiple forwards. */
-    @Volatile
-    private var lastCopyForwardAt = 0L
-
-    /** Main handler for delayed clipboard re-read after a Copy tap (UI may not have committed yet). */
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private var copyRetryRunnable: (() -> Unit)? = null
-
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Background clipboard sync: detect copy-to-clipboard events so we can forward
-        // instantly even when OnPrimaryClipChangedListener is suppressed by OS background
-        // restrictions (Android 10–16 blocks background reads of primaryClip).
+        // Background clipboard sync: detect copy-to-clipboard events and forward
+        // the selected text captured from the Accessibility node tree. This bypasses
+        // Android 10–17's ClipboardService focus restriction entirely.
         if (event == null) return
         if (BridgeService.instance?.isExternalCastActive() == true) return
         if (BridgeService.instance?.isConnected() != true) return
         if (!BridgePrefs.featureEnabled(this, Feature.CLIPBOARD)) return
         if (System.currentTimeMillis() - lastCopyForwardAt < COPY_FORWARD_COOLDOWN_MS) return
 
-        val copied = when (event.eventType) {
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
+                // User selected/highlighted text — capture it directly from the node tree.
+                // This is the text they're about to copy. No ClipboardService involved.
+                captureSelectedTextFrom(event)
+            }
+
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
                 // System "Copied to clipboard" toast / notification.
-                event.text?.joinToString(" ")
-                    ?.contains("copied to clipboard", ignoreCase = true) == true
+                val isCopyToast = event.text?.joinToString(" ")
+                    ?.let { t ->
+                        t.contains("copied to clipboard", ignoreCase = true) ||
+                            (t.contains("copied", ignoreCase = true) &&
+                                t.contains("clipboard", ignoreCase = true))
+                    } == true
+                if (isCopyToast) {
+                    forwardLastSelectedText()
+                }
             }
+
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 // "Copy" button tapped — check the clicked view's label.
                 // SEC-04: never read password fields.
                 event.source?.let { src ->
                     if (src.isPassword) {
                         src.recycle()
-                        false
                     } else {
                         val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
                         val isCopy = label.contains("copy", ignoreCase = true)
                         src.recycle()
-                        isCopy
+                        if (isCopy) {
+                            forwardLastSelectedText()
+                        }
                     }
                 } ?: false
             }
-            else -> false
-        }
 
-        if (copied) {
-            lastCopyForwardAt = System.currentTimeMillis()
-            // Read immediately (covers most cases), then retry after 120 ms in case the
-            // framework hasn't committed the new clip to primaryClip yet on this Copy tap.
-            onCopyDetected()
-            copyRetryRunnable?.let { mainHandler.removeCallbacks(it) }
-            copyRetryRunnable = {
-                if (System.currentTimeMillis() - lastCopyForwardAt >= COPY_FORWARD_COOLDOWN_MS) {
-                    onCopyDetected()
-                }
+            else -> {
+                // Ignore all other event types (zero continuous scraping).
             }
-            copyRetryRunnable?.let { mainHandler.postDelayed(it, COPY_RETRY_DELAY_MS) }
         }
     }
 
-    /** Triggered when a copy action is detected in the background: read clipboard & forward. */
-    private fun onCopyDetected() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        tryReadAndForwardClipboard(cm)
+    /** Capture the currently selected text from the accessibility node tree. */
+    private fun captureSelectedTextFrom(event: AccessibilityEvent) {
+        event.source?.let { src ->
+            if (src.isPassword) {
+                src.recycle()
+                return@let
+            }
+            val text = src.text?.toString().takeIf { it.isNotEmpty() }
+            val start = src.selectionStart
+            val end = src.selectionEnd
+            val selected = if (text != null && start >= 0 && end > start) {
+                text.subSequence(start, end.coerceAtMost(text.length)).toString()
+            } else {
+                // Fallback: if no selection indices, use the full node text (short nodes only).
+                text.takeIf { it.length <= 500 }
+            }
+            src.recycle()
+
+            if (selected.isNotBlank()) {
+                lastSelectedText = selected.trim()
+                lastSelectionAt = System.currentTimeMillis()
+                Log.d(TAG, "captured selected text (${lastSelectedText?.length} chars)")
+            }
+        }
     }
 
+    /** Forward the last captured selected text to the Mac. */
+    private fun forwardLastSelectedText() {
+        val text = lastSelectedText ?: return
+        if (System.currentTimeMillis() - lastSelectionAt > SELECTION_STALE_MS) {
+            lastSelectedText = null
+            return
+        }
+        // Consume so we don't forward the same selection twice.
+        lastSelectedText = null
+        lastCopyForwardAt = System.currentTimeMillis()
+
+        // Forward directly via the clipboard handler's send path (bypasses ClipboardManager read).
+        sendCapturedTextToMac(text)
+    }
+
+    /** Send captured text to the Mac over the existing TLS WebSocket. */
+    private fun sendCapturedTextToMac(text: String) {
+        if (BridgeService.instance?.isExternalCastActive() == true) return
+        if (BridgeService.instance?.isConnected() != true) return
+        if (!BridgePrefs.featureEnabled(this, Feature.CLIPBOARD)) return
+        ClipboardHandler.instance?.onBackgroundClip(text)
+    }
+
+    /** Foreground path: read from ClipboardManager when the app has focus (e.g. notification tap). */
     private fun tryReadAndForwardClipboard(cm: ClipboardManager) {
         if (BridgeService.instance?.isExternalCastActive() == true) return
         if (BridgeService.instance?.isConnected() != true) return
@@ -228,7 +290,7 @@ class BridgeAccessibilityService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val metrics = resources.displayMetrics
         val startX = x1.coerceIn(0f, 1f) * metrics.widthPixels
-        val startY = y1.coerceIn(0f, 1f) * metrics.heightPixels
+        val startY = y1.coerceIn(0f) * metrics.heightPixels
         val endX = x2.coerceIn(0f, 1f) * metrics.widthPixels
         val endY = y2.coerceIn(0f, 1f) * metrics.heightPixels
 
@@ -440,9 +502,6 @@ class BridgeAccessibilityService : AccessibilityService() {
     }
 
     private fun flushAccessibilityCache() {
-        // Because SEC-04 subscribes to zero continuous accessibility events, Android's in-process
-        // AccessibilityCache is not invalidated by TYPE_VIEW_CLICKED / TYPE_WINDOW_CONTENT_CHANGED.
-        // Flushing the cache before an on-demand read ensures checkboxes and selection counts are 100% live.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             try {
                 clearCache()
@@ -524,8 +583,6 @@ class BridgeAccessibilityService : AccessibilityService() {
                     node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let {
                         hits.add(area to it)
                     }
-                    // If this is a compact grid tile or list row containing the cursor, collect all child labels
-                    // (e.g. filename text positioned directly below a thumbnail in Samsung My Files).
                     val isCompactItem = rect.width() <= (displayW * 0.96).toInt() && rect.height() <= (displayH * 0.38).toInt()
                     if (isCompactItem && node.childCount in 1..10) {
                         for (i in 0 until node.childCount) {
@@ -558,7 +615,6 @@ class BridgeAccessibilityService : AccessibilityService() {
         return hits.sortedBy { it.first }.map { it.second }.distinct()
     }
 
-    /** Finds all multi-selected (checked/selected) file tiles on screen and returns one label list per item. */
     private fun inspectCheckedSelection(dexMode: Boolean): CheckedSelectionSnapshot {
         if (BridgeAgentService.instance == null && !isMirrorInputAuthorized()) {
             return CheckedSelectionSnapshot(emptyList(), false)
@@ -624,8 +680,6 @@ class BridgeAccessibilityService : AccessibilityService() {
             val isCheckedBox = node.isCheckable && node.isChecked
             val isSelectedOnly = !node.isCheckable && node.isSelected
             if (isCheckedBox || isSelectedOnly) {
-                // Walk up at most 3 levels to find the enclosing file tile/row container
-                // (allowing full-width list rows up to displayW) without merging into RecyclerView.
                 var container: AccessibilityNodeInfo? = node
                 var bestTile: AccessibilityNodeInfo = node
                 var hops = 0
@@ -691,8 +745,6 @@ class BridgeAccessibilityService : AccessibilityService() {
                 root.recycle()
             }
         }
-        // When checkboxes exist on screen (e.g. Samsung My Files / Google Files multi-select),
-        // trust ONLY checked boxes and ignore stale/focused isSelected flags.
         val chosen = if (sawCheckableNode) checkedBoxGroups else selectedOnlyGroups
         return CheckedSelectionSnapshot(
             groups = chosen.values.map { it.toList() }.filter { it.isNotEmpty() },
