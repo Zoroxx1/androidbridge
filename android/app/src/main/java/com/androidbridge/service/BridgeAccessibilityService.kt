@@ -142,7 +142,6 @@ class BridgeAccessibilityService : AccessibilityService() {
         // forward when a Copy click or "Copied to clipboard" toast occurs, bypassing Android 10-17's
         // ClipboardService focus restriction without continuous scraping or password-node reads.
         if (event == null) return
-        if (BridgeService.instance?.isExternalCastActive() == true) return
         if (BridgeService.instance?.isConnected() != true) return
         if (!BridgePrefs.featureEnabled(this, Feature.CLIPBOARD)) return
 
@@ -252,7 +251,6 @@ class BridgeAccessibilityService : AccessibilityService() {
         if (text != null) {
             lastSelectedText = null
             if (now - lastSelectionAt <= SELECTION_STALE_MS) {
-                BridgeService.instance?.markClipboardSentToMac(text)
                 BridgeService.instance?.notifyClipboardCopied()
                 ClipboardHandler.instance?.onBackgroundClip(text)
                 ClipboardSyncActivity.start(this)
@@ -852,7 +850,9 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         for (root in roots) {
             try {
-                try { root.refresh() } catch (_: Throwable) {}
+                try { root.refresh() } catch (_: Throwable) {
+                    Log.w(TAG, "root.refresh failed in scanActionBar")
+                }
                 scanActionBar(root, false)
             } finally {
                 @Suppress("DEPRECATION")

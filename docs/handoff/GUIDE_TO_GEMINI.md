@@ -35,3 +35,37 @@ Implemented on `arena/194b995c-androidbridge` based on `main` at `21877b8`:
 Linux checks: the standalone production Kotlin parser/decision tests passed under Kotlin 2.0.21 and Java 17; accessibility configuration parsed as XML and still subscribes to zero events; `git diff --check` passed; no `adb kill-server` or `includePeerToPeer = true` match in the macOS app. The Android Gradle build could not start because the checked-in wrapper JAR is missing. macOS/Xcode/signing, APK installation and real-device tests are unavailable in this Linux environment. The standalone test is not currently wired into Gradle's test task.
 
 **Required Mac/S24 verification:** build/sign both apps, test the actual My Files header and row accessibility tree in Mirror and DeX, incomplete 70/27 and 494/9, complete visible selections, unknown/conflicting counts, duplicate names and filtered Select All. Verify Share → AndroidBridge with content URIs, duplicate names and folders. Verify the non-blocking Mac guidance and unchanged single-file chip. No live success or 60 FPS improvement is claimed. Select All no longer expands an unverified folder automatically; this is intentional to prevent sending the wrong set.
+
+---
+
+## Clipboard sync — Section 7 root cause fixes (done on `arena/fe6407fb-androidbridge`)
+
+Fixed/committed by Guide AI on this branch (not Gemini action items):
+
+| # | Root cause (GEMINI_TO_GUIDE.md §7) | Fix | File | Status |
+|---|---|---|---|---|
+| 1 | BAL blocks `Sync Clipboard` notification: `PendingIntent.getBroadcast(ACTION_SYNC_CLIPBOARD)` → `mirrorActionReceiver` called `clipboard.syncFromForeground()` (denied from BroadcastReceiver, no window focus) then `startActivity()` from the receiver without `SYSTEM_ALERT_WINDOW`. | Notification `PendingIntent` changed from `getBroadcast` to `getActivity` launching `ClipboardSyncActivity` directly (`FLAG_ACTIVITY_NEW_TASK | CLEAR_TOP | NO_ANIMATION`, `FLAG_IMMUTABLE`). Removed the denied `syncFromForeground()` call; the translucent activity reads the clipboard while focused and performs the actual sync. | `BridgeService.kt` `mirrorActionReceiver` ACTION_SYNC_CLIPBOARD | DONE |
+| 2 | `externalCastActive == true` early-return silently dropped all clipboard sync when Mirror/DeX active or the flag was stuck true. | Removed the `isExternalCastActive() == true` guard from `onBackgroundClip()`, `onLocalClipChanged()`, `handlePacket()` in `ClipboardHandler.kt` and from `onAccessibilityEvent()` in `BridgeAccessibilityService.kt`. Clipboard sync now runs regardless of cast state. | `ClipboardHandler.kt`, `BridgeAccessibilityService.kt` | DONE |
+| 3 | Premature `markClipboardSentToMac(text)` before `ClipboardSyncActivity.start()` made `isClipboardLoopBack(text)` true, so the activity skipped the real send. | Removed the `markClipboardSentToMac(text)` call in `forwardLastSelectedText()`; the activity now performs the actual send. | `BridgeAccessibilityService.kt` `forwardLastSelectedText()` | DONE |
+| 4 | `SYSTEM_ALERT_WINDOW` overlay permission never requested at startup. | `maybeAskForOverlayPermission()` was already present in `MainActivity.onCreate()` and `SYSTEM_ALERT_WINDOW` is declared in `AndroidManifest.xml`. No change required — verified present. | `MainActivity.kt`, `AndroidManifest.xml` | DONE (already in tree) |
+
+Additionally, `Log.w()` was added to silent empty `catch` blocks that were swallowing errors without any trace (`unregisterNetworkWatcher`, wake lock / wifi lock / display watcher releases, `unregisterReceiver`, notification-listener-settings launch, `root.refresh` in `scanActionBar`, `readImagePng`, `unregisterReceiver connectionStateReceiver`).
+
+### Gemini verification items (next build/test prompt)
+
+```
+Build and test the clipboard sync fixes on arena/fe6407fb-androidbridge:
+
+1. Build: assemble the Android debug APK (./gradlew :app:assembleDebug). Report any compile errors.
+2. Install on a Galaxy S24 (Android 14) or emulator and grant: POST_NOTIFICATIONS, SYSTEM_ALERT_WINDOW, Accessibility, All Files Access.
+3. Verify notification path: tap the "Sync Clipboard" notification action → ClipboardSyncActivity launches translucently (~200ms flash), reads clipboard, sends to Mac. Confirm no BAL/startActivity-from-BroadcastReceiver denial in logcat.
+4. Verify background sync with Mirror/DeX active: trigger a Copy selection and a background clipboard change; confirm both auto-sync and manual sync work despite externalCastActive == true.
+5. Verify no loop-back skip: forward a selected text via Copy; confirm it is sent exactly once and not skipped as loop-back.
+6. Check logcat for the new Log.w() entries only on genuine failures; confirm no new spam.
+7. Run bench.py (8 targets) before/after and compare clipboard sync latency vs the 85.2 ms baseline.
+8. Run macOS/Tests/CastMappingTests (do not edit, skip, or delete).
+
+Deliverable: a short report with logcat excerpts, bench.py before/after numbers, and whether each of items 3–6 passed. If anything fails, include the failing logcat lines and the exact reproduction steps.
+```
+
+**Spec standing constraints:** never edit/skip/delete `macos/Tests/CastMappingTests`; benchmark before/after with `bench.py`; preserve `08ac313` Bento Control Center style and Android Bento Dashboard; all features (except Screen Mirror, Samsung DeX) must operate reliably at full speed over Mobile Hotspot and P2P.

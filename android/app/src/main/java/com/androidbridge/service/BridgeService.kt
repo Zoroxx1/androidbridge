@@ -227,9 +227,21 @@ class BridgeService : Service() {
                 }
                 ACTION_SYNC_CLIPBOARD -> {
                     wakeFromIdle()
-                    if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
-                    com.androidbridge.ui.ClipboardSyncActivity.start(this@BridgeService)
-                    recordActivity("Clipboard synced (notification)")
+                    if (feature(Feature.CLIPBOARD)) {
+                        val pi = PendingIntent.getActivity(
+                            this@BridgeService,
+                            42,
+                            Intent(this@BridgeService, com.androidbridge.ui.ClipboardSyncActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION),
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        )
+                        try {
+                            pi.send()
+                        } catch (t: PendingIntent.CanceledException) {
+                            Log.w(TAG, "ClipboardSyncActivity pending intent cancelled: ${t.message}")
+                        }
+                    }
+                    recordActivity("Clipboard sync requested (notification)")
                     notifyStatus()
                 }
             }
@@ -270,6 +282,7 @@ class BridgeService : Service() {
         try {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         } catch (_: Throwable) {
+            Log.w(TAG, "unregisterNetworkWatcher failed")
         }
     }
 
@@ -326,6 +339,7 @@ class BridgeService : Service() {
             try {
                 wakeLock?.takeIf { it.isHeld }?.release()
             } catch (_: Throwable) {
+                Log.w(TAG, "wakeLock release failed")
             }
         }
     }
@@ -510,10 +524,12 @@ class BridgeService : Service() {
         try {
             externalCastWakeLock?.takeIf { it.isHeld }?.release()
         } catch (_: Throwable) {
+            Log.w(TAG, "externalCastWakeLock release failed")
         }
         try {
             externalCastWifiLock?.takeIf { it.isHeld }?.release()
         } catch (_: Throwable) {
+            Log.w(TAG, "externalCastWifiLock release failed")
         }
     }
 
@@ -562,6 +578,7 @@ class BridgeService : Service() {
         try {
             getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener)
         } catch (_: Throwable) {
+            Log.w(TAG, "unregisterScrcpyDisplayWatcher failed")
         }
     }
 
@@ -742,6 +759,7 @@ class BridgeService : Service() {
         try {
             unregisterReceiver(mirrorActionReceiver)
         } catch (_: Throwable) {
+            Log.w(TAG, "unregisterReceiver mirrorActionReceiver failed")
         }
         webcam.stop()
         mirror.stop()
@@ -895,6 +913,7 @@ class BridgeService : Service() {
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                     )
                 } catch (_: Throwable) {
+                    Log.w(TAG, "open notification listener settings failed")
                 }
             }
 

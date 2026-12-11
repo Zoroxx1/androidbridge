@@ -92,7 +92,6 @@ class ClipboardHandler(
 
     /** Sends clipboard text captured safely after EXTRA_IS_SENSITIVE & timestamp checks. */
     fun onBackgroundClip(text: String) {
-        if (com.androidbridge.service.BridgeService.instance?.isExternalCastActive() == true) return
         if (!enabled()) return
         if (isEcho()) return
         if (text == lastSentText) return
@@ -106,7 +105,6 @@ class ClipboardHandler(
     }
 
     private fun onLocalClipChanged() {
-        if (com.androidbridge.service.BridgeService.instance?.isExternalCastActive() == true) return
         if (!enabled()) return
         if (isEcho()) return
 
@@ -150,7 +148,6 @@ class ClipboardHandler(
 
     fun handlePacket(json: JsonObject) {
         if (Packet.type(json) != Packet.CLIPBOARD) return
-        if (com.androidbridge.service.BridgeService.instance?.isExternalCastActive() == true) return
         if (!enabled()) return
 
         val content = Packet.string(json, "content")
@@ -214,6 +211,7 @@ class ClipboardHandler(
             Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
         }
     } catch (_: Throwable) {
+        Log.w(TAG, "readImagePng failed: $uri")
         null
     }
 

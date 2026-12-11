@@ -187,6 +187,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         try {
             unregisterReceiver(connectionStateReceiver)
         } catch (_: Throwable) {
+            Log.w(TAG, "unregisterReceiver connectionStateReceiver failed")
         }
         super.onPause()
     }
