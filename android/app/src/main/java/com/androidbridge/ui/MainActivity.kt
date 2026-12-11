@@ -117,6 +117,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         bindActions()
         maybeAskForBatteryWhitelist()
         maybeAskForAllFilesAccess()
+        maybeAskForOverlayPermission()
         handleIncomingIntent(intent)
     }
 

@@ -46,6 +46,7 @@
 
     <!-- Always on -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
@@ -120,6 +121,16 @@
             android:resizeableActivity="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- Translucent auto-sync activity: launched by BridgeAccessibilityService when a
+             copy event is detected. Momentarily gains focus so ClipboardManager.readPrimaryClip()
+             is allowed by ClipboardService, forwards text to Mac, then finishes. -->
+        <activity
+            android:name=".ui.ClipboardSyncActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Private cache-backed ContentProvider for inbound clipboard images (no Gallery pollution). -->
         <provider
             android:name=".shared.ClipboardCacheProvider"
@@ -135,6 +146,21 @@
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
+        </service>
+
+        <!-- Clipboard IME — reads clipboard in the background (IMEs are exempt from
+             Android 10–17's ClipboardService focus restriction). User must enable
+             AndroidBridge as the default keyboard in Settings for background sync. -->
+        <service
+            android:name=".service.ClipboardIME"
+            android:exported="true"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/clipboard_ime" />
         </service>
 
         <!-- Touch injection for screen mirror (percentage coordinates from the Mac). -->

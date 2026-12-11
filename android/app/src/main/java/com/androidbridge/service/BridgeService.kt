@@ -12,6 +12,9 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -55,8 +58,12 @@ class BridgeService : Service() {
         private const val TAG = "AndroidBridge/service"
         private const val CHANNEL_ID = "bridge_status"
         private const val NOTIFICATION_ID = 4711
-        const val ACTION_START_MIRROR = "com.androidbridge.ACTION_START_MIRROR"
-        const val ACTION_STOP_WEBCAM = "com.androidbridge.ACTION_STOP_WEBCAM"
+    const val ACTION_START_MIRROR = "com.androidbridge.ACTION_START_MIRROR"
+    const val ACTION_STOP_WEBCAM = "com.androidbridge.ACTION_STOP_WEBCAM"
+    const val ACTION_SYNC_CLIPBOARD = "com.androidbridge.ACTION_SYNC_CLIPBOARD"
+    const val ACTION_CONNECT = "com.androidbridge.ACTION_CONNECT"
+    const val ACTION_DISCONNECT = "com.androidbridge.ACTION_DISCONNECT"
+    const val ACTION_OPEN_APP = "com.androidbridge.ACTION_OPEN_APP"
 
         private const val CONTACTS_RESYNC_MS = 5 * 60_000L
         private const val IDLE_TIMEOUT_MS = 60_000L
@@ -121,6 +128,8 @@ class BridgeService : Service() {
 
     private var scrcpyDisplayListener: DisplayManager.DisplayListener? = null
     private val scrcpyDisplayIds = mutableSetOf<Int>()
+    /** Pairs of (NetworkCallback, ConnectivityManager) for cleanup on destroy. */
+    private val networkCallbacks = mutableListOf<Pair<ConnectivityManager.NetworkCallback, ConnectivityManager>>()
 
     private val castWsDisconnectGraceTask = Runnable {
         wsCastStateActive = false
@@ -194,6 +203,35 @@ class BridgeService : Service() {
                     webcam.stop()
                     notifyStatus()
                 }
+                ACTION_SYNC_CLIPBOARD -> {
+                    // One-tap clipboard sync from the persistent notification.
+                    wakeFromIdle()
+                    if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
+                    recordActivity("Clipboard synced (notification)")
+                    notifyStatus()
+                }
+                ACTION_CONNECT -> {
+                    wakeFromIdle()
+                    if (!connected) {
+                        connection.reconnect()
+                    }
+                    recordActivity("Connect tapped (notification)")
+                    notifyStatus()
+                }
+                ACTION_DISCONNECT -> {
+                    wakeFromIdle()
+                    if (connected) {
+                        connection.dropActive()
+                    }
+                    recordActivity("Disconnect tapped (notification)")
+                    notifyStatus()
+                }
+                ACTION_OPEN_APP -> {
+                    val openIntent = Intent(this, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    startActivity(openIntent)
+                    recordActivity("Open app tapped (notification)")
+                }
             }
         }
     }
@@ -203,6 +241,15 @@ class BridgeService : Service() {
     fun statusText(): String = statusDetail
     fun isScreenMirrorRunning(): Boolean = mirror.isRunning()
     fun isWebcamRunning(): Boolean = webcam.isRunning()
+
+    /** Called by BridgeAccessibilityService when a copy event is detected — updates the
+     *  persistent notification to show "📋 Copied — syncing…" so the user knows it's
+     *  being handled automatically. */
+    fun notifyClipboardCopied() {
+        recordActivity("Clipboard copy detected — syncing…")
+        notifyStatus()
+    }
+
     fun startWebcam() {
         wakeFromIdle()
         if (mirror.isRunning()) {
@@ -415,6 +462,43 @@ class BridgeService : Service() {
         if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
     }
 
+    /** Called by ClipboardIME when the clipboard changes in the background (IMEs are exempt
+     * from Android 10–17's ClipboardService focus restriction). */
+    fun clipboardSyncFromIME(text: String) {
+        if (!feature(Feature.CLIPBOARD)) return
+        // Clear the loop-back mark — this is a legitimate user copy, not an echo.
+        clearClipboardLoopBack()
+        clipboard.onBackgroundClip(text)
+        recordActivity("Clipboard synced (IME)")
+    }
+
+    /** Marks text as outgoing (phone → Mac) so ClipboardSyncActivity can detect
+     *  Mac→Phone→Mac loop-backs and skip them. */
+    fun markClipboardSentToMac(text: String) {
+        lastSentToMacText = text
+        lastSentToMacAt = System.currentTimeMillis()
+    }
+
+    /** Returns true if `text` matches what we just sent to Mac (within 2 seconds),
+     *  indicating a Mac→Phone→Mac loop-back that should be skipped. */
+    fun isClipboardLoopBack(text: String): Boolean {
+        if (lastSentToMacText == null || lastSentToMacAt == 0L) return false
+        if (System.currentTimeMillis() - lastSentToMacAt > 2_000L) return false
+        return lastSentToMacText == text
+    }
+
+    /** Clears the loop-back mark. Called after a successful phone→Mac send. */
+    fun clearClipboardLoopBack() {
+        lastSentToMacText = null
+        lastSentToMacAt = 0L
+    }
+
+    /** Last text sent FROM phone TO Mac — used to break Mac→Phone→Mac loops. */
+    @Volatile
+    private var lastSentToMacText: String? = null
+    @Volatile
+    private var lastSentToMacAt = 0L
+
     fun packetSink(): Packet.Sink = connection
 
     // ------------------------------------------------------------- lifecycle
@@ -425,6 +509,29 @@ class BridgeService : Service() {
         createChannel()
 
         mdns = MdnsManager(this)
+
+        // Re-register mDNS and bind TLS server socket on Wi-Fi/Hotspot connectivity so the Mac
+        // can re-discover the phone immediately after a network transition (spec §2.2).
+        val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val caps = cm?.getNetworkCapabilities(network) ?: return
+                // Only re-advertise on non-cellular networks (Wi-Fi / Ethernet / Hotspot).
+                if (caps.hasTransport(ConnectivityManager.TRANSPORT_WIFI) ||
+                    caps.hasTransport(ConnectivityManager.TRANSPORT_ETHERNET)) {
+                    mdns.registerService()
+                    connection.start()
+                    Log.i(TAG, "network available — re-registered mDNS + TLS socket")
+                }
+            }
+
+            override fun onLost(network: Network) {
+                Log.i(TAG, "network lost")
+            }
+        }
+        connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+        networkCallbacks.add(networkCallback to connectivityManager)
 
         connection = ConnectionManager(
             context = this,
@@ -503,6 +610,10 @@ class BridgeService : Service() {
         val mirrorFilter = IntentFilter().apply {
             addAction(ACTION_START_MIRROR)
             addAction(ACTION_STOP_WEBCAM)
+            addAction(ACTION_SYNC_CLIPBOARD)
+            addAction(ACTION_CONNECT)
+            addAction(ACTION_DISCONNECT)
+            addAction(ACTION_OPEN_APP)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(mirrorActionReceiver, mirrorFilter, Context.RECEIVER_NOT_EXPORTED)
@@ -561,6 +672,11 @@ class BridgeService : Service() {
         calls.unregister()
         connection.stop()
         webRtc.stop()
+        // Unregister network change callbacks (spec §2.2).
+        for ((callback, cm) in networkCallbacks) {
+            cm.unregisterNetworkCallback(callback)
+        }
+        networkCallbacks.clear()
         mdns.unregisterService()
         fileScope.cancel()
 
@@ -946,31 +1062,41 @@ class BridgeService : Service() {
             .setOnlyAlertOnce(true)
 
         if (BridgePrefs.showQuickActionsInNotification(this)) {
-            val sendFileIntent = PendingIntent.getActivity(
-                this,
-                1,
-                Intent(this, MainActivity::class.java)
-                    .putExtra("action", "send_file")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            // Android/One UI caps notification quick actions at 3 visible buttons.
+            // Keep only the 3 most-used: Connect/Disconnect, Sync Clipboard, Mirror/Webcam.
+            // Send File and Open App remain accessible from the main app screen.
+
+            // --- Connect / Disconnect ---
+            val connectIntent = PendingIntent.getBroadcast(
+                this, 10, Intent(ACTION_CONNECT).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val secondActionIntent = PendingIntent.getBroadcast(
-                this,
-                2,
+            val disconnectIntent = PendingIntent.getBroadcast(
+                this, 11, Intent(ACTION_DISCONNECT).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            // --- Sync Clipboard (notification tap) ---
+            val syncClipboardIntent = PendingIntent.getBroadcast(
+                this, 3, Intent(ACTION_SYNC_CLIPBOARD).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            // --- Mirror / Webcam toggle ---
+            val mirrorIntent = PendingIntent.getBroadcast(
+                this, 2,
                 Intent(if (webcam.isRunning()) ACTION_STOP_WEBCAM else ACTION_START_MIRROR).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
             @Suppress("DEPRECATION")
-            builder.addAction(0, "📁 Send File", sendFileIntent)
+            builder.addAction(0, if (connected) "🔌 Disconnect" else "🔗 Connect",
+                if (connected) disconnectIntent else connectIntent)
             @Suppress("DEPRECATION")
-            builder.addAction(
-                0,
-                if (webcam.isRunning()) "📷 Stop Webcam" else "📱 Mirror",
-                secondActionIntent,
-            )
+            builder.addAction(0, "📋 Sync Clipboard", syncClipboardIntent)
             @Suppress("DEPRECATION")
-            builder.addAction(0, "⚙ Open", openIntent)
+            builder.addAction(0,
+                if (webcam.isRunning()) "📷 Stop Webcam" else "📱 Mirror", mirrorIntent)
         }
 
         return builder.build()
