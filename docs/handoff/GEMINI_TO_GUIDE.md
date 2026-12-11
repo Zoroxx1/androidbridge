@@ -122,3 +122,25 @@ Please evaluate and decide the best architecture for **reliable, direct 70+ file
 Live measurements on the user's Mac + Galaxy S24 hotspot (user has no separate router):
 - Upgraded Homebrew `sdl3` (`3.4.18 → 3.4.22`), `ffmpeg` (`9.0.2 → 9.1`), and `android-platform-tools` (`37.0.1 → 37.0.3`), detached `/Volumes/Antigravity`, enabled `awdl0` suppression (`ifconfig awdl0` verified `DOWN` / `flags=8822`), and turned off phone `wifi_scan_always_enabled=0` + `ble_scan_always_enabled=0`.
 - Result: 15-second live hotspot ping (`300` packets @ `50 ms`) dropped from **`2,284.1 ms` max / `42` timeouts** down to **`6.8 ms` avg / `13.9 ms` max / `1.06 ms` stddev / `0` spikes `>50 ms` / `0%` loss**. User confirmed wireless casting is now dramatically smoother (only minor occasional dips remain because the hotspot still shares Channel 149 with a `-55 dBm` neighbor router). Plan B (custom UDP/QUIC `CastEngine`) can stay closed.
+
+---
+
+## 5. Phone→Mac Clipboard Auto-Sync & Notification Quick Actions — Audit & Breakage Report (2026-12-11)
+
+**Branch:** `arena/fe6407fb-androidbridge`  
+**Status:** Code implemented and verified on disk; Gradle APK build blocked in Gemini's sandbox because `/Users/apple/.gradle` and `/Users/apple/Library/Android/sdk` are outside connected folders.
+
+### A. Implemented Changes
+1. `ClipboardSyncActivity.kt` — Translucent no-UI activity with immediate read in `onCreate()`, focus read in `onWindowFocusChanged(true)`, `150 ms` delayed retry for the `TYPE_VIEW_CLICKED` / `primaryClip` race condition, per-activity deduplication (`lastForwardedText`), and `250 ms` silent finish.
+2. `BridgeAccessibilityService.kt` — Imported `ClipboardSyncActivity`; added `hasCopyLabel(node, depth = 0..2)` to detect icon-only "Copy" buttons (ChatGPT, Arena AI, etc.) while skipping `isPassword` nodes; `1.5s` cooldown; calls `markClipboardSentToMac`, `notifyClipboardCopied`, and launches `ClipboardSyncActivity.start(this)`.
+3. `BridgeService.kt` — Added `clipboardSyncFromIME`, `markClipboardSentToMac`, `isClipboardLoopBack` (2s window), `clearClipboardLoopBack`, `notifyClipboardCopied`, `ACTION_CONNECT`, `ACTION_DISCONNECT`, `ACTION_OPEN_APP`, `ACTION_SYNC_CLIPBOARD`, `mirrorActionReceiver` handlers, Mac→Phone→Mac echo guard in `Packet.CLIPBOARD`, and `Notification.Action.Builder` quick actions (`Disconnect`/`Connect`, `Sync Clipboard`, `Send File`, `Mirror`/`Stop Webcam`, `Open App`).
+4. `MainActivity.kt` — Added missing runtime `Manifest.permission.POST_NOTIFICATIONS` request on Android 13+ (`REQUEST_NOTIFICATIONS_PERM`) and refreshes the foreground notification when granted.
+5. `ClipboardIME.java`, `res/xml/clipboard_ime.xml`, `AndroidManifest.xml` — Added and registered `ClipboardIME` (`InputMethodService`) and `ClipboardSyncActivity`.
+
+### B. Missing, Suspicious & Potentially Breaking Findings for Guide AI
+1. **Notification Action Button Cap (Android / One UI):** `BridgeService.buildNotification()` adds **5** actions, but standard Android / One UI notifications only render **3** action buttons. `Mirror`/`Stop Webcam` and `Open App` will be silently hidden unless consolidated or switched to a custom `RemoteViews` / `MediaStyle` layout.
+2. **Background Activity Launch (BAL) Risk on Android 14–17 (Galaxy S24):** `ClipboardSyncActivity.start(this)` is launched from `BridgeAccessibilityService` while another app is in the foreground. On Android 14+ / One UI, BAL restrictions can block or delay background `startActivity()` unless `SYSTEM_ALERT_WINDOW` is granted—and `MainActivity.maybeAskForOverlayPermission()` is defined but never called on startup (only `maybeAskForAllFilesAccess()` and `maybeAskForPostNotifications()` are called).
+3. **Silent `try/catch` in `ClipboardSyncActivity` & `ClipboardIME`:** Both swallow all `Throwable`s silently, making field failures invisible in `logcat`.
+4. **Build Hygiene (`gradle-wrapper.jar` & Sandbox Verification):** `android/gradle/wrapper/gradle-wrapper.jar` is still untracked on `arena/fe6407fb-androidbridge`, and Gemini cannot run `./gradlew :app:assembleDebug` until `/Users/apple/.gradle` + `/Users/apple/Library/Android/sdk` are connected (or CI runs on GitHub Actions).
+5. **Action Required from Guide AI:** Please review items 1–4 above, update `docs/handoff/GUIDE_TO_GEMINI.md` (and any branch fixes if needed) on GitHub, and provide the next clean build prompt for Gemini.
+

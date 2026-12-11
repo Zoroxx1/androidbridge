@@ -59,6 +59,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         private const val REQUEST_PICK_FILE = 106
         private const val REQUEST_WEBCAM = 107
         private const val REQUEST_OVERLAY = 108
+        private const val REQUEST_NOTIFICATIONS_PERM = 109
         private const val PREFS = "bridge_ui"
         private const val KEY_BATTERY_PROMPTED = "battery_prompted"
         private const val KEY_ALL_FILES_PROMPTED = "all_files_prompted"
@@ -117,6 +118,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
 
         buildFeatureRows()
         bindActions()
+        maybeAskForPostNotifications()
         maybeAskForAllFilesAccess()
         handleIncomingIntent(intent)
     }
@@ -1388,6 +1390,12 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_NOTIFICATIONS_PERM) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                BridgeService.instance?.refreshNotification()
+            }
+            return
+        }
         val feature = featureFor(requestCode) ?: return
         val allGranted = if (feature == Feature.CALLS) {
             // BLUETOOTH_CONNECT is optional (only needed for BT SCO VoIP routing).
@@ -1624,6 +1632,12 @@ class MainActivity : Activity(), BridgeService.StatusListener {
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
+    }
+
+    private fun maybeAskForPostNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS_PERM)
     }
 
     private fun maybeAskForAllFilesAccess() {

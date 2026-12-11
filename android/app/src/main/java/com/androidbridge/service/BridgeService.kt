@@ -61,7 +61,12 @@ class BridgeService : Service() {
         const val ACTION_START_MIRROR = "com.androidbridge.ACTION_START_MIRROR"
         const val ACTION_STOP_WEBCAM = "com.androidbridge.ACTION_STOP_WEBCAM"
         const val ACTION_RECONNECT = "com.androidbridge.ACTION_RECONNECT"
+        const val ACTION_CONNECT = "com.androidbridge.ACTION_CONNECT"
+        const val ACTION_DISCONNECT = "com.androidbridge.ACTION_DISCONNECT"
+        const val ACTION_OPEN_APP = "com.androidbridge.ACTION_OPEN_APP"
+        const val ACTION_SYNC_CLIPBOARD = "com.androidbridge.ACTION_SYNC_CLIPBOARD"
 
+        private const val CLIPBOARD_LOOPBACK_WINDOW_MS = 2_000L
         private const val CONTACTS_RESYNC_MS = 5 * 60_000L
         private const val IDLE_TIMEOUT_MS = 60_000L
 
@@ -200,6 +205,23 @@ class BridgeService : Service() {
                 }
                 ACTION_RECONNECT -> {
                     restartBridgeTransport("notification")
+                }
+                ACTION_CONNECT -> {
+                    restartBridgeTransport("notification-connect")
+                }
+                ACTION_DISCONNECT -> {
+                    connection.dropActive()
+                    connected = false
+                    statusDetail = "Disconnected"
+                    notifyStatus()
+                }
+                ACTION_OPEN_APP -> {
+                    val openIntent = Intent(this@BridgeService, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    startActivity(openIntent)
+                }
+                ACTION_SYNC_CLIPBOARD -> {
+                    com.androidbridge.ui.ClipboardSyncActivity.start(this@BridgeService)
                 }
             }
         }
@@ -525,8 +547,43 @@ class BridgeService : Service() {
         }
     }
 
+    @Volatile
+    private var lastOutgoingClipText: String = ""
+
+    @Volatile
+    private var lastOutgoingClipAt: Long = 0L
+
     fun syncClipboardIfNeeded() {
         if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
+    }
+
+    fun clipboardSyncFromIME(text: String) {
+        if (text.isEmpty() || !feature(Feature.CLIPBOARD)) return
+        clearClipboardLoopBack()
+        clipboard.onBackgroundClip(text)
+        markClipboardSentToMac(text)
+        recordActivity("Clipboard synced")
+    }
+
+    fun markClipboardSentToMac(text: String) {
+        lastOutgoingClipText = text
+        lastOutgoingClipAt = System.currentTimeMillis()
+    }
+
+    fun isClipboardLoopBack(text: String): Boolean {
+        if (text.isEmpty() || lastOutgoingClipText.isEmpty()) return false
+        val elapsed = System.currentTimeMillis() - lastOutgoingClipAt
+        return elapsed in 0..CLIPBOARD_LOOPBACK_WINDOW_MS && text == lastOutgoingClipText
+    }
+
+    fun clearClipboardLoopBack() {
+        lastOutgoingClipText = ""
+        lastOutgoingClipAt = 0L
+    }
+
+    fun notifyClipboardCopied() {
+        recordActivity("Clipboard copy detected — syncing…")
+        notifyStatus()
     }
 
     fun packetSink(): Packet.Sink = connection
@@ -618,6 +675,10 @@ class BridgeService : Service() {
             addAction(ACTION_START_MIRROR)
             addAction(ACTION_STOP_WEBCAM)
             addAction(ACTION_RECONNECT)
+            addAction(ACTION_CONNECT)
+            addAction(ACTION_DISCONNECT)
+            addAction(ACTION_OPEN_APP)
+            addAction(ACTION_SYNC_CLIPBOARD)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(mirrorActionReceiver, mirrorFilter, Context.RECEIVER_NOT_EXPORTED)
@@ -826,6 +887,10 @@ class BridgeService : Service() {
 
             Packet.CLIPBOARD -> {
                 if (feature(Feature.CLIPBOARD) && !externalCastActive) {
+                    val incomingText = Packet.string(json, "content")
+                    if (incomingText.isNotEmpty() && !incomingText.startsWith("base64:")) {
+                        markClipboardSentToMac(incomingText)
+                    }
                     clipboard.handlePacket(json)
                     recordActivity("Clipboard synced")
                 }
@@ -1078,6 +1143,13 @@ class BridgeService : Service() {
             .setOnlyAlertOnce(true)
 
         if (BridgePrefs.showQuickActionsInNotification(this)) {
+            val connectDisconnectAction = if (connected) ACTION_DISCONNECT else ACTION_CONNECT
+            val connectDisconnectIntent = PendingIntent.getBroadcast(
+                this,
+                10,
+                Intent(connectDisconnectAction).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
             val sendFileIntent = PendingIntent.getActivity(
                 this,
                 1,
@@ -1092,23 +1164,39 @@ class BridgeService : Service() {
                 Intent(if (webcam.isRunning()) ACTION_STOP_WEBCAM else ACTION_START_MIRROR).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val reconnectIntent = PendingIntent.getBroadcast(
+            val syncClipboardIntent = PendingIntent.getBroadcast(
                 this,
-                3,
-                Intent(ACTION_RECONNECT).setPackage(packageName),
+                11,
+                Intent(ACTION_SYNC_CLIPBOARD).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val openAppIntent = PendingIntent.getBroadcast(
+                this,
+                12,
+                Intent(ACTION_OPEN_APP).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
-            @Suppress("DEPRECATION")
-            builder.addAction(0, "📁 Send File", sendFileIntent)
-            @Suppress("DEPRECATION")
-            builder.addAction(
-                0,
+            val addQuickAction: (String, PendingIntent) -> Unit = { label, pi ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    builder.addAction(Notification.Action.Builder(null, label, pi).build())
+                } else {
+                    @Suppress("DEPRECATION")
+                    builder.addAction(0, label, pi)
+                }
+            }
+
+            addQuickAction(
+                if (connected) "🔌 Disconnect" else "🔗 Connect",
+                connectDisconnectIntent,
+            )
+            addQuickAction("📋 Sync Clipboard", syncClipboardIntent)
+            addQuickAction("📁 Send File", sendFileIntent)
+            addQuickAction(
                 if (webcam.isRunning()) "📷 Stop Webcam" else "📱 Mirror",
                 secondActionIntent,
             )
-            @Suppress("DEPRECATION")
-            builder.addAction(0, "↻ Reconnect", reconnectIntent)
+            addQuickAction("⚙ Open App", openAppIntent)
         }
 
         return builder.build()

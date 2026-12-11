@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.androidbridge.features.ClipboardHandler
 import com.androidbridge.shared.BridgePrefs
 import com.androidbridge.shared.Feature
+import com.androidbridge.ui.ClipboardSyncActivity
 
 /**
  * AccessibilityService (SEC-04):
@@ -157,15 +158,10 @@ class BridgeAccessibilityService : AccessibilityService() {
                 }
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                // "Copy" button tapped — never inspect password fields (SEC-04).
+                // "Copy" button tapped — check node and immediate children, never inspect password fields (SEC-04).
                 val isCopy = event.source?.let { src ->
                     try {
-                        if (src.isPassword) {
-                            false
-                        } else {
-                            val label = (src.text?.toString() ?: "") + " " + (src.contentDescription?.toString() ?: "")
-                            label.contains("copy", ignoreCase = true)
-                        }
+                        hasCopyLabel(src, depth = 0)
                     } finally {
                         @Suppress("DEPRECATION")
                         try { src.recycle() } catch (_: Throwable) {}
@@ -227,20 +223,43 @@ class BridgeAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun hasCopyLabel(node: AccessibilityNodeInfo, depth: Int): Boolean {
+        if (node.isPassword) return false
+        val label = (node.text?.toString() ?: "") + " " + (node.contentDescription?.toString() ?: "")
+        if (label.contains("copy", ignoreCase = true)) return true
+        if (depth >= 2) return false
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val matched = try {
+                hasCopyLabel(child, depth + 1)
+            } finally {
+                @Suppress("DEPRECATION")
+                try { child.recycle() } catch (_: Throwable) {}
+            }
+            if (matched) return true
+        }
+        return false
+    }
+
     private fun forwardLastSelectedText() {
         val now = System.currentTimeMillis()
         if (now - lastCopyForwardAt < COPY_FORWARD_COOLDOWN_MS) return
+        lastCopyForwardAt = now
 
         val text = lastSelectedText
         if (text != null) {
             lastSelectedText = null
             if (now - lastSelectionAt <= SELECTION_STALE_MS) {
-                lastCopyForwardAt = now
+                BridgeService.instance?.markClipboardSentToMac(text)
+                BridgeService.instance?.notifyClipboardCopied()
                 ClipboardHandler.instance?.onBackgroundClip(text)
+                ClipboardSyncActivity.start(this)
                 return
             }
         }
-        // Fallback when focused in-app (or if OS grants focus briefly during copy)
+
+        BridgeService.instance?.notifyClipboardCopied()
+        ClipboardSyncActivity.start(this)
         onCopyDetected()
     }
 

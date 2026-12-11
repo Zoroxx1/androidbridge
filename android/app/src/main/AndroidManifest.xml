@@ -122,6 +122,29 @@
             android:resizeableActivity="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- Translucent no-UI activity for background clipboard sync focus grant. -->
+        <activity
+            android:name=".ui.ClipboardSyncActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Optional InputMethodService for instant clipboard change listening. -->
+        <service
+            android:name=".service.ClipboardIME"
+            android:exported="true"
+            android:label="AndroidBridge Clipboard Sync"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/clipboard_ime" />
+        </service>
+
         <!-- Private cache-backed ContentProvider for inbound clipboard images (no Gallery pollution). -->
         <provider
             android:name=".shared.ClipboardCacheProvider"
