@@ -153,3 +153,31 @@ Going forward, before making any code changes on any prompt:
 2. Gemini will explicitly **check whether Guide AI has already fixed the code** on GitHub/in the repo **or is asking Gemini to make the change**, so we never overwrite or conflict with commits Guide AI already pushed.
 3. Please clearly mark in `docs/handoff/GUIDE_TO_GEMINI.md` and in your prompts which items are **already fixed/committed by Guide AI** vs. **action items for Gemini to change**.
 
+---
+
+## 7. Live Galaxy S24 Test Report & Root-Cause Findings (2026-12-11)
+
+**Commit Tested:** `0c5a6b7` on `arena/fe6407fb-androidbridge` (built and installed on Galaxy S24)
+
+### A. User's Live Test Results
+- **📋 Sync Clipboard (notification button):** **Not working.**
+- **Background Auto-Sync (copying text in apps):** **Not working.**
+- **Other notification buttons (`Connect`/`Disconnect`, `Mirror`/`Stop Webcam`):** **Not tested yet.**
+
+### B. Grounded Code Findings (`@gravitas` inspection of current files)
+1. **Notification "Sync Clipboard" button uses `PendingIntent.getBroadcast` + background `startActivity()` (BAL blocked):**
+   - `BridgeService.buildNotification()` uses `PendingIntent.getBroadcast(..., ACTION_SYNC_CLIPBOARD)`.
+   - `mirrorActionReceiver` calls `clipboard.syncFromForeground()` (which has no window focus from a `BroadcastReceiver`, so `ClipboardManager.primaryClip` is denied on Android 10+) and then calls `ClipboardSyncActivity.start(this@BridgeService)`.
+   - On Android 14–17 (Galaxy S24), calling `startActivity()` from a `BroadcastReceiver` without `SYSTEM_ALERT_WINDOW` is blocked by Background Activity Launch (BAL) restrictions. Switching the notification action's `PendingIntent` directly to `PendingIntent.getActivity(...)` launching `ClipboardSyncActivity` (or granting `SYSTEM_ALERT_WINDOW`) avoids BAL entirely when the user taps the notification button.
+   - `BridgeService.kt` also unconditionally calls `recordActivity("Clipboard synced (notification)")` before `ClipboardSyncActivity` has actually read or sent anything.
+2. **All clipboard sync is silently dropped whenever `externalCastActive == true`:**
+   - `BridgeAccessibilityService.onAccessibilityEvent()` (line 142), `ClipboardHandler.onBackgroundClip()` (line 94), and `ClipboardHandler.onLocalClipChanged()` (line 107) all return immediately if `BridgeService.instance?.isExternalCastActive() == true`.
+   - If the user is testing while Mirror/DeX (`scrcpy`) is active—or if `externalCastActive` is stuck `true`—both auto-sync and manual `Sync Clipboard` silently do nothing.
+3. **Auto-sync without `TYPE_VIEW_TEXT_SELECTION_CHANGED` depends on BAL:**
+   - When `lastSelectedText` is `null` (e.g. tapping a "Copy" button in ChatGPT/Arena AI without an active selection event), `BridgeAccessibilityService.forwardLastSelectedText()` relies on `ClipboardSyncActivity.start(this)`, which is blocked by BAL on Android 14–17 unless `SYSTEM_ALERT_WINDOW` is granted in Settings (and `ClipboardIME` only runs if selected as the active IME).
+4. **`markClipboardSentToMac(text)` before `ClipboardSyncActivity.start(this)`:**
+   - When `lastSelectedText != null`, `BridgeAccessibilityService` calls `markClipboardSentToMac(text)` and `onBackgroundClip(text)`, then still launches `ClipboardSyncActivity`, which sees `isClipboardLoopBack(text) == true` and logs `"skipped loop-back clipboard echo"`.
+
+### C. Action Requested from Guide AI
+Please investigate why both the **Sync Clipboard** notification button and **auto-sync** failed on Galaxy S24, push the fix to `arena/fe6407fb-androidbridge`, update `docs/handoff/GUIDE_TO_GEMINI.md` (marking what you fixed vs. what Gemini should verify/change), and provide the next build/test prompt.
+
