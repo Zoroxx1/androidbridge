@@ -207,21 +207,30 @@ class BridgeService : Service() {
                     restartBridgeTransport("notification")
                 }
                 ACTION_CONNECT -> {
+                    wakeFromIdle()
                     restartBridgeTransport("notification-connect")
+                    recordActivity("Connect tapped (notification)")
+                    notifyStatus()
                 }
                 ACTION_DISCONNECT -> {
+                    wakeFromIdle()
                     connection.dropActive()
                     connected = false
                     statusDetail = "Disconnected"
+                    recordActivity("Disconnect tapped (notification)")
                     notifyStatus()
                 }
                 ACTION_OPEN_APP -> {
                     val openIntent = Intent(this@BridgeService, MainActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     startActivity(openIntent)
                 }
                 ACTION_SYNC_CLIPBOARD -> {
+                    wakeFromIdle()
+                    if (feature(Feature.CLIPBOARD)) clipboard.syncFromForeground()
                     com.androidbridge.ui.ClipboardSyncActivity.start(this@BridgeService)
+                    recordActivity("Clipboard synced (notification)")
+                    notifyStatus()
                 }
             }
         }
@@ -339,6 +348,15 @@ class BridgeService : Service() {
     fun statusText(): String = statusDetail
     fun isScreenMirrorRunning(): Boolean = mirror.isRunning()
     fun isWebcamRunning(): Boolean = webcam.isRunning()
+
+    /** Called by BridgeAccessibilityService when a copy event is detected — updates the
+     *  persistent notification to show "📋 Copied — syncing…" so the user knows it's
+     *  being handled automatically. */
+    fun notifyClipboardCopied() {
+        recordActivity("Clipboard copy detected — syncing…")
+        notifyStatus()
+    }
+
     fun startWebcam() {
         wakeFromIdle()
         if (mirror.isRunning()) {
@@ -579,11 +597,6 @@ class BridgeService : Service() {
     fun clearClipboardLoopBack() {
         lastOutgoingClipText = ""
         lastOutgoingClipAt = 0L
-    }
-
-    fun notifyClipboardCopied() {
-        recordActivity("Clipboard copy detected — syncing…")
-        notifyStatus()
     }
 
     fun packetSink(): Packet.Sink = connection
@@ -1150,30 +1163,16 @@ class BridgeService : Service() {
                 Intent(connectDisconnectAction).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val sendFileIntent = PendingIntent.getActivity(
-                this,
-                1,
-                Intent(this, MainActivity::class.java)
-                    .putExtra("action", "send_file")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            val secondActionIntent = PendingIntent.getBroadcast(
-                this,
-                2,
-                Intent(if (webcam.isRunning()) ACTION_STOP_WEBCAM else ACTION_START_MIRROR).setPackage(packageName),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
             val syncClipboardIntent = PendingIntent.getBroadcast(
                 this,
                 11,
                 Intent(ACTION_SYNC_CLIPBOARD).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val openAppIntent = PendingIntent.getBroadcast(
+            val mirrorIntent = PendingIntent.getBroadcast(
                 this,
-                12,
-                Intent(ACTION_OPEN_APP).setPackage(packageName),
+                2,
+                Intent(if (webcam.isRunning()) ACTION_STOP_WEBCAM else ACTION_START_MIRROR).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
@@ -1191,12 +1190,10 @@ class BridgeService : Service() {
                 connectDisconnectIntent,
             )
             addQuickAction("📋 Sync Clipboard", syncClipboardIntent)
-            addQuickAction("📁 Send File", sendFileIntent)
             addQuickAction(
                 if (webcam.isRunning()) "📷 Stop Webcam" else "📱 Mirror",
-                secondActionIntent,
+                mirrorIntent,
             )
-            addQuickAction("⚙ Open App", openAppIntent)
         }
 
         return builder.build()

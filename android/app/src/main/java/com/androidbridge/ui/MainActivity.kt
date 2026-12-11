@@ -120,6 +120,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         bindActions()
         maybeAskForPostNotifications()
         maybeAskForAllFilesAccess()
+        maybeAskForOverlayPermission()
         handleIncomingIntent(intent)
     }
 

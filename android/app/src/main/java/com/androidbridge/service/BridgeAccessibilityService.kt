@@ -96,6 +96,7 @@ class BridgeAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastClipTimestamp: Long = 0L
 
+
     override fun onServiceConnected() {
         instance = this
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -116,7 +117,8 @@ class BridgeAccessibilityService : AccessibilityService() {
             try {
                 (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
                     ?.removePrimaryClipChangedListener(l)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "removePrimaryClipChangedListener failed: ${t.message}")
             }
         }
         clipListener = null
@@ -284,7 +286,8 @@ class BridgeAccessibilityService : AccessibilityService() {
             if (!text.isNullOrEmpty()) {
                 ClipboardHandler.instance?.onBackgroundClip(text)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "tryReadAndForwardClipboard failed: ${t.message}")
         }
     }
 
