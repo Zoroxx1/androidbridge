@@ -639,13 +639,15 @@ class ScreenMirrorHandler(
             }
 
             // Cap frame rate so the encoder thread does not burn CPU between frames.
+            // Drop instead of sleep: sleeping stalls the codec's callback thread and delays
+            // buffer release, causing dropped frames and added latency.
             val elapsed = System.currentTimeMillis() - lastFrameSentAt
             if (elapsed in 0 until FRAME_INTERVAL_MS && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                 try {
-                    Thread.sleep(FRAME_INTERVAL_MS - elapsed)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
+                    codec.releaseOutputBuffer(index, false)
+                } catch (_: Throwable) {
                 }
+                return
             }
 
             val output = try {

@@ -94,8 +94,10 @@ class ClipboardHandler(
     fun onBackgroundClip(text: String) {
         if (!enabled()) return
         if (isEcho()) return
-        if (text == lastSentText) return
-        lastSentText = text
+        synchronized(this) {
+            if (text == lastSentText) return
+            lastSentText = text
+        }
         lastTouchedAt = System.currentTimeMillis()
         sink.sendPacket(Packet.build(Packet.TYPE to Packet.CLIPBOARD, "content" to text))
     }
@@ -136,8 +138,11 @@ class ClipboardHandler(
         }
 
         val text = item.coerceToText(appContext)?.toString() ?: return
-        if (text.isEmpty() || text == lastSentText) return
-        lastSentText = text
+        if (text.isEmpty()) return
+        synchronized(this) {
+            if (text == lastSentText) return
+            lastSentText = text
+        }
         sink.sendPacket(
             Packet.build(
                 Packet.TYPE to Packet.CLIPBOARD,

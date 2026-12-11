@@ -887,7 +887,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         sendFilesCard.setOnClickListener { pickFiles() }
 
         disconnectCard.setOnClickListener {
-            BridgeService.stop(this)
+            BridgeService.unpair()
             Toast.makeText(this, R.string.disconnect, Toast.LENGTH_SHORT).show()
             refreshStatus()
         }

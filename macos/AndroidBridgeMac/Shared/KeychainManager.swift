@@ -52,20 +52,38 @@ enum KeychainManager {
     // ------------------------------------------------------------- plumbing
 
     private static func save(value: String, account: String) -> Bool {
-        delete(account: account)
-
         let data = Data(value.utf8)
-        let query: [String: Any] = [
+
+        let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecValueData as String: data,
         ]
-        let status = SecItemAdd(query as CFDictionary, nil)
-        if status != errSecSuccess {
-            NSLog("AndroidBridge: Keychain save failed for \(account): \(status)")
+
+        // Try update first so a failed SecItemAdd never erases working credentials.
+        let updateQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let updateAttributes: [String: Any] = [
+            kSecValueData as String: data,
+        ]
+
+        let updateStatus = SecItemUpdate(updateQuery as CFDictionary, updateAttributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
         }
-        return status == errSecSuccess
+        if updateStatus != errSecItemNotFound {
+            NSLog("AndroidBridge: Keychain update failed for \(account): \(updateStatus)")
+        }
+
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus != errSecSuccess {
+            NSLog("AndroidBridge: Keychain add failed for \(account): \(addStatus)")
+        }
+        return addStatus == errSecSuccess
     }
 
     private static func load(account: String) -> String? {

@@ -121,7 +121,7 @@ class CameraStreamHandler(
 
     private var availableCameras: List<CameraInfo> = emptyList()
     private var currentCameraId: String = ""
-    private var activePreset: QualityPreset = presets["hd"]!!
+    private var activePreset: QualityPreset = presets["hd"] ?: QualityPreset("hd", 1280, 720, 30, 2_500_000)
 
     @Volatile
     private var running = false
@@ -233,7 +233,7 @@ class CameraStreamHandler(
         }
 
         val mode = qualityMode ?: BridgePrefs.webcamQuality(appContext)
-        activePreset = presets[mode] ?: presets["hd"]!!
+        activePreset = presets[mode] ?: presets["hd"] ?: QualityPreset("hd", 1280, 720, 30, 2_500_000)
         BridgePrefs.setWebcamQuality(appContext, activePreset.mode)
 
         availableCameras = discoverCameras()

@@ -115,10 +115,12 @@ final class WebRtcManager: NSObject, @unchecked Sendable {
         )
         peerConnection.offer(for: constraints) { [weak self] sdp, error in
             guard let self, let sdp, error == nil else { return }
-            self.peerConnection?.setLocalDescription(sdp) { _ in }
-            self.onSendSignaling?(
-                self.json(type: PacketType.rtcOffer.rawValue, fields: ["sdp": sdp.sdp])
-            )
+            self.peerConnection?.setLocalDescription(sdp) { [weak self] in
+                guard let self else { return }
+                self.onSendSignaling?(
+                    self.json(type: PacketType.rtcOffer.rawValue, fields: ["sdp": sdp.sdp])
+                )
+            }
         }
     }
 
@@ -165,8 +167,6 @@ extension WebRtcManager: RTCPeerConnectionDelegate {
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCPeerConnectionState) {
         switch stateChanged {
-        case .connected:
-            onStateChange?(true)
         case .failed, .closed, .disconnected:
             onStateChange?(false)
         default:
@@ -179,8 +179,6 @@ extension WebRtcManager: RTCPeerConnectionDelegate {
         didChange newState: RTCIceConnectionState
     ) {
         switch newState {
-        case .connected, .completed:
-            onStateChange?(true)
         case .failed, .disconnected, .closed:
             onStateChange?(false)
         default:

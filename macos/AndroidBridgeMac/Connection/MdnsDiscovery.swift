@@ -41,12 +41,12 @@ final class MdnsDiscovery: NSObject {
         guard !browsing else { return }
         browsing = true
         resolved = false
+        services.removeAll()
         browser.searchForServices(ofType: Self.serviceType, inDomain: "local.")
     }
 
     /// Stops browsing and forgets every service found so far.
     func stop() {
-        guard browsing else { return }
         browsing = false
         browser.stop()
         services.forEach { $0.stop() }
@@ -65,6 +65,9 @@ final class MdnsDiscovery: NSObject {
         // Stop browsing immediately once resolved so Bonjour does not keep scanning during Mirror/DeX.
         browsing = false
         browser.stop()
+        // Forget resolved services so a later re-announcement of the same phone
+        // is not discarded by the duplicate guard in didFind.
+        services.removeAll()
 
         let host: String
         if candidate.contains(":") {
@@ -123,6 +126,8 @@ extension MdnsDiscovery: NetServiceDelegate {
 
     func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
         guard !resolved else { return }
+        services.removeAll { $0.name == sender.name }
+        sender.stop()
         onFailed?()
     }
 

@@ -778,7 +778,9 @@ extension PhoneFilesWindow: NSCollectionViewDataSource, NSCollectionViewDelegate
     }
 
     func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
-        let cell = collectionView.makeItem(withIdentifier: Self.gridItemID, for: indexPath) as! PhoneGridCell
+        guard let cell = collectionView.makeItem(withIdentifier: Self.gridItemID, for: indexPath) as? PhoneGridCell else {
+            return NSCollectionViewItem()
+        }
         let item = items[indexPath.item]
         cell.configure(item: item)
         if !item.isDir && (item.mime.hasPrefix("image/") || item.mime.hasPrefix("video/")) {
