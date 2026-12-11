@@ -76,7 +76,6 @@ public class ClipboardIME extends InputMethodService
             try {
                 clipboard.removePrimaryClipChangedListener(this);
             } catch (Exception ignored) {
-                Log.w(TAG, "Failed to remove clipboard change listener", ignored);
             }
         }
     }

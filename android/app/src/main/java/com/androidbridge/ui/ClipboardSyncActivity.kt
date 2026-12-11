@@ -1,8 +1,6 @@
 package com.androidbridge.ui
 
 import android.app.Activity
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -10,8 +8,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import androidx.core.app.NotificationCompat
-import com.androidbridge.R
 import com.androidbridge.service.BridgeService
 
 /**
@@ -22,59 +18,18 @@ import com.androidbridge.service.BridgeService
  * focus, which satisfies Android 10–17's ClipboardService focus requirement and lets us
  * read primaryClip silently. We then forward the text to the Mac over the existing TLS
  * WebSocket and finish — typically in under 200 ms, no user tap required.
- *
- * On Android 10+, Background Activity Launch (BAL) restrictions may block
- * startActivity() from a background AccessibilityService. If launch fails, we fall
- * back to posting a heads-up notification with a "Sync Clipboard" action.
  */
 class ClipboardSyncActivity : Activity() {
 
     companion object {
         private const val TAG = "AndroidBridge/ClipboardSync"
         private const val AUTO_FINISH_DELAY_MS = 500L
-        private const val CLIPBOARD_NOTIF_CHANNEL = "com.androidbridge.clipboard_sync"
-        private const val CLIPBOARD_NOTIF_ID = 9001
 
         fun start(context: Context) {
             val intent = Intent(context, ClipboardSyncActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             }
-            try {
-                context.startActivity(intent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Background Activity Launch blocked, falling back to notification", e)
-                postClipboardSyncNotification(context)
-            }
-        }
-
-        private fun postClipboardSyncNotification(context: Context) {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                nm.createNotificationChannel(NotificationChannel(
-                    CLIPBOARD_NOTIF_CHANNEL,
-                    "Clipboard Sync",
-                    NotificationManager.IMPORTANCE_HIGH
-                ).apply {
-                    description = "Tap to sync copied clipboard text to Mac"
-                    enableLights(true)
-                    enableVibration(true)
-                })
-            }
-            val syncIntent = Intent(context, ClipboardSyncActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            val pending = android.app.PendingIntent.getActivity(
-                context, CLIPBOARD_NOTIF_ID, syncIntent,
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-            nm.notify(CLIPBOARD_NOTIF_ID, NotificationCompat.Builder(context, CLIPBOARD_NOTIF_CHANNEL)
-                .setSmallIcon(R.drawable.ic_stat_bridge)
-                .setContentTitle("Clipboard copy detected")
-                .setContentText("Tap to sync to Mac")
-                .setContentIntent(pending)
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .build())
+            context.startActivity(intent)
         }
     }
 
@@ -86,7 +41,7 @@ class ClipboardSyncActivity : Activity() {
 
         // Translucent theme means no visible UI; the activity still gains focus so
         // ClipboardManager.readPrimaryClip() is allowed by ClipboardService.
-        val cm = getSystemService(Context.ClipboardService) as? ClipboardManager ?: run {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: run {
             finish()
             return
         }
