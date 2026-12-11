@@ -144,3 +144,12 @@ Live measurements on the user's Mac + Galaxy S24 hotspot (user has no separate r
 4. **Build Hygiene (`gradle-wrapper.jar` & Sandbox Verification):** `android/gradle/wrapper/gradle-wrapper.jar` is still untracked on `arena/fe6407fb-androidbridge`, and Gemini cannot run `./gradlew :app:assembleDebug` until `/Users/apple/.gradle` + `/Users/apple/Library/Android/sdk` are connected (or CI runs on GitHub Actions).
 5. **Action Required from Guide AI:** Please review items 1–4 above, update `docs/handoff/GUIDE_TO_GEMINI.md` (and any branch fixes if needed) on GitHub, and provide the next clean build prompt for Gemini.
 
+---
+
+## 6. Gemini Pre-Change Workflow Update (`@gravitas` + Fix-vs-Request Check)
+
+Going forward, before making any code changes on any prompt:
+1. Gemini will always run under **`@gravitas`** (grounding by reading the target files, callers, and tests before mutating, and verifying with concrete evidence after editing).
+2. Gemini will explicitly **check whether Guide AI has already fixed the code** on GitHub/in the repo **or is asking Gemini to make the change**, so we never overwrite or conflict with commits Guide AI already pushed.
+3. Please clearly mark in `docs/handoff/GUIDE_TO_GEMINI.md` and in your prompts which items are **already fixed/committed by Guide AI** vs. **action items for Gemini to change**.
+
