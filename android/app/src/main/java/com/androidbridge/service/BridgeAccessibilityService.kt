@@ -477,6 +477,7 @@ class BridgeAccessibilityService : AccessibilityService() {
                     }
                 }
             } catch (_: Throwable) {
+                Log.w(TAG, "Failed to enumerate displays in inspectNodesInBox")
             }
         }
         if (roots.isEmpty()) {
@@ -540,6 +541,7 @@ class BridgeAccessibilityService : AccessibilityService() {
             try {
                 clearCache()
             } catch (_: Throwable) {
+                Log.w(TAG, "Failed to flush accessibility cache")
             }
         }
     }
@@ -577,6 +579,7 @@ class BridgeAccessibilityService : AccessibilityService() {
                     win.root?.let { roots.add(it) }
                 }
             } catch (_: Throwable) {
+                Log.w(TAG, "Failed to enumerate displays in inspectFileLabelsAtPoint")
             }
         }
         if (roots.isEmpty()) {
@@ -640,7 +643,9 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         for (root in roots) {
             try {
-                try { root.refresh() } catch (_: Throwable) {}
+                try { root.refresh() } catch (_: Throwable) {
+                    Log.w(TAG, "Failed to refresh accessibility node in inspectNodesInBox")
+                }
                 walk(root)
             } finally {
                 @Suppress("DEPRECATION")
@@ -687,6 +692,7 @@ class BridgeAccessibilityService : AccessibilityService() {
                     win.root?.let { roots.add(it) }
                 }
             } catch (_: Throwable) {
+                Log.w(TAG, "Failed to enumerate displays in inspectCheckedSelection")
             }
         }
         if (roots.isEmpty()) {
@@ -777,7 +783,9 @@ class BridgeAccessibilityService : AccessibilityService() {
 
         for (root in roots) {
             try {
-                try { root.refresh() } catch (_: Throwable) {}
+                try { root.refresh() } catch (_: Throwable) {
+                    Log.w(TAG, "Failed to refresh accessibility node in inspectCheckedSelection")
+                }
                 walk(root)
             } finally {
                 @Suppress("DEPRECATION")

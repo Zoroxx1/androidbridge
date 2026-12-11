@@ -1156,6 +1156,8 @@ class BridgeService : Service() {
             .setOnlyAlertOnce(true)
 
         if (BridgePrefs.showQuickActionsInNotification(this)) {
+            // Android/One UI caps notification quick actions at 3 visible buttons:
+            // Connect/Disconnect, Sync Clipboard, and Mirror/Webcam.
             val connectDisconnectAction = if (connected) ACTION_DISCONNECT else ACTION_CONNECT
             val connectDisconnectIntent = PendingIntent.getBroadcast(
                 this,
