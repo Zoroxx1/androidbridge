@@ -20,6 +20,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -46,6 +47,7 @@ import com.androidbridge.shared.Feature
 class MainActivity : Activity(), BridgeService.StatusListener {
 
     companion object {
+        private const val TAG = "AndroidBridge/ui"
         const val EXTRA_REQUEST_MIRROR = "com.androidbridge.EXTRA_REQUEST_MIRROR"
 
         @Volatile
@@ -887,9 +889,10 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         sendFilesCard.setOnClickListener { pickFiles() }
 
         disconnectCard.setOnClickListener {
-            BridgeService.unpair()
+            BridgeService.instance?.unpair()
             Toast.makeText(this, R.string.disconnect, Toast.LENGTH_SHORT).show()
             refreshStatus()
+            refreshPairingCard()
         }
 
         restartCard.setOnClickListener {
