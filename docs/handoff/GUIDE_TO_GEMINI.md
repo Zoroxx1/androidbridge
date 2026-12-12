@@ -68,4 +68,53 @@ Build and test the clipboard sync fixes on arena/fe6407fb-androidbridge:
 Deliverable: a short report with logcat excerpts, bench.py before/after numbers, and whether each of items 3–6 passed. If anything fails, include the failing logcat lines and the exact reproduction steps.
 ```
 
+---
+
+## Clipboard spike — seamless phone → Mac background sync (ADB grant approach)
+
+**Problem:** On Android 10+, `ClipboardManager.primaryClip` reads are denied for background apps, including `InputMethodService` (`ClipboardIME`). The existing `ClipboardIME.onPrimaryClipChanged()` called `clipboardManager.getPrimaryClip()` directly, which fails silently on Galaxy S24. Background clipboard sync only worked via copy-toast / Copy-button detection that launches `ClipboardSyncActivity` — not on every clipboard change.
+
+**Fix (commit pending):** `ClipboardIME.onPrimaryClipChanged()` now launches `ClipboardSyncActivity` (focus-read activity) instead of reading `primaryClip` directly. The activity gets window focus, reads the clipboard, and forwards to Mac via `BridgeService.clipboardSyncFromIME()`. Fully automatic — no user tap, no app open.
+
+**File changed:**
+- `android/app/src/main/java/com/androidbridge/service/ClipboardIME.java` — `onPrimaryClipChanged()` launches `ClipboardSyncActivity` with `FLAG_ACTIVITY_NEW_TASK | CLEAR_TOP | NO_ANIMATION | EXCLUDE_FROM_RECENTS`; removed the denied `getPrimaryClip()` read.
+
+**One-time bootstrap (ADB grants, run once after install):**
+```bash
+adb shell pm grant com.androidbridge android.permission.READ_LOGS
+adb shell appops set com.androidbridge SYSTEM_ALERT_WINDOW allow
+adb shell am force-stop com.androidbridge
+```
+Then reopen AndroidBridge and enable the input method: Settings → Languages & input → Virtual keyboard → AndroidBridge Clipboard Sync.
+
+**IME enablement (user action, one-time):**
+The `ClipboardIME` input method must be enabled in system settings before background clipboard listening works. This is an Android platform requirement — input methods cannot be auto-enabled by an app.
+
+**Flow after bootstrap:**
+1. User copies any text on the phone (any app)
+2. `ClipboardIME.onPrimaryClipChanged()` fires
+3. Sensitive-clip check + timestamp dedupe (`lastClipTimestamp`)
+4. Launch `ClipboardSyncActivity` (translucent, ~200ms flash, excluded from recents)
+5. Activity `onCreate()` + `onWindowFocusChanged()` read `primaryClip` while focused (allowed)
+6. Forward to Mac via `BridgeService.clipboardSyncFromIME(text)`
+7. Activity finishes silently; user sees nothing
+
+**Dedupe protection (no duplicate sends):**
+- `ClipboardIME.lastClipTimestamp` — skips repeated `onPrimaryClipChanged` for same clip timestamp
+- `ClipboardSyncActivity.lastForwardedText` — skips re-forward of identical text
+- `BridgeService.isClipboardLoopBack()` — skips echo of text just received from Mac
+
+**Test items (spike validation on Galaxy S24):**
+1. Copy text in any app (WhatsApp, Chrome, Notes, etc.) → appears on Mac within ~300ms
+2. Copy while app is in background → still syncs (no app open required)
+3. Copy while DeX/scrcpy active → still syncs (externalCastActive guard removed)
+4. Copy same text twice → sent only once (no duplicate)
+5. Copy password-manager entry (IS_SENSITIVE) → skipped, not sent
+6. Mac → phone copy → not echoed back (loop-back protection)
+7. `adb logcat | grep AndroidBridge` — confirms "IME detected clipboard change" and "auto-synced clipboard" log lines
+
+**Success criteria:** 50/50 phone copies appear on Mac, median < 300ms, zero duplicates, zero sensitive clips leaked.
+
+**Rollback:** If the focus-read activity is blocked by BAL on Android 14–17, revert `ClipboardIME.java` to the previous `getPrimaryClip()` approach (which silently fails on background) and fall back to copy-toast detection only.
+
 **Spec standing constraints:** never edit/skip/delete `macos/Tests/CastMappingTests`; benchmark before/after with `bench.py`; preserve `08ac313` Bento Control Center style and Android Bento Dashboard; all features (except Screen Mirror, Samsung DeX) must operate reliably at full speed over Mobile Hotspot and P2P.

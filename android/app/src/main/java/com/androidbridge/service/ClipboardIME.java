@@ -1,15 +1,16 @@
 package com.androidbridge.service;
 
-import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
 import android.util.Log;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import com.androidbridge.features.ClipboardHandler;
+import com.androidbridge.ui.ClipboardSyncActivity;
 
 /**
  * InputMethodService implementing ClipboardManager.OnPrimaryClipChangedListener
@@ -21,7 +22,6 @@ public class ClipboardIME extends InputMethodService
     private static final String TAG = "AndroidBridge/ClipboardIME";
 
     private ClipboardManager clipboardManager;
-    private String lastSentText = "";
     private long lastClipTimestamp = 0L;
     private boolean listenerRegistered = false;
 
@@ -94,19 +94,21 @@ public class ClipboardIME extends InputMethodService
             }
             if (ts > 0L && ts == lastClipTimestamp) return;
 
-            ClipData clip = clipboardManager.getPrimaryClip();
-            if (clip == null || clip.getItemCount() == 0) return;
-            if (ts > 0L) lastClipTimestamp = ts;
+            // Direct primaryClip read is DENIED on Android 10+ for background apps,
+            // including InputMethodService. Launch ClipboardSyncActivity which gets
+            // focus and can read the clipboard — fully automatic, no user tap.
+            lastClipTimestamp = ts;
 
-            CharSequence raw = clip.getItemAt(0).coerceToText(this);
-            if (raw == null) return;
+            Intent intent = new Intent(this, ClipboardSyncActivity.class);
+            intent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK |
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP |
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION |
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            );
+            startActivity(intent);
 
-            String text = raw.toString();
-            if (!text.isEmpty() && !text.equals(lastSentText) && !service.isClipboardLoopBack(text)) {
-                lastSentText = text;
-                service.clipboardSyncFromIME(text);
-                Log.i(TAG, "IME forwarded clipboard (" + text.length() + " chars)");
-            }
+            Log.i(TAG, "IME detected clipboard change, launched sync activity for focus read");
         } catch (Throwable t) {
             Log.w(TAG, "onPrimaryClipChanged failed: " + t.getMessage());
         }
