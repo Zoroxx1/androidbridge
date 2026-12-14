@@ -8,7 +8,6 @@ import android.inputmethodservice.InputMethodService;
 import android.os.Build;
 import android.util.Log;
 import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputConnection;
 import com.androidbridge.features.ClipboardHandler;
 import com.androidbridge.ui.ClipboardSyncActivity;
 
@@ -39,8 +38,8 @@ public class ClipboardIME extends InputMethodService
     }
 
     @Override
-    public InputConnection onStartInputView(EditorInfo attribute, boolean restarting) {
-        return null;
+    public void onStartInputView(EditorInfo attribute, boolean restarting) {
+        super.onStartInputView(attribute, restarting);
     }
 
     @Override

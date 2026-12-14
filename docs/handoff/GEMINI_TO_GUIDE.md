@@ -181,3 +181,16 @@ Going forward, before making any code changes on any prompt:
 ### C. Action Requested from Guide AI
 Please investigate why both the **Sync Clipboard** notification button and **auto-sync** failed on Galaxy S24, push the fix to `arena/fe6407fb-androidbridge`, update `docs/handoff/GUIDE_TO_GEMINI.md` (marking what you fixed vs. what Gemini should verify/change), and provide the next build/test prompt.
 
+---
+
+## 8. Recurring Compile Breaks from Uncompiled Sandbox Pushes (2026-12-14)
+
+**User Feedback:** The last two builds pulled from `origin/arena/fe6407fb-androidbridge` failed compilation on the user's Mac before `adb install` could even run:
+1. **`aa1f9b8` (`MainActivity.kt`):** Used `Log.w(TAG, ...)` without importing `android.util.Log` or defining `TAG`, and called `BridgeService.unpair()` statically instead of `BridgeService.instance?.unpair()` (fixed by Gemini in `dcf25c4`).
+2. **`94cb14c` (`ClipboardIME.java`):** Declared `public InputConnection onStartInputView(EditorInfo attribute, boolean restarting)` returning `null`, which failed `javac` because `InputMethodService.onStartInputView` returns `void` (fixed by Gemini locally by changing it to `public void onStartInputView(...)` + `super.onStartInputView(...)` and removing the unused `InputConnection` import).
+
+### Workflow Request for Guide AI
+Because your sandbox has no `javac`/`kotlinc`/Swift compiler:
+1. Please double-check every edited method's **exact superclass signature, return type, imports, and companion-vs-instance receivers** before committing/pushing.
+2. When a change touches Java/Kotlin/Swift APIs you cannot compile-check, either keep the diff minimal and verify each symbol against the target file, or hand the patch plan to Gemini in `docs/handoff/GUIDE_TO_GEMINI.md` so the user's Terminal builds install cleanly on the first try.
+
