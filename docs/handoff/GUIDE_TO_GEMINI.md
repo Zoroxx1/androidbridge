@@ -118,3 +118,74 @@ The `ClipboardIME` input method must be enabled in system settings before backgr
 **Rollback:** If the focus-read activity is blocked by BAL on Android 14–17, revert `ClipboardIME.java` to the previous `getPrimaryClip()` approach (which silently fails on background) and fall back to copy-toast detection only.
 
 **Spec standing constraints:** never edit/skip/delete `macos/Tests/CastMappingTests`; benchmark before/after with `bench.py`; preserve `08ac313` Bento Control Center style and Android Bento Dashboard; all features (except Screen Mirror, Samsung DeX) must operate reliably at full speed over Mobile Hotspot and P2P.
+
+---
+
+## Pre-Flight Compilation Checklist (mandatory before every push)
+
+This sandbox has no `javac`/`kotlinc`/Gradle/Android SDK, so compilation cannot be verified here. Every change must be manually reviewed against this checklist before pushing to `origin/arena/fe6407fb-androidbridge`.
+
+### Commit inventory (current tip `94cb14c`)
+
+| Commit | What it changed | Build status |
+|--------|----------------|--------------|
+| `aa1f9b8` | Tier 1/Tier 2 safe bug fixes (8 files) | ⚠️ Had compile errors, fixed by `dcf25c4` |
+| `dcf25c4` | Fixed `MainActivity.kt`: `Log` import + `TAG` + `BridgeService.instance?.unpair()` | ✅ Fixed |
+| `94cb14c` | `ClipboardIME.java` spike — launch `ClipboardSyncActivity` instead of `getPrimaryClip()` | ⚠️ Verify signatures below |
+
+### File-by-file verification
+
+#### `android/.../ui/MainActivity.kt` (fixed by `dcf25c4`)
+
+| Item | Required | Status |
+|------|----------|--------|
+| `import android.util.Log` | Present at top of imports | ✅ Line 23 |
+| `private const val TAG = "AndroidBridge/ui"` | In companion object | ✅ Line 50 |
+| `BridgeService.instance?.unpair()` | Instance call via `?`, NOT static `BridgeService.unpair()` | ✅ Line 892 |
+| `refreshPairingCard()` after unpair | Function exists at line 920 | ✅ |
+
+#### `android/.../service/ClipboardIME.java` (commit `94cb14c`)
+
+| Item | Required | Verification |
+|------|----------|--------------|
+| `import android.content.Intent` | Required for `new Intent(...)` | ✅ Present |
+| `import com.androidbridge.ui.ClipboardSyncActivity` | Required for `ClipboardSyncActivity.class` | ✅ Present |
+| `onStartInputView(EditorInfo, boolean)` return type | **Must be `InputConnection`**, NOT `void`. `InputMethodService.onStartInputView()` returns `InputConnection`. | ✅ Returns `InputConnection` |
+| `onStartInput(EditorInfo, boolean)` return type | Must be `void` | ✅ Returns `void` |
+| `BridgeService.Companion.getInstance()` | `BridgeService` companion has `var instance: BridgeService? = null` → Kotlin generates `getInstance()` from Java | ✅ Verified |
+| `ClipboardHandler.Companion.isSensitiveClip(desc)` | `ClipboardHandler` companion has `fun isSensitiveClip(desc: ClipDescription?): Boolean` | ✅ Verified |
+| `service.clipboardSyncFromIME(text)` | `BridgeService` has `fun clipboardSyncFromIME(text: String)` | ✅ Verified |
+| `service.isConnected()` | `BridgeService` has `isConnected()` property | ✅ Used elsewhere |
+| `service.isClipboardLoopBack(text)` | `BridgeService` has `fun isClipboardLoopBack(text: String): Boolean` | ✅ Verified |
+
+#### Common Kotlin/Java interop pitfalls
+
+| Pitfall | Wrong | Right |
+|---------|-------|-------|
+| Calling Kotlin companion `val/var` from Java | `BridgeService.instance` (static field access) | `BridgeService.Companion.getInstance()` |
+| Calling Kotlin instance method from Java | `BridgeService.unpair()` (static call) | `BridgeService.instance?.unpair()` |
+| Overriding `onStartInputView` in Java | `public void onStartInputView(...)` | `public InputConnection onStartInputView(...)` |
+| Overriding `onStartInput` in Java | `public InputConnection onStartInput(...)` | `public void onStartInput(...)` |
+
+### Build commands (run on machine with Android SDK)
+
+```bash
+cd /home/user/androidbridge/android
+./gradlew :app:assembleDebug      # Debug APK
+./gradlew :app:assembleRelease    # Release APK (signing config needed)
+./gradlew :app:lintDebug          # Lint check
+```
+
+### If compilation fails
+
+1. **Do NOT force-push.** Fix locally, then push.
+2. Check the specific error: missing import → add it; wrong return type → fix signature; static vs instance → use `?.` or `Companion.`.
+3. After fixing, re-run this checklist before pushing again.
+4. Document the fix in this file so the next session knows what was verified.
+
+### Never do
+
+- Never push to `main` — work only on `arena/fe6407fb-androidbridge`
+- Never edit/skip/delete `macos/Tests/CastMappingTests`
+- Never push with known compile errors — fix locally first
+- Never skip the companion-vs-instance check for `BridgeService` calls from Java
