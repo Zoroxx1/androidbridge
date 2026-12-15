@@ -181,3 +181,113 @@ Going forward, before making any code changes on any prompt:
 ### C. Action Requested from Guide AI
 Please investigate why both the **Sync Clipboard** notification button and **auto-sync** failed on Galaxy S24, push the fix to `arena/fe6407fb-androidbridge`, update `docs/handoff/GUIDE_TO_GEMINI.md` (marking what you fixed vs. what Gemini should verify/change), and provide the next build/test prompt.
 
+---
+
+## 10. Memory Bloat (5.1 GB / 5.0 GB Swap), 26.4% Idle CPU & Codebase Leak Audit (2026-12-15)
+
+**Branch:** `arena/fe6407fb-androidbridge` (pulled to `778d9b0`)  
+**Target Audited:** Running `/Applications/AndroidBridge.app` (`AndroidBridgeMac`, launched 2026-12-10, uptime `04-15:02:00`, OS `macOS 27.2.1 (26B131)`) + `macos/AndroidBridgeMac/` + `android/app/src/main/`  
+**Scope:** Excludes already-reported Section 9 items (window Space-jump fix in `778d9b0`, debugging disconnect reminder, Realme onboarding). Zero PII.
+
+---
+
+### A. Live Process Inspection Summary
+
+| Tool | Observed Metrics |
+|---|---|
+| `ps` | `RSS = 153,712 KB`, `VSZ = 496,127,248`, `%MEM = 1.8%`, **`%CPU = 26.4%`** (idle!) |
+| `vmmap --summary` | **`Physical footprint: 5.1G` (`5.9G` peak)**; `Writable regions: Total=6.6G, written=374.5M–377.2M (6%), resident=132.2M–144.5M (2%), swapped_out=5.0G (76–77%)` |
+| `footprint` | **`5262 MB` total**: `Malloc Large = 4767 MB`, `Malloc Small = 365 MB (515 regions)`, `Untagged = 33 MB (74)`, `IOAccelerator = 26 MB (84)`, `CoreAnimation = 24 MB (357)`, `IOSurface = 6064 KB (123)`, `CG Image = 2368 KB (50)`, `CoreImage = 1536 KB (3)` |
+| `vmmap -wide / -v` | `DefaultMallocZone` holds ~`4.8G` across `65–69` `Malloc Large` regions spanning a contiguous virtual range (`0x7304400000..0x7435d3c000` = `0x13193c000` bytes), starting with a ~1.25× geometric reallocation ladder (`624K -> 784K -> 1008K -> 1232K -> 1536K -> 1920K -> 2400K -> 3008K -> 3760K -> 4704K -> 5888K -> 7376K -> 9200K -> 11.3M`) followed by ~38 adjacent `128.0M` VM regions |
+| `heap -showSizes -s` / `-sortBySize` | `1,287,178–1,297,029` nodes (`~5.34 GB` total): **ONE single `Foundation.__DataStorage._bytes (malloc)` node of `5,126,717,440` bytes (`5.00656e+06 KB`, ~96% of total heap)**; `AGX::G13::ComputeProgramVariant`: **`16,219` (`66,433,024 B`)** + `AGX::ComputeProgramKey`: `4,053` (`3,631,488 B`); `dispatch_group_t`: **`16,291` (`1.30 MB`)**; `SwiftUICore.PropertyList.Element`: `34,384` (`5.34 MB` + storage); `563` `ForEachState<Array<SmsConversation>, Int64, ...>` rows (`~459 KB`) |
+| `leaks` | Small `<CGColor>` root leaks (`112 B` each); the `5.126 GB` `__DataStorage._bytes` is **strongly retained / reachable**, not orphaned |
+| `sample` (`2s`, `10ms`) | Main thread continuously busy (`17/125` samples) in `UC::DriverCore::continueProcessing() -> NSDisplayCycleFlush -> NSHostingView.layout() -> ViewGraphRootValueUpdater.render -> ShapeStyleResolver.updateValue -> AnimatableAttributeHelper -> RepeatAnimation.animate` |
+| `lsof -a -i` | `164` total open FDs including **`21` stale UDP sockets** across old IPv4/IPv6 network prefixes, **`2` TCP `LISTEN` sockets** (WebRTC ICE), and the active loopback `:5037` ADB tracker TCP socket |
+
+---
+
+### B. Root Causes & Recommended Fixes (Ranked by Impact)
+
+#### 1. CRITICAL — 5.12 GB `Foundation.__DataStorage` Leak in `TransferEngine.swift`
+- **Locations:** `macos/AndroidBridgeMac/Features/TransferEngine.swift`
+  - `readBuffer`: lines `67`, `150`, `821`, `855`, `918`, `1051`, `1063–1091`, `1426`
+  - `trackerBuffer`: lines `202`, `416`, `452`, `467`, `482`
+  - `pendingJSONFrames`: line `1020`; `thumbWaiters`: line `1463`
+- **Root Cause (Reproduced & Verified Live with `swift` on this host):**
+  1. `receiveNext(on:)` (`line 1051`) appends incoming TCP/TLS chunks into `self.readBuffer` (`Data()`), and `drainFrames()` (`line 1075`) pops consumed frames with `readBuffer.removeFirst(5 + len)`.
+  2. In Swift's `Foundation.Data`, `removeFirst(n)` only advances the slice `startIndex` (`startIndex += n`) **without resetting `startIndex` to `0` or compacting/reclaiming backing storage**. Every byte streamed over `TransferEngine` (file fetches, thumbnails, drag items, notifications) permanently shifts `startIndex` forward and forces `__DataStorage._bytes` to `realloc` in ~1.25× steps up to **`5,126,717,440` bytes (~4.77 GiB)**—matching the exact `624K -> 784K -> ... -> 128.0M` VM ladder observed in `vmmap`.
+  3. Worse, all reset/disconnect paths (`lines 150, 821, 855, 918, 1426`) call `readBuffer.removeAll(keepingCapacity: true)`, which **preserves both the multi-GB backing allocation and the huge `startIndex` across reconnects**. (A local Swift reproduction calling `append(262_144)` + `removeFirst(262_144)` × 2,000 + `removeAll(keepingCapacity: true)` left `count = 0`, `startIndex = 524_288_000`, `phys_footprint = 552 MB`.)
+  4. The exact same `removeFirst` + `removeAll(keepingCapacity: true)` bug exists on `trackerBuffer` (`lines 416, 452, 467, 482`).
+  5. Additionally, `drainFrames()` (`lines 1069–1070`) computes `let len = Int((b1 << 24) | (b2 << 16) | (b3 << 8) | b4)` with **no max frame size validation** (whereas Android `BridgeAgentService.kt:1447` enforces `0..16 MB`). A corrupt/desynced header can stall draining forever while `receiveNext` appends endlessly.
+- **Recommended Fix:**
+  - Track an integer `readOffset = 0` (`trackerOffset = 0`). When fully drained (`offset == buffer.count`), reset `buffer = Data(); offset = 0` immediately. When remainder > 0 and `offset >= 64 * 1024` (or `offset > buffer.count / 2`), compact via `buffer = Data(buffer[offset...]); offset = 0`.
+  - Replace every `removeAll(keepingCapacity: true)` on `readBuffer` and `trackerBuffer` with `= Data()` (zero retained capacity on disconnect/reset).
+  - Reject `len < 0 || len > 16 * 1024 * 1024` in `drainFrames()` by cancelling and reconnecting.
+  - Cap `pendingJSONFrames` (`line 1020`, e.g. max 256 frames matching Android `ConnectionManager.kt:56`) and cap `thumb.buffer` (`line 1463`, e.g. 4 MB).
+
+#### 2. HIGH — 26.4% Idle CPU + 66 MB `AGX::G13::ComputeProgramVariant` / `16k dispatch_group_t` Churn
+- **Locations:**
+  - `macos/AndroidBridgeMac/MenuBar/MenuBarView.swift` (`76–103`: `callBar` ring pulse overlay + `startPulse()`)
+  - `macos/AndroidBridgeMac/MenuBar/MenuBarManager.swift` (`28–30`: persistent `NSHostingController`)
+- **Root Cause:**
+  - Live `sample` proves the main thread is trapped in a continuous `RepeatAnimation.animate -> ShapeStyleResolver.updateValue -> ViewGraphRootValueUpdater.render -> NSHostingView.layout() -> NSDisplayCycleFlush` loop (`17/125` samples), burning `26.4%` CPU idle and accumulating `16,219` Metal `AGX::G13::ComputeProgramVariant` objects (`66.43 MB`), `16,291` `dispatch_group_t`s, and `34k+` `SwiftUICore.PropertyList.Element` allocations.
+  - In `MenuBarView.swift:98–103`, `startPulse()` runs `withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { ui.borderOpacity = 0.3 }`. When `callState.isRinging` becomes `false` (`lines 92–94`), `ui.borderOpacity = 1.0` is set *without* overriding/cancelling the repeating animation transaction, and `MenuBarManager.popover.contentViewController` stays alive for the app's entire lifetime—so `RepeatAnimation` continues ticking indefinitely even after ringing stops and the popover closes.
+- **Recommended Fix:**
+  - Replace `@Published borderOpacity` + `withAnimation(.repeatForever)` with a child view mounted only `if callState.isRinging && isPopoverVisible` (using `withTransaction` / explicit finite reset `withAnimation(.linear(duration: 0.01)) { ... }` on `.onDisappear` and `isRinging == false`), or animate via a lightweight `CAShapeLayer` pulse started/removed strictly while ringing & visible.
+
+#### 3. HIGH — Leaked Window Observers & Continuous Backdrop Capture (`LiquidGlassStyle.swift`)
+- **Locations:**
+  - `macos/AndroidBridgeMac/Shared/LiquidGlassStyle.swift` (`915–1127`: `ABContinuousBackdropController`; `696–703`: `ABAppearance`; `1558–1566`: `AppVisibilityCoordinator`)
+- **Root Cause:**
+  - `ABContinuousBackdropController.registerObserversIfNeeded(for:)` (`lines 963–991`) installs **5 block-based `NotificationCenter` observers per window** and discards all returned `NSObjectProtocol` tokens, while `willCloseNotification` (`lines 987–991`) never removes `window.windowNumber` from `observedWindowNumbers`, never cancels `moveWorkItems[num]`, and never clears `backdropImageView.image = nil`. Reopened windows accumulate leaked observers/closures or skip observer attachment if `windowNumber` is reused.
+  - When `blurMode == .continuous`, `captureNow()` (`lines 1062–1126`) fires at `1 Hz` (`refreshTimer`, `line 1034`) + `80ms` on move, allocating `SCScreenshotManager` + `CIImage` + `CIContext.createCGImage` + `NSImage` + `CGColor` objects (`leaks` flagged leaked `<CGColor>` roots).
+  - `AppVisibilityCoordinator.register` (`lines 1558–1566`) similarly tracks `observedWindowNumbers` (`Set<Int>`) with no removal on `willCloseNotification`.
+- **Recommended Fix:**
+  - Store the 5 observer tokens per `ObjectIdentifier(window)` in `ABContinuousBackdropController` and remove them on `willCloseNotification`, along with removing `observedWindowNumbers`, cancelling `moveWorkItems[num]`, and setting `backdropImageView.image = nil`.
+
+#### 4. HIGH — Leaked UDP & TCP `LISTEN` Sockets (`21` UDP + `2` TCP) in `WebRtcManager`
+- **Locations:**
+  - `macos/AndroidBridgeMac/Connection/WebRtcManager.swift` (`24–80`, `110–124`)
+  - `macos/AndroidBridgeMac/Connection/ConnectionManager.swift` (`343`, `439`, `442`, `503`, `694`)
+  - `android/app/src/main/java/com/androidbridge/service/WebRtcManager.kt` (`68–114`)
+- **Root Cause:**
+  - `lsof` shows **21 UDP sockets** (across stale IPv4/IPv6 network prefixes) and **2 TCP `LISTEN` sockets** still bound inside `AndroidBridgeMac` days after launch.
+  - `WebRtcManager` starts with `continualGatheringPolicy = .gatherOnce` (`WebRtcManager.swift:36`) and is never torn down/rebuilt when `NWPathMonitor` fires interface transitions (`handlePathTransition`), so ICE host/STUN sockets from prior networks remain open indefinitely.
+  - `ConnectionManager.syncCastStateOrRestartWebRtc()` (`lines 503, 694`) invokes `webRtc.restartIfIdle()` on every inbound `.status` packet, while `start()`/`stop()` repeatedly allocate `RTCDefaultVideoEncoderFactory`/`RTCDefaultVideoDecoderFactory` (unneeded for DataChannel-only traffic) and toggle global `RTCInitializeSSL()` / `RTCCleanupSSL()`.
+  - On Android (`WebRtcManager.kt:96–113`), `stop()` clears `queuedRemoteCandidates` on the caller thread while `executor` mutates it asynchronously, creating a `ConcurrentModificationException` / race risk during rapid network transitions.
+- **Recommended Fix:**
+  - Note `docs/ROADMAP.md` marks WebRTC binary payload as deferred (`line 40`). If kept as a backup signalling lane, gate `WebRtcManager` behind a feature toggle or only start it when mDNS/cached TLS fails; drop unused video codec factories; call `RTCInitializeSSL()` once per process; cleanly tear down `RTCPeerConnection` on network loss/path change; and synchronize `queuedRemoteCandidates` on `executor` on Android.
+
+#### 5. MEDIUM-HIGH — Unbounded Caches, Retained Hidden SwiftUI Windows & Temp Disk Leaks
+1. **Cached Hidden `NSHostingController` Windows Keep Re-rendering (`AppVisibilityCoordinator.configureStandardWindow`, `SmsWindow.swift`, `NotificationHandler.swift`):**
+   - `LiquidGlassStyle.swift:1590` sets `isReleasedWhenClosed = false`, so `SmsWindow`, `NotificationsPanel`, `DialerPanel`, `PhoneFilesWindow`, and `WebcamControlPanel` stay retained forever after first open.
+   - `SmsView` (`563` `SmsConversation` `ForEachState`s in live `heap`) and `NotificationsCenterView` (`NotificationHandler.maxEntries = 200`, each holding an `NSImage?`) keep `@ObservedObject` subscriptions to `SmsStore.shared`, `NotificationHandler.shared`, and `ABAppearance.shared` even while closed, rebuilding hidden SwiftUI trees on every notification/appearance change.
+   - Fix: Clear `window.contentViewController` / tear down heavy SwiftUI subtrees on `windowWillClose` (or pause list rendering when hidden), and move `NotificationEntry.appIcon` (`NSImage`) to a bounded `NSCache`.
+2. **Mac Temp PNG File Leak (`NotificationHandler.swift:454–464`, `CallHandler.swift:610–620`):**
+   - `iconAttachment(base64:)` and `photoAttachment(base64:)` write `icon-<UUID>.png` / `caller-<UUID>.png` to `temporaryDirectory` on every mirrored banner and caller notification and never delete old temp files (`AppDelegate.cleanupPrivateCaches` only cleans at launch). Also `NotificationHandler.seenKeys` (`line 239`) is never pruned when `entries` hits `maxEntries = 200` (`lines 341–343`).
+3. **Android Unbounded `iconCache` (`android/.../features/NotificationHandler.kt:124, 495–508`):**
+   - `private val iconCache = ConcurrentHashMap<String, String>()` stores base64 PNG strings for every package ever seen with no LRU eviction or size cap. Replace with `android.util.LruCache<String, String>(48)`.
+4. **Android Refused Drag Staging Leak (`BridgeAgentService.kt:782–835, 925–945`):**
+   - In `DragOverlayHost.onDragEvent(ACTION_DROP)` (`lines 782–835`), `finalizePendingDropUri()` materializes remote `content://` PFDs into `cacheDir/drag_stage/$dragId` *before* checking `frozen == null || frozen <= 0` or `distinctParents > 1`, and refuses the drag (`broadcastDragRefusal`) without deleting `cacheDir/drag_stage/$dragId` (nor calling `releaseDragSession`).
+5. **High-Frequency `LinkKeepAlive` Timer Option (`macos/AndroidBridgeMac/Connection/LinkKeepAlive.swift:11, 89`):**
+   - `intervalSeconds = 0.02` (`50 Hz`) dispatches `Task { @MainActor }` + WebSocket `link_ping` 50×/sec when `FeatureFlags.linkKeepAlive` is enabled during wireless cast. Keep `linkKeepAlive` off by default or cap at <= 1–2 Hz if ever enabled in production.
+
+#### 6. MEDIUM — Latent Concurrency & Deadlock Risks
+1. **`TransferEngine.runAdb()` Two-Pipe Sequential Read Deadlock (`TransferEngine.swift:792–814`):**
+   - Calls `out.fileHandleForReading.readDataToEndOfFile()` *then* `err.fileHandleForReading.readDataToEndOfFile()` sequentially before `p.waitUntilExit()`. If `adb` fills the `stderr` pipe buffer (~64 KB) before closing `stdout`, `runAdb` deadlocks on `ioQueue`. Merge `stderr` into `stdout` or drain concurrently/use `FileHandle.nullDevice` where error text isn't needed.
+2. **Observer Token Cleanup Across Singletons:**
+   - `SmsStore.init()` (`SmsWindow.swift:43`), `NotificationHandler.activate()` (`NotificationHandler.swift:245`), and `HandoffHandler.init()` (`HandoffHandler.swift:40`) discard `NotificationCenter` / `NSWorkspace` observer tokens (`LinkKeepAlive.swift:41, 52` does the same for `DistributedNotificationCenter`). While these singletons live for process duration, storing tokens for symmetry/clean shutdown in `stop()` avoids accidental duplicate registration.
+3. **Android `CameraStreamHandler.batteryReceiver` Main-Thread `stop()` (`CameraStreamHandler.kt:177–197`):**
+   - Calls `stop()` directly inside `BroadcastReceiver.onReceive` on the main thread when battery <5%, while Camera2/MediaCodec teardown runs against `cameraHandler` and `audioScope`. Dispatch teardown safely and guard idempotent state cleanup.
+4. **Disk Cache Pruning in Long-Lived Sessions:**
+   - `TransferEngine.thumbCacheURL` (`~/Library/Caches/AndroidBridgeThumbs`), `PhoneFilesWindow` QuickLook cache, and `DragLatencyTracker`'s unbounded append-only `drag-latency.log` (`DragBridgeController.swift:1337–1378`) grow indefinitely between app restarts. Add periodic/LRU size caps in addition to `AppDelegate.cleanupPrivateCaches()`.
+
+---
+
+### C. Recommended Action Order for Guide AI
+1. **Fix `TransferEngine.swift` (`readBuffer` + `trackerBuffer` offset/compaction, `= Data()` on reset, `16 MB` frame length guard, cap `pendingJSONFrames` & `thumb.buffer`)** — immediately eliminates the 5.12 GB RAM/swap leak.
+2. **Fix `MenuBarView.swift` (`startPulse()` `.repeatForever` leak)** — immediately eliminates the 26.4% idle CPU + 66 MB Metal shader / `dispatch_group_t` churn.
+3. **Fix `ABContinuousBackdropController` (`LiquidGlassStyle.swift`) observer leak + `WebRtcManager` socket lifecycle leak (`21` UDP + `2` TCP FDs).**
+4. **Clean up temp notification/caller PNGs, cap `NotificationHandler.kt` `iconCache`, fix `DragOverlayHost` refused-staging cleanup in `BridgeAgentService.kt`, and fix `TransferEngine.runAdb` two-pipe deadlock.**
+
+

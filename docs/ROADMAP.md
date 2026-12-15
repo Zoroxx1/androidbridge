@@ -16,7 +16,10 @@
 ---
 
 ## Active Bugs & Immediate Fixes (Galaxy S24 First)
-- [ ] **Window jumps back to Home Screen / Space on feature click:** Clicking a feature (e.g., Messages) opens the window and immediately jumps back to the home screen/Space (`AppVisibilityCoordinator` / `MenuBarManager` Space & activation-policy race).
+- [ ] **5.1 GB memory/swap leak (`TransferEngine.readBuffer` + `trackerBuffer`):** `Data.removeFirst()` advances `startIndex` monotonically up to ~5.13 GB (`5,126,717,440 B`) and `removeAll(keepingCapacity: true)` retains it across reconnects (`docs/handoff/GEMINI_TO_GUIDE.md` §10).
+- [ ] **26.4% idle CPU + Metal shader churn (`MenuBarView.startPulse()`):** `.repeatForever` ring animation never cancels cleanly in persistent `NSHostingView`.
+- [ ] **Socket, observer & cache leaks:** `ABContinuousBackdropController` window observer leak, `WebRtcManager` 21 UDP / 2 TCP ICE socket leaks across network switches, unbounded `NotificationHandler.kt` `iconCache`, temp notification PNG leaks, and `TransferEngine.runAdb()` sequential pipe deadlock (`§10`).
+- [ ] **Window jumps back to Home Screen / Space on feature click:** Fix landed in `778d9b0` (`presentationInFlight` guard in `LiquidGlassStyle.swift`) — awaiting Xcode build verification.
 - [ ] **Phone debugging turns off on Mac disconnect:** Investigating why debugging disconnects when disconnecting from Mac and keeping it open safely (while respecting Android security).
 - [ ] **Test remaining notification buttons on Galaxy S24:** Verify `Connect`/`Disconnect` and `Mirror`/`Stop Webcam` notification actions.
 
