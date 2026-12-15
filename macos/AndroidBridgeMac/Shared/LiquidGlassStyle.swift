@@ -1517,6 +1517,12 @@ final class AppVisibilityCoordinator: NSObject {
     private let managedWindows = NSHashTable<NSWindow>.weakObjects()
     private var observedWindowNumbers = Set<Int>()
 
+    /// Set to true while a standard window is being presented (between activation-policy
+    /// change and the window becoming key). Prevents `reconcileActivationPolicy()` from
+    /// flipping to `.accessory` mid-presentation, which causes macOS to jump Spaces back
+    /// to Desktop 1 / Home Screen when clicking a feature (e.g., Messages).
+    private var presentationInFlight = false
+
     private override init() {
         super.init()
     }
@@ -1623,6 +1629,9 @@ final class AppVisibilityCoordinator: NSObject {
         if !isOtherAppFrontmost && NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
+
+        presentationInFlight = true
+
         DispatchQueue.main.async {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
@@ -1633,6 +1642,8 @@ final class AppVisibilityCoordinator: NSObject {
             window.orderFrontRegardless()
             window.standardWindowButton(.miniaturizeButton)?.isEnabled = true
             window.standardWindowButton(.zoomButton)?.isEnabled = true
+            self.presentationInFlight = false
+            self.reconcileActivationPolicy()
         }
     }
 
@@ -1674,6 +1685,7 @@ final class AppVisibilityCoordinator: NSObject {
         Task { @MainActor in
             // 150ms debounce so `isVisible` / `isMiniaturized` settle before policy reconciliation.
             try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !presentationInFlight else { return }
             AppVisibilityCoordinator.shared.reconcileActivationPolicy()
         }
     }

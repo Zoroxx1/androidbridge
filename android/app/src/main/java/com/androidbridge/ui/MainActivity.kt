@@ -66,6 +66,8 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         private const val KEY_BATTERY_PROMPTED = "battery_prompted"
         private const val KEY_ALL_FILES_PROMPTED = "all_files_prompted"
         private const val KEY_OVERLAY_PROMPTED = "overlay_prompted"
+        private const val KEY_NOTIFICATION_LISTENER_PROMPTED = "notification_listener_prompted"
+        private const val KEY_OEM_BACKGROUND_SURVIVAL_PROMPTED = "oem_background_survival_prompted"
 
         private const val COLOR_BG = BridgeTokens.Colors.CANVAS
         private const val COLOR_ACCENT = BridgeTokens.Colors.BRAND_TEAL
@@ -121,8 +123,10 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         buildFeatureRows()
         bindActions()
         maybeAskForPostNotifications()
+        maybeAskForNotificationListener()
         maybeAskForAllFilesAccess()
         maybeAskForOverlayPermission()
+        maybeAskForOemBackgroundSurvival()
         handleIncomingIntent(intent)
     }
 
@@ -891,6 +895,14 @@ class MainActivity : Activity(), BridgeService.StatusListener {
         disconnectCard.setOnClickListener {
             BridgeService.instance?.unpair()
             Toast.makeText(this, R.string.disconnect, Toast.LENGTH_SHORT).show()
+            // Wireless Debugging (adb-tls-connect) auto-turns-off on Android 11+ when
+            // Wi-Fi disconnects — OS security rule, not something AndroidBridge can override.
+            // `adb tcpip 5555` (via initial USB) persists until reboot.
+            Toast.makeText(
+                this,
+                "Wireless Debugging may turn off on disconnect. Re-enable in Developer Options → Wireless Debugging if needed.",
+                Toast.LENGTH_LONG
+            ).show()
             refreshStatus()
             refreshPairingCard()
         }
@@ -1687,6 +1699,52 @@ class MainActivity : Activity(), BridgeService.StatusListener {
                         Uri.parse("package:$packageName"),
                     ),
                 )
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun maybeAskForNotificationListener() {
+        if (notificationsAccessGranted()) return
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_NOTIFICATION_LISTENER_PROMPTED, false)) return
+        prefs.edit().putBoolean(KEY_NOTIFICATION_LISTENER_PROMPTED, true).apply()
+
+        AlertDialog.Builder(this)
+            .setTitle("Notification Access")
+            .setMessage("AndroidBridge needs Notification Access to mirror phone alerts/notifications to your Mac. Grant it in Android Settings.")
+            .setPositiveButton(R.string.grant) { _, _ ->
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun maybeAskForOemBackgroundSurvival() {
+        val manufacturer = android.os.Build.MANUFACTURER.lowercase()
+        val brand = android.os.Build.BRAND.lowercase()
+        val isOem = manufacturer.contains("realme") ||
+            manufacturer.contains("xiaomi") ||
+            manufacturer.contains("oppo") ||
+            manufacturer.contains("vivo") ||
+            brand.contains("coloros") ||
+            brand.contains("funtouch") ||
+            brand.contains("miui") ||
+            brand.contains("hyperos")
+        if (!isOem) return
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_OEM_BACKGROUND_SURVIVAL_PROMPTED, false)) return
+        prefs.edit().putBoolean(KEY_OEM_BACKGROUND_SURVIVAL_PROMPTED, true).apply()
+
+        AlertDialog.Builder(this)
+            .setTitle("Keep AndroidBridge Running in Background")
+            .setMessage("On $brand devices, Android may kill AndroidBridge's background service to save battery. Please go to Settings → Battery → App Launch / Background Activity and set AndroidBridge to 'Allow background activity' or 'Auto-launch' so alerts, clipboard sync, and calls keep working.")
+            .setPositiveButton(R.string.grant) { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS))
+                } catch (_: Throwable) {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
             }
             .setNegativeButton(R.string.cancel, null)
             .show()

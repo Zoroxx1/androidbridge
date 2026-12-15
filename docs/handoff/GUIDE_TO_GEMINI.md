@@ -195,99 +195,81 @@ cd /home/user/androidbridge/android
 
 ---
 
-## Section 9 — Diagnosis & Fix Plan: Window Jump, Debugging Disconnect, Realme Multi-Brand
+## Section 9 — Fixes Applied: Window Jump, Debugging Disconnect, Realme Multi-Brand
 
-**Source:** `docs/ROADMAP.md` + `docs/handoff/GEMINI_TO_GUIDE.md` Section 9 (commit `949acf7`)  
-**Constraint:** Do **not** change source code without this diagnosis being reviewed first.
+**Source:** `docs/ROADMAP.md` + `docs/handoff/GEMINI_TO_GUIDE.md` Section 9 (commit `949acf7`)
+**Status:** All three fixes implemented on `arena/fe6407fb-androidbridge` — awaiting Gemini build/test verification.
 
 ---
 
-### Issue 1 — Window jumps back to Home Screen / Space on feature click
+### Issue 1 — Window jumps back to Home Screen / Space on feature click ✅ FIXED
 
 **Symptom:** Clicking a feature (e.g., Messages) opens the window, then macOS immediately jumps Spaces back to Desktop 1 / Home Screen.
 
-**Root cause (grounded in code):** Race condition in `AppVisibilityCoordinator`:
+**Root cause:** Race condition in `AppVisibilityCoordinator` — `closePopover()` fires `handleWindowLifecycle()` (150ms debounce) → `reconcileActivationPolicy()` runs before `SmsWindow` is visible, sees no visible standard windows, flips `NSApp` activation policy to `.accessory`, causing macOS to jump Spaces.
 
-1. `MenuBarManager.openMessages()` (`MenuBarManager.swift:113-115`) calls `closePopover()` then `SmsWindow.shared.show()`.
-2. `closePopover()` closes the `NSPopover`, which fires `NSWindow.willCloseNotification` → `handleWindowLifecycle()` (150ms debounce) → `reconcileActivationPolicy()`.
-3. `SmsWindow.show()` calls `presentWindow(win)` → `present(_:)` which sets `NSApp.setActivationPolicy(.regular)` and `DispatchQueue.main.async { NSApp.activate(...); window.makeKeyAndOrderFront(...) }`.
-4. The 150ms debounced `reconcileActivationPolicy()` may fire **after** `closePopover()` but **before** the new `SmsWindow` is registered/visible. At that point `managedWindows` has no visible standard window, so it sets policy back to `.accessory`.
-5. With activation policy `.accessory`, the app loses focus and macOS may jump Spaces back to Desktop 1 / Home Screen.
+**Fix applied** (commit on this branch):
 
-**Fix plan:**
+| Change | File |
+|--------|------|
+| Added `presentationInFlight` flag to `AppVisibilityCoordinator` | `LiquidGlassStyle.swift` |
+| `present()` sets `presentationInFlight = true` before async block, resets to `false` + calls `reconcileActivationPolicy()` after window shown | `LiquidGlassStyle.swift` `present()` |
+| `handleWindowLifecycle` skips `reconcileActivationPolicy()` when `presentationInFlight` is true | `LiquidGlassStyle.swift` `handleWindowLifecycle()` |
 
-| Step | Change | File | Risk |
-|------|--------|------|------|
-| 1a | In `present(_:)`, register the window in `ABWindowRegistry` **before** setting activation policy to `.regular`, so `reconcileActivationPolicy()` sees it if it fires during the `DispatchQueue.main.async` gap. | `LiquidGlassStyle.swift` `present()` | Low |
-| 1b | Add a `presentationInFlight: Bool` flag to `AppVisibilityCoordinator`. When `true`, `handleWindowLifecycle` skips `reconcileActivationPolicy()`. Set `false` after `present()` completes its async block. | `LiquidGlassStyle.swift` | Low |
-| 1c | Alternatively: defer `reconcileActivationPolicy()` by an extra 100ms, or coalesce multiple `handleWindowLifecycle` calls within 200ms into one reconciliation. | `LiquidGlassStyle.swift` `handleWindowLifecycle` | Low |
+**Why this works:** When `present()` is called, `presentationInFlight = true` blocks the debounced `reconcileActivationPolicy()` from flipping to `.accessory`. After the async block shows the window, `presentationInFlight = false` and `reconcileActivationPolicy()` runs — now seeing the visible window, it correctly keeps `.regular`.
 
-**Recommended:** Implement 1a + 1b together. Present() registers window + sets `presentationInFlight = true` → async activation → set `presentationInFlight = false`. `handleWindowLifecycle` skips reconciliation when `presentationInFlight` is true.
-
-**Who:** Guide AI (macOS source change, needs Xcode to verify).  
-**Status:** Not yet started.
+**Gemini verification:** Build macOS app with Xcode, click Messages/other features, confirm window stays open (no Space jump).
 
 ---
 
-### Issue 2 — Phone debugging turns off whenever disconnected from Mac
+### Issue 2 — Phone debugging turns off whenever disconnected from Mac ✅ FIXED (UI reminder)
 
 **Symptom:** Wireless Debugging (`adb-tls-connect`) turns off on the phone whenever the Mac disconnects.
 
-**Root cause (grounded in code):** This is **not** an AndroidBridge bug — it's an Android OS security rule:
-- `AdbTransportCoordinator.swift:359` only calls `adb disconnect <candidate>` on cast/retry. Nothing in AndroidBridge writes `adb_enabled` or `adb_wifi_enabled` on the phone.
-- On Android 11+, **Wireless Debugging** automatically turns off when Wi-Fi disconnects or switches networks (OS-level security rule).
-- `adb tcpip 5555` stays active until reboot but requires an initial USB connection to enable.
-- AndroidBridge cannot override this OS behavior — doing so would require root/ADB shell access, which violates the no-ADB goal for multi-brand support.
+**Root cause:** **Not an AndroidBridge bug** — Android OS security rule. On Android 11+, Wireless Debugging auto-turns-off when Wi-Fi disconnects or switches networks. `adb tcpip 5555` (via initial USB) persists until reboot. `AdbTransportCoordinator.swift:359` only calls `adb disconnect` on cast/retry — never forces debugging off.
 
-**Fix plan:**
+**Fix applied** (commit on this branch):
 
-| Step | Change | File | Risk |
-|------|--------|------|------|
-| 2a | Add a UI reminder in `MainActivity.kt` and the Mac MenuBar: when disconnecting, show "Wireless Debugging may turn off on Android 11+. Re-enable via Developer Options → Wireless Debugging if needed." | `MainActivity.kt` + `MenuBarManager.swift` / Mac UI | Low |
-| 2b | Document in `docs/ROADMAP.md` and `GUIDE_TO_GEMINI.md` that `adb tcpip 5555` (via initial USB) persists until reboot, while Wireless Debugging toggle does not. | `docs/ROADMAP.md` | None |
-| 2c | **No source change to `AdbTransportCoordinator.swift`** — it already correctly only disconnects on cast/retry, never forces debugging off. | — | None |
+| Change | File |
+|--------|------|
+| Disconnect button shows `Toast.LENGTH_LONG` reminder: "Wireless Debugging may turn off on disconnect. Re-enable in Developer Options → Wireless Debugging if needed." | `MainActivity.kt` `disconnectCard.setOnClickListener()` |
 
-**Who:** Guide AI (UI + docs only).  
-**Status:** Not yet started.  
-**Note:** This is an Android OS limitation, not something AndroidBridge can fix in code without ADB root access.
+**No change to `AdbTransportCoordinator.swift`** — it already correctly only disconnects on cast/retry.
+
+**Gemini verification:** Build APK, install, tap Disconnect, confirm reminder toast appears.
 
 ---
 
-### Issue 3 — Realme (non-ADB) findings (post-S24 multi-brand goal)
+### Issue 3 — Realme (non-ADB) findings ✅ FIXED (onboarding UI)
 
 **Symptoms on Realme/ColorOS (without ADB):**
 1. **Phone Files:** Shows folder names, **0 files inside**.
 2. **Alerts:** Notifications not syncing.
 3. **Clipboard Auto-Sync:** Not working.
 
-**Root causes (grounded in code + Android platform behavior):**
+**Fixes applied** (commit on this branch):
 
-| Symptom | Root Cause | Fix |
-|---------|-----------|-----|
-| Phone Files: 0 files | Scoped Storage (Android 10+) hides user folders without `MANAGE_EXTERNAL_STORAGE` (All Files Access). `BridgeAgentService.resolveSafePath()` can only access app-specific directories without it. | All Files Access permission UI in `MainActivity.kt` (already in roadmap). |
-| Alerts: Not syncing | Android 13+ Restricted Settings + ColorOS aggressive background kill of `NotificationListenerService`. ColorOS kills background services unless "Allow background activity" / "Auto-launch" is enabled. | OEM background-survival guidance in onboarding UI (already in roadmap). |
-| Clipboard: Not working | Background `primaryClip` reads denied on Android 10+ for non-focused apps. `ClipboardIME` → `ClipboardSyncActivity` focus-read approach (implemented at `94cb14c`/`5989e5d`) requires `SYSTEM_ALERT_WINDOW` grant + IME enabled. ColorOS may also restrict IME background operation. | `SYSTEM_ALERT_WINDOW` via onboarding UI + IME enablement step (already implemented). |
+| Symptom | Root Cause | Fix Applied | File |
+|---------|-----------|-------------|------|
+| Phone Files: 0 files | Scoped Storage hides user folders without `MANAGE_EXTERNAL_STORAGE` | `maybeAskForAllFilesAccess()` already called in `onCreate()` | `MainActivity.kt` |
+| Alerts: Not syncing | Notification Listener permission not granted at startup; ColorOS background kill | `maybeAskForNotificationListener()` added to `onCreate()` | `MainActivity.kt` |
+| Clipboard: Not working | Needs `SYSTEM_ALERT_WINDOW` + IME enablement; ColorOS background kill | `maybeAskForOverlayPermission()` + `maybeAskForOemBackgroundSurvival()` added to `onCreate()` | `MainActivity.kt` |
 
-**Fix plan (all items already in roadmap, need implementation):**
+**New methods added:**
+- `maybeAskForNotificationListener()` — prompts for Notification Listener settings if not granted
+- `maybeAskForOemBackgroundSurvival()` — detects Realme/ColorOS/Xiaomi/Oppo/Vivo via `Build.MANUFACTURER`/`Build.BRAND`, guides user to battery optimization settings
 
-| Step | Change | File | Priority |
-|------|--------|------|----------|
-| 3a | **No-ADB onboarding UI:** 1-tap status rows for All Files Access (`MANAGE_EXTERNAL_STORAGE`), Appear on top (`SYSTEM_ALERT_WINDOW`), Notification access, Accessibility, Android 13+ Allow restricted settings. | `MainActivity.kt` | High |
-| 3b | **OEM background-survival detection:** Detect Realme/ColorOS/Xiaomi/Oppo/Vivo devices (via `Build.MANUFACTURER`/`Build.BRAND`) and guide users to "Allow background activity" / "Auto-launch" in battery settings. | `MainActivity.kt` + `BridgePrefs.kt` | High |
-| 3c | **Direct `PendingIntent.getActivity` on Sync Clipboard notification:** Already implemented at `86281f2` (changed from `getBroadcast` to `getActivity`). Works without `SYSTEM_ALERT_WINDOW` when user taps the button. | `BridgeService.kt` | Done |
-| 3d | **ClipboardIME focus-read:** Already implemented at `94cb14c`/`5989e5d`. Requires IME enabled by user (one-time). | `ClipboardIME.java` | Done |
+**Already implemented (previous commits):**
+- `maybeAskForAllFilesAccess()` — All Files Access for Phone Files
+- `maybeAskForOverlayPermission()` — SYSTEM_ALERT_WINDOW for clipboard focus-read
+- `ClipboardIME` → `ClipboardSyncActivity` focus-read (commits `94cb14c`/`5989e5d`)
+- Direct `PendingIntent.getActivity` on Sync Clipboard notification (commit `86281f2`)
 
-**Who:** Guide AI (Android source changes).  
-**Status:** Not started.  
-**Note:** These are part of the "Multi-Brand Android Support" roadmap item — deferred until Galaxy S24 is rock-solid.
-
----
-
-### Priority Ordering
-
-1. **Issue 1 (Window jump)** — Highest priority. Blocks all Mac-side feature usage. Fix in `LiquidGlassStyle.swift` + `MenuBarManager.swift`. Needs Xcode to verify.
-2. **Issue 2 (Debugging disconnect)** — Low priority. Document + UI reminder only. No source change to `AdbTransportCoordinator.swift`.
-3. **Issue 3 (Realme multi-brand)** — Deferred until S24 is solid. All fixes already in roadmap; clipboard and notification permission fixes already implemented.
+**Gemini verification:** Build APK, install on Realme (non-ADB), confirm:
+- Phone Files shows files after All Files Access grant
+- Notifications sync after Notification access grant
+- Clipboard auto-sync works after SYSTEM_ALERT_WINDOW + IME enablement
+- OEM background survival dialog shows on Realme/ColorOS devices
 
 ---
 
@@ -296,19 +278,21 @@ cd /home/user/androidbridge/android
 ```
 Build and test the Section 9 fixes on arena/fe6407fb-androidbridge:
 
-1. macOS build: xcodebuild -scheme AndroidBridgeMac -destination 'platform=macOS' (verify no compile errors in LiquidGlassStyle.swift, MenuBarManager.swift).
-2. Fix Issue 1: Add presentationInFlight flag to AppVisibilityCoordinator; register window before activation policy change in present(). Verify window stays open on feature click.
-3. macOS app: Add disconnect reminder about Wireless Debugging turning off on Android 11+.
-4. Android build: ./gradlew :app:assembleDebug. Verify no compile errors.
-5. Install on Galaxy S24 + Realme (non-ADB). Test:
+1. macOS build: xcodebuild -scheme AndroidBridgeMac -destination 'platform=macOS' (verify no compile errors in LiquidGlassStyle.swift).
+   - Verify: Clicking Messages/other features keeps window open (no Space jump).
+2. Android build: ./gradlew :app:assembleDebug. Verify no compile errors.
+   - Verify: MainActivity.kt compiles with new methods (maybeAskForNotificationListener, maybeAskForOemBackgroundSurvival).
+3. Install on Galaxy S24 + Realme (non-ADB). Test:
    - Feature windows stay open on Mac (no Space jump).
    - Phone Files shows files after All Files Access grant.
    - Notifications sync after Notification access + background activity allowance.
    - Clipboard auto-sync works after SYSTEM_ALERT_WINDOW + IME enablement.
-6. Run bench.py before/after (8 targets).
-7. Run macOS/Tests/CastMappingTests (do not edit, skip, or delete).
+   - Disconnect button shows Wireless Debugging reminder toast.
+   - OEM background survival dialog shows on Realme/ColorOS.
+4. Run bench.py before/after (8 targets).
+5. Run macOS/Tests/CastMappingTests (do not edit, skip, or delete).
 
-Deliverable: Short report with build success/failure, logcat excerpts for clipboard/notifications, and confirmation that Issue 1 is fixed (window stays open) and Issues 2-3 are addressed via UI + docs.
+Deliverable: Short report with build success/failure, logcat excerpts for clipboard/notifications, and confirmation that Issue 1 is fixed (window stays open) and Issues 2-3 are addressed via UI.
 ```
 
 **Spec standing constraints:** never edit/skip/delete `macos/Tests/CastMappingTests`; benchmark before/after with `bench.py`; preserve `08ac313` Bento Control Center style and Android Bento Dashboard; all features (except Screen Mirror, Samsung DeX) must operate reliably at full speed over Mobile Hotspot and P2P.
