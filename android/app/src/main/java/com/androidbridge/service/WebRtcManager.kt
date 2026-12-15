@@ -13,6 +13,7 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
+import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -202,8 +203,10 @@ class WebRtcManager(
     }
 
     private fun flushQueuedCandidates(pc: PeerConnection) {
-        queuedRemoteCandidates.forEach { pc.addIceCandidate(it) }
-        queuedRemoteCandidates.clear()
+        synchronized(queuedRemoteCandidates) {
+            queuedRemoteCandidates.forEach { pc.addIceCandidate(it) }
+            queuedRemoteCandidates.clear()
+        }
     }
 
     // ------------------------------------------------------------------ frame

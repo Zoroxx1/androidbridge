@@ -494,14 +494,14 @@ class NotificationHandler : NotificationListenerService() {
     }
 
     private fun resolveAppIconBase64(pkg: String): String {
-        iconCache[pkg]?.let { return it }
+        iconCache.get(pkg)?.let { return it }
         return try {
             val drawable = packageManager.getApplicationIcon(pkg)
             val bmp = drawableToBitmap(drawable, ICON_PX)
             val out = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
             val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-            iconCache[pkg] = encoded
+            iconCache.put(pkg, encoded)
             encoded
         } catch (_: Throwable) {
             ""
