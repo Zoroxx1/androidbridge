@@ -125,13 +125,15 @@ The `ClipboardIME` input method must be enabled in system settings before backgr
 
 This sandbox has no `javac`/`kotlinc`/Gradle/Android SDK, so compilation cannot be verified here. Every change must be manually reviewed against this checklist before pushing to `origin/arena/fe6407fb-androidbridge`.
 
-### Commit inventory (current tip `94cb14c`)
+### Commit inventory (current tip `949acf7`)
 
 | Commit | What it changed | Build status |
 |--------|----------------|--------------|
 | `aa1f9b8` | Tier 1/Tier 2 safe bug fixes (8 files) | ⚠️ Had compile errors, fixed by `dcf25c4` |
 | `dcf25c4` | Fixed `MainActivity.kt`: `Log` import + `TAG` + `BridgeService.instance?.unpair()` | ✅ Fixed |
-| `94cb14c` | `ClipboardIME.java` spike — launch `ClipboardSyncActivity` instead of `getPrimaryClip()` | ⚠️ Verify signatures below |
+| `94cb14c` | `ClipboardIME.java` spike — launch `ClipboardSyncActivity` instead of `getPrimaryClip()` | ⚠️ Verified by `5989e5d` |
+| `5989e5d` | Fixed `ClipboardIME.java`: `onStartInputView` returns `void` + `super.onStartInputView()`, removed `InputConnection` import | ✅ Fixed |
+| `949acf7` | Added `docs/ROADMAP.md` + Section 9 handoff report (docs only) | ✅ Docs only |
 
 ### File-by-file verification
 
@@ -144,14 +146,15 @@ This sandbox has no `javac`/`kotlinc`/Gradle/Android SDK, so compilation cannot 
 | `BridgeService.instance?.unpair()` | Instance call via `?`, NOT static `BridgeService.unpair()` | ✅ Line 892 |
 | `refreshPairingCard()` after unpair | Function exists at line 920 | ✅ |
 
-#### `android/.../service/ClipboardIME.java` (commit `94cb14c`)
+#### `android/.../service/ClipboardIME.java` (commit `94cb14c`, fixed by `5989e5d`)
 
 | Item | Required | Verification |
 |------|----------|--------------|
 | `import android.content.Intent` | Required for `new Intent(...)` | ✅ Present |
 | `import com.androidbridge.ui.ClipboardSyncActivity` | Required for `ClipboardSyncActivity.class` | ✅ Present |
-| `onStartInputView(EditorInfo, boolean)` return type | **Must be `InputConnection`**, NOT `void`. `InputMethodService.onStartInputView()` returns `InputConnection`. | ✅ Returns `InputConnection` |
+| `onStartInputView(EditorInfo, boolean)` return type | **Must be `void`** (not `InputConnection`). `InputMethodService.onStartInputView()` returns `void`. | ✅ Returns `void` + calls `super.onStartInputView(...)` |
 | `onStartInput(EditorInfo, boolean)` return type | Must be `void` | ✅ Returns `void` |
+| `import android.view.inputmethod.InputConnection` | Must **NOT** be imported (no longer used) | ✅ Removed |
 | `BridgeService.Companion.getInstance()` | `BridgeService` companion has `var instance: BridgeService? = null` → Kotlin generates `getInstance()` from Java | ✅ Verified |
 | `ClipboardHandler.Companion.isSensitiveClip(desc)` | `ClipboardHandler` companion has `fun isSensitiveClip(desc: ClipDescription?): Boolean` | ✅ Verified |
 | `service.clipboardSyncFromIME(text)` | `BridgeService` has `fun clipboardSyncFromIME(text: String)` | ✅ Verified |
@@ -164,7 +167,7 @@ This sandbox has no `javac`/`kotlinc`/Gradle/Android SDK, so compilation cannot 
 |---------|-------|-------|
 | Calling Kotlin companion `val/var` from Java | `BridgeService.instance` (static field access) | `BridgeService.Companion.getInstance()` |
 | Calling Kotlin instance method from Java | `BridgeService.unpair()` (static call) | `BridgeService.instance?.unpair()` |
-| Overriding `onStartInputView` in Java | `public void onStartInputView(...)` | `public InputConnection onStartInputView(...)` |
+| Overriding `onStartInputView` in Java | `public InputConnection onStartInputView(...)` | `public void onStartInputView(...)` + `super.onStartInputView(...)` |
 | Overriding `onStartInput` in Java | `public InputConnection onStartInput(...)` | `public void onStartInput(...)` |
 
 ### Build commands (run on machine with Android SDK)
@@ -189,3 +192,123 @@ cd /home/user/androidbridge/android
 - Never edit/skip/delete `macos/Tests/CastMappingTests`
 - Never push with known compile errors — fix locally first
 - Never skip the companion-vs-instance check for `BridgeService` calls from Java
+
+---
+
+## Section 9 — Diagnosis & Fix Plan: Window Jump, Debugging Disconnect, Realme Multi-Brand
+
+**Source:** `docs/ROADMAP.md` + `docs/handoff/GEMINI_TO_GUIDE.md` Section 9 (commit `949acf7`)  
+**Constraint:** Do **not** change source code without this diagnosis being reviewed first.
+
+---
+
+### Issue 1 — Window jumps back to Home Screen / Space on feature click
+
+**Symptom:** Clicking a feature (e.g., Messages) opens the window, then macOS immediately jumps Spaces back to Desktop 1 / Home Screen.
+
+**Root cause (grounded in code):** Race condition in `AppVisibilityCoordinator`:
+
+1. `MenuBarManager.openMessages()` (`MenuBarManager.swift:113-115`) calls `closePopover()` then `SmsWindow.shared.show()`.
+2. `closePopover()` closes the `NSPopover`, which fires `NSWindow.willCloseNotification` → `handleWindowLifecycle()` (150ms debounce) → `reconcileActivationPolicy()`.
+3. `SmsWindow.show()` calls `presentWindow(win)` → `present(_:)` which sets `NSApp.setActivationPolicy(.regular)` and `DispatchQueue.main.async { NSApp.activate(...); window.makeKeyAndOrderFront(...) }`.
+4. The 150ms debounced `reconcileActivationPolicy()` may fire **after** `closePopover()` but **before** the new `SmsWindow` is registered/visible. At that point `managedWindows` has no visible standard window, so it sets policy back to `.accessory`.
+5. With activation policy `.accessory`, the app loses focus and macOS may jump Spaces back to Desktop 1 / Home Screen.
+
+**Fix plan:**
+
+| Step | Change | File | Risk |
+|------|--------|------|------|
+| 1a | In `present(_:)`, register the window in `ABWindowRegistry` **before** setting activation policy to `.regular`, so `reconcileActivationPolicy()` sees it if it fires during the `DispatchQueue.main.async` gap. | `LiquidGlassStyle.swift` `present()` | Low |
+| 1b | Add a `presentationInFlight: Bool` flag to `AppVisibilityCoordinator`. When `true`, `handleWindowLifecycle` skips `reconcileActivationPolicy()`. Set `false` after `present()` completes its async block. | `LiquidGlassStyle.swift` | Low |
+| 1c | Alternatively: defer `reconcileActivationPolicy()` by an extra 100ms, or coalesce multiple `handleWindowLifecycle` calls within 200ms into one reconciliation. | `LiquidGlassStyle.swift` `handleWindowLifecycle` | Low |
+
+**Recommended:** Implement 1a + 1b together. Present() registers window + sets `presentationInFlight = true` → async activation → set `presentationInFlight = false`. `handleWindowLifecycle` skips reconciliation when `presentationInFlight` is true.
+
+**Who:** Guide AI (macOS source change, needs Xcode to verify).  
+**Status:** Not yet started.
+
+---
+
+### Issue 2 — Phone debugging turns off whenever disconnected from Mac
+
+**Symptom:** Wireless Debugging (`adb-tls-connect`) turns off on the phone whenever the Mac disconnects.
+
+**Root cause (grounded in code):** This is **not** an AndroidBridge bug — it's an Android OS security rule:
+- `AdbTransportCoordinator.swift:359` only calls `adb disconnect <candidate>` on cast/retry. Nothing in AndroidBridge writes `adb_enabled` or `adb_wifi_enabled` on the phone.
+- On Android 11+, **Wireless Debugging** automatically turns off when Wi-Fi disconnects or switches networks (OS-level security rule).
+- `adb tcpip 5555` stays active until reboot but requires an initial USB connection to enable.
+- AndroidBridge cannot override this OS behavior — doing so would require root/ADB shell access, which violates the no-ADB goal for multi-brand support.
+
+**Fix plan:**
+
+| Step | Change | File | Risk |
+|------|--------|------|------|
+| 2a | Add a UI reminder in `MainActivity.kt` and the Mac MenuBar: when disconnecting, show "Wireless Debugging may turn off on Android 11+. Re-enable via Developer Options → Wireless Debugging if needed." | `MainActivity.kt` + `MenuBarManager.swift` / Mac UI | Low |
+| 2b | Document in `docs/ROADMAP.md` and `GUIDE_TO_GEMINI.md` that `adb tcpip 5555` (via initial USB) persists until reboot, while Wireless Debugging toggle does not. | `docs/ROADMAP.md` | None |
+| 2c | **No source change to `AdbTransportCoordinator.swift`** — it already correctly only disconnects on cast/retry, never forces debugging off. | — | None |
+
+**Who:** Guide AI (UI + docs only).  
+**Status:** Not yet started.  
+**Note:** This is an Android OS limitation, not something AndroidBridge can fix in code without ADB root access.
+
+---
+
+### Issue 3 — Realme (non-ADB) findings (post-S24 multi-brand goal)
+
+**Symptoms on Realme/ColorOS (without ADB):**
+1. **Phone Files:** Shows folder names, **0 files inside**.
+2. **Alerts:** Notifications not syncing.
+3. **Clipboard Auto-Sync:** Not working.
+
+**Root causes (grounded in code + Android platform behavior):**
+
+| Symptom | Root Cause | Fix |
+|---------|-----------|-----|
+| Phone Files: 0 files | Scoped Storage (Android 10+) hides user folders without `MANAGE_EXTERNAL_STORAGE` (All Files Access). `BridgeAgentService.resolveSafePath()` can only access app-specific directories without it. | All Files Access permission UI in `MainActivity.kt` (already in roadmap). |
+| Alerts: Not syncing | Android 13+ Restricted Settings + ColorOS aggressive background kill of `NotificationListenerService`. ColorOS kills background services unless "Allow background activity" / "Auto-launch" is enabled. | OEM background-survival guidance in onboarding UI (already in roadmap). |
+| Clipboard: Not working | Background `primaryClip` reads denied on Android 10+ for non-focused apps. `ClipboardIME` → `ClipboardSyncActivity` focus-read approach (implemented at `94cb14c`/`5989e5d`) requires `SYSTEM_ALERT_WINDOW` grant + IME enabled. ColorOS may also restrict IME background operation. | `SYSTEM_ALERT_WINDOW` via onboarding UI + IME enablement step (already implemented). |
+
+**Fix plan (all items already in roadmap, need implementation):**
+
+| Step | Change | File | Priority |
+|------|--------|------|----------|
+| 3a | **No-ADB onboarding UI:** 1-tap status rows for All Files Access (`MANAGE_EXTERNAL_STORAGE`), Appear on top (`SYSTEM_ALERT_WINDOW`), Notification access, Accessibility, Android 13+ Allow restricted settings. | `MainActivity.kt` | High |
+| 3b | **OEM background-survival detection:** Detect Realme/ColorOS/Xiaomi/Oppo/Vivo devices (via `Build.MANUFACTURER`/`Build.BRAND`) and guide users to "Allow background activity" / "Auto-launch" in battery settings. | `MainActivity.kt` + `BridgePrefs.kt` | High |
+| 3c | **Direct `PendingIntent.getActivity` on Sync Clipboard notification:** Already implemented at `86281f2` (changed from `getBroadcast` to `getActivity`). Works without `SYSTEM_ALERT_WINDOW` when user taps the button. | `BridgeService.kt` | Done |
+| 3d | **ClipboardIME focus-read:** Already implemented at `94cb14c`/`5989e5d`. Requires IME enabled by user (one-time). | `ClipboardIME.java` | Done |
+
+**Who:** Guide AI (Android source changes).  
+**Status:** Not started.  
+**Note:** These are part of the "Multi-Brand Android Support" roadmap item — deferred until Galaxy S24 is rock-solid.
+
+---
+
+### Priority Ordering
+
+1. **Issue 1 (Window jump)** — Highest priority. Blocks all Mac-side feature usage. Fix in `LiquidGlassStyle.swift` + `MenuBarManager.swift`. Needs Xcode to verify.
+2. **Issue 2 (Debugging disconnect)** — Low priority. Document + UI reminder only. No source change to `AdbTransportCoordinator.swift`.
+3. **Issue 3 (Realme multi-brand)** — Deferred until S24 is solid. All fixes already in roadmap; clipboard and notification permission fixes already implemented.
+
+---
+
+### Build/Test Prompt for Gemini
+
+```
+Build and test the Section 9 fixes on arena/fe6407fb-androidbridge:
+
+1. macOS build: xcodebuild -scheme AndroidBridgeMac -destination 'platform=macOS' (verify no compile errors in LiquidGlassStyle.swift, MenuBarManager.swift).
+2. Fix Issue 1: Add presentationInFlight flag to AppVisibilityCoordinator; register window before activation policy change in present(). Verify window stays open on feature click.
+3. macOS app: Add disconnect reminder about Wireless Debugging turning off on Android 11+.
+4. Android build: ./gradlew :app:assembleDebug. Verify no compile errors.
+5. Install on Galaxy S24 + Realme (non-ADB). Test:
+   - Feature windows stay open on Mac (no Space jump).
+   - Phone Files shows files after All Files Access grant.
+   - Notifications sync after Notification access + background activity allowance.
+   - Clipboard auto-sync works after SYSTEM_ALERT_WINDOW + IME enablement.
+6. Run bench.py before/after (8 targets).
+7. Run macOS/Tests/CastMappingTests (do not edit, skip, or delete).
+
+Deliverable: Short report with build success/failure, logcat excerpts for clipboard/notifications, and confirmation that Issue 1 is fixed (window stays open) and Issues 2-3 are addressed via UI + docs.
+```
+
+**Spec standing constraints:** never edit/skip/delete `macos/Tests/CastMappingTests`; benchmark before/after with `bench.py`; preserve `08ac313` Bento Control Center style and Android Bento Dashboard; all features (except Screen Mirror, Samsung DeX) must operate reliably at full speed over Mobile Hotspot and P2P.
