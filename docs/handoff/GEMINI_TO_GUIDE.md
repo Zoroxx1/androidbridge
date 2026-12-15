@@ -219,6 +219,12 @@ Please investigate why both the **Sync Clipboard** notification button and **aut
   3. Worse, all reset/disconnect paths (`lines 150, 821, 855, 918, 1426`) call `readBuffer.removeAll(keepingCapacity: true)`, which **preserves both the multi-GB backing allocation and the huge `startIndex` across reconnects**. (A local Swift reproduction calling `append(262_144)` + `removeFirst(262_144)` × 2,000 + `removeAll(keepingCapacity: true)` left `count = 0`, `startIndex = 524_288_000`, `phys_footprint = 552 MB`.)
   4. The exact same `removeFirst` + `removeAll(keepingCapacity: true)` bug exists on `trackerBuffer` (`lines 416, 452, 467, 482`).
   5. Additionally, `drainFrames()` (`lines 1069–1070`) computes `let len = Int((b1 << 24) | (b2 << 16) | (b3 << 8) | b4)` with **no max frame size validation** (whereas Android `BridgeAgentService.kt:1447` enforces `0..16 MB`). A corrupt/desynced header can stall draining forever while `receiveNext` appends endlessly.
+- **Other `Data` Buffers Audited (Cleared / Bounded):**
+  - `FileTransfer.swift` (`33–85`): writes chunks directly to `FileHandle` without accumulating in memory (`append` returns early if `handle == nil`).
+  - `WebcamReceiver.swift` (`585–627`) / `WebcamFeedWindow.swift`: `annexBToAVCC` uses per-frame local `Data` only (ephemeral, no persistent accumulator).
+  - `ScrcpyProcessGroup.swift` (`118–127`): `stderrTail` caps at 12 strings (`Array.removeFirst()`, not `Data`); `errHandle.availableData` is local to each readability callback.
+  - `AdbTransportCoordinator.swift` (`151–152`) & `TransferEngine.runAdb` (`810–811`): `readDataToEndOfFile()` returns finite CLI strings, not persistent buffers (though sequential `stdout`/`stderr` reads risk deadlock—see item 6.1).
+  - `TransferEngine.swift` `readBuffer` (+ `trackerBuffer`) is therefore the **confirmed sole `5.0 GB` `__DataStorage._bytes` leak source**.
 - **Recommended Fix:**
   - Track an integer `readOffset = 0` (`trackerOffset = 0`). When fully drained (`offset == buffer.count`), reset `buffer = Data(); offset = 0` immediately. When remainder > 0 and `offset >= 64 * 1024` (or `offset > buffer.count / 2`), compact via `buffer = Data(buffer[offset...]); offset = 0`.
   - Replace every `removeAll(keepingCapacity: true)` on `readBuffer` and `trackerBuffer` with `= Data()` (zero retained capacity on disconnect/reset).
@@ -272,14 +278,16 @@ Please investigate why both the **Sync Clipboard** notification button and **aut
 5. **High-Frequency `LinkKeepAlive` Timer Option (`macos/AndroidBridgeMac/Connection/LinkKeepAlive.swift:11, 89`):**
    - `intervalSeconds = 0.02` (`50 Hz`) dispatches `Task { @MainActor }` + WebSocket `link_ping` 50×/sec when `FeatureFlags.linkKeepAlive` is enabled during wireless cast. Keep `linkKeepAlive` off by default or cap at <= 1–2 Hz if ever enabled in production.
 
-#### 6. MEDIUM — Latent Concurrency & Deadlock Risks
-1. **`TransferEngine.runAdb()` Two-Pipe Sequential Read Deadlock (`TransferEngine.swift:792–814`):**
-   - Calls `out.fileHandleForReading.readDataToEndOfFile()` *then* `err.fileHandleForReading.readDataToEndOfFile()` sequentially before `p.waitUntilExit()`. If `adb` fills the `stderr` pipe buffer (~64 KB) before closing `stdout`, `runAdb` deadlocks on `ioQueue`. Merge `stderr` into `stdout` or drain concurrently/use `FileHandle.nullDevice` where error text isn't needed.
-2. **Observer Token Cleanup Across Singletons:**
+#### 6. MEDIUM — Latent Concurrency, Protocol & Deadlock Risks
+1. **`AdbTransportCoordinator.run()` & `TransferEngine.runAdb()` Two-Pipe Sequential Read Deadlock (`AdbTransportCoordinator.swift:151–152`, `TransferEngine.swift:792–814`):**
+   - Both call `out.fileHandleForReading.readDataToEndOfFile()` *then* `err.fileHandleForReading.readDataToEndOfFile()` sequentially before `p.waitUntilExit()`. If `adb` fills the `stderr` pipe buffer (~64 KB) before closing `stdout`, the caller deadlocks; additionally, `start-server` can inherit open pipe FDs into the spawned daemon unless stdio is closed/redirected. Merge `stderr` into `stdout` or drain both asynchronously, and use `/dev/null` stdio when launching `start-server`.
+2. **Android `ConnectionManager.sendPacket()` Unbounded `outQueue` on Half-Open Sockets (`android/.../ConnectionManager.kt:414–419, 428–433`):**
+   - `MAX_QUEUED_FRAMES = 256` (`line 56`) only bounds `pendingText`/`pendingBinary` while disconnected (`active == null`). When `conn.isOpen == true` on a stalled half-open Wi-Fi link, `conn.send(...)` queues frames inside `java-websocket`'s `WebSocketImpl.outQueue` without limit.
+3. **Observer Token Cleanup Across Singletons:**
    - `SmsStore.init()` (`SmsWindow.swift:43`), `NotificationHandler.activate()` (`NotificationHandler.swift:245`), and `HandoffHandler.init()` (`HandoffHandler.swift:40`) discard `NotificationCenter` / `NSWorkspace` observer tokens (`LinkKeepAlive.swift:41, 52` does the same for `DistributedNotificationCenter`). While these singletons live for process duration, storing tokens for symmetry/clean shutdown in `stop()` avoids accidental duplicate registration.
-3. **Android `CameraStreamHandler.batteryReceiver` Main-Thread `stop()` (`CameraStreamHandler.kt:177–197`):**
+4. **Android `CameraStreamHandler.batteryReceiver` Main-Thread `stop()` (`CameraStreamHandler.kt:177–197`):**
    - Calls `stop()` directly inside `BroadcastReceiver.onReceive` on the main thread when battery <5%, while Camera2/MediaCodec teardown runs against `cameraHandler` and `audioScope`. Dispatch teardown safely and guard idempotent state cleanup.
-4. **Disk Cache Pruning in Long-Lived Sessions:**
+5. **Disk Cache Pruning in Long-Lived Sessions:**
    - `TransferEngine.thumbCacheURL` (`~/Library/Caches/AndroidBridgeThumbs`), `PhoneFilesWindow` QuickLook cache, and `DragLatencyTracker`'s unbounded append-only `drag-latency.log` (`DragBridgeController.swift:1337–1378`) grow indefinitely between app restarts. Add periodic/LRU size caps in addition to `AppDelegate.cleanupPrivateCaches()`.
 
 ---
