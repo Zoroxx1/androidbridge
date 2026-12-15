@@ -194,3 +194,33 @@ Because your sandbox has no `javac`/`kotlinc`/Swift compiler:
 1. Please double-check every edited method's **exact superclass signature, return type, imports, and companion-vs-instance receivers** before committing/pushing.
 2. When a change touches Java/Kotlin/Swift APIs you cannot compile-check, either keep the diff minimal and verify each symbol against the target file, or hand the patch plan to Gemini in `docs/handoff/GUIDE_TO_GEMINI.md` so the user's Terminal builds install cleanly on the first try.
 
+---
+
+## 9. Multi-Brand Roadmap, Window Focus/Space Jump Bug & Debugging Disconnect (2026-12-15)
+
+**User Constraint:** Do **not** change any source code files yet without Guide AI's review/advice. Gemini only created `docs/ROADMAP.md` and updated this handoff file.
+
+### A. New Project Roadmap (`docs/ROADMAP.md`)
+Created `docs/ROADMAP.md` to track completed features (`- [x] ~~...~~`) and upcoming work:
+- **Immediate:** Fix feature window jumping back to Home Screen/Space, fix phone debugging turning off on Mac disconnect, and test remaining S24 notification buttons.
+- **Security:** `#9` Hardware-backed `AndroidKeyStore` + `#6` SHA-256 file verification.
+- **Next Major Goal (after Galaxy S24 is solid):** Support **all Android phone brands** (Samsung, Realme, Xiaomi, Oppo, Pixel, etc.) **without requiring ADB**.
+
+### B. Realme Test Results (Without ADB)
+- **Working:** Messages, Send/Sent tab, Calls.
+- **Not Working:**
+  1. **Phone Files:** Shows folder names, **0 files inside** (Scoped Storage hides files without `MANAGE_EXTERNAL_STORAGE` / All Files Access).
+  2. **Alerts:** Notifications not syncing (Android 13+ Restricted Settings + ColorOS background kill of `NotificationListenerService`).
+  3. **Clipboard Auto-Sync:** Not working without `SYSTEM_ALERT_WINDOW` / Restricted Settings unlock.
+
+### C. Two New Bugs Reported by User (Need Guide AI's Diagnosis & Advice)
+1. **Clicking a feature (e.g., Messages) opens the window and immediately jumps back to the Home Screen / Space:**
+   - **Code inspected (`@gravitas`):** `MenuBarManager.openMessages()` calls `closePopover()` then `SmsWindow.shared.show()` -> `AppVisibilityCoordinator.shared.present(win)` (`LiquidGlassStyle.swift:1626–1660`).
+   - `present(_ window:)` switches `NSApp.setActivationPolicy(.regular)` before `DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil) }`, and `handleWindowLifecycle` reconciles activation policy with a `150ms` debounce. When `NSPopover` closes or `.accessory <-> .regular` flips, macOS can jump Spaces back to Desktop 1 / Home Screen (or `MainActivity` / `BridgeService` if on phone—need to confirm whether this happens on macOS Spaces or Android).
+2. **Phone debugging turns off whenever disconnected from Mac:**
+   - **Code inspected (`@gravitas`):** `AdbTransportCoordinator.swift:359` only calls `adb disconnect <candidate>` on cast/retry; nothing in `AndroidBridge` writes `adb_enabled` or `adb_wifi_enabled`.
+   - On Android 11+, **Wireless Debugging** (`adb-tls-connect`) automatically turns off when Wi-Fi disconnects or switches networks as an OS security rule, whereas **`adb tcpip 5555`** stays active until reboot. Please advise if anything else on the Mac/Android side is resetting debugging, and how to keep it open reliably without introducing security issues.
+
+### D. Action Requested from Guide AI
+Please review `docs/ROADMAP.md` and Sections 9B–9C above, give your diagnosis and recommended fix plan in `docs/handoff/GUIDE_TO_GEMINI.md` (without breaking working features), and tell us whether Guide AI or Gemini should apply the fix.
+
