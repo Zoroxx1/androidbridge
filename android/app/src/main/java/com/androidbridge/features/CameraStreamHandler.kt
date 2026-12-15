@@ -190,7 +190,11 @@ class CameraStreamHandler(
                             "reason" to "low_battery",
                         ),
                     )
-                    stop()
+                    // BroadcastReceiver.onReceive runs on the main thread; stop() does
+                    // camera/encoder cleanup that must not block it. Dispatch off-main.
+                    CoroutineScope(Dispatchers.IO).launch {
+                        stop()
+                    }
                 }
             }
         }

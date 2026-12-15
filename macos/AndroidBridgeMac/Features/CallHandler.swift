@@ -613,8 +613,12 @@ enum CallHandler {
             .appendingPathComponent("caller-\(UUID().uuidString).png")
         do {
             try data.write(to: url)
-            return try UNNotificationAttachment(identifier: "contact", url: url)
+            let attachment = try UNNotificationAttachment(identifier: "contact", url: url)
+            // UNNotificationAttachment copies the data at init time — remove the temp file.
+            try? FileManager.default.removeItem(at: url)
+            return attachment
         } catch {
+            try? FileManager.default.removeItem(at: url)
             return nil
         }
     }

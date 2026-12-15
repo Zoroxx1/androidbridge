@@ -56,8 +56,10 @@ class WebRtcManager(
     @Volatile
     private var dataChannel: DataChannel? = null
 
+    @Volatile
     private var remoteDescriptionSet = false
-    private val queuedRemoteCandidates = mutableListOf<IceCandidate>()
+    /** Guarded by the executor thread; accessed from stop() only via executor. */
+    private val queuedRemoteCandidates = Collections.synchronizedList(mutableListOf<IceCandidate>())
 
     @Volatile
     private var channelOpen = false
@@ -107,10 +109,10 @@ class WebRtcManager(
             } catch (t: Throwable) {
                 Log.w(TAG, "stop: ${t.message}")
             }
+            channelOpen = false
+            remoteDescriptionSet = false
+            queuedRemoteCandidates.clear()
         }
-        channelOpen = false
-        remoteDescriptionSet = false
-        queuedRemoteCandidates.clear()
     }
 
     fun isOpen(): Boolean = channelOpen

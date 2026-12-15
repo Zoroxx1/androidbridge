@@ -65,6 +65,7 @@ final class TransferEngine: @unchecked Sendable {
 
     private var connection: NWConnection?
     private var readBuffer = Data()
+    private var readBufferConsumed: Int = 0
     private var isConnected = false
     private var isConnecting = false
     private var isAuthenticated = false
@@ -147,7 +148,8 @@ final class TransferEngine: @unchecked Sendable {
                     self.activeLaneCandidate = .disconnected
                     self.activeWifiHost = ""
                     self.pendingJSONFrames.removeAll(keepingCapacity: false)
-                    self.readBuffer.removeAll(keepingCapacity: true)
+                    self.readBuffer = Data()
+                    self.readBufferConsumed = 0
                     self.stateLock.lock()
                     self._activeTransportLane = .disconnected
                     self.stateLock.unlock()
@@ -200,6 +202,7 @@ final class TransferEngine: @unchecked Sendable {
     private var activeControlForwardSerial: String = ""
     private var trackerConnection: NWConnection?
     private var trackerBuffer = Data()
+    private var trackerBufferConsumed: Int = 0
     private var trackerExpectingOKAY = true
     private var trackerRetryWork: DispatchWorkItem?
     private var trackerBackoffIndex = 0
@@ -413,7 +416,8 @@ final class TransferEngine: @unchecked Sendable {
         trackerRetryWork?.cancel()
         trackerRetryWork = nil
         trackerConnection?.cancel()
-        trackerBuffer.removeAll(keepingCapacity: true)
+        trackerBuffer = Data()
+        trackerBufferConsumed = 0
         trackerExpectingOKAY = true
 
         guard let port = NWEndpoint.Port(rawValue: 5037) else { return }
@@ -449,6 +453,7 @@ final class TransferEngine: @unchecked Sendable {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
             guard let self, self.trackerConnection === conn else { return }
             if let data, !data.isEmpty {
+                self.maybeCompactTrackerBuffer()
                 self.trackerBuffer.append(data)
                 self.drainTrackerBuffer()
             }
@@ -460,28 +465,37 @@ final class TransferEngine: @unchecked Sendable {
         }
     }
 
+    private func maybeCompactTrackerBuffer() {
+        if trackerBufferConsumed >= 65_536 || trackerBufferConsumed > trackerBuffer.count / 2 {
+            trackerBuffer = Data(trackerBuffer[trackerBufferConsumed...])
+            trackerBufferConsumed = 0
+        }
+    }
+
     private func drainTrackerBuffer() {
         if trackerExpectingOKAY {
-            guard trackerBuffer.count >= 4 else { return }
-            let status = String(data: trackerBuffer.prefix(4), encoding: .utf8) ?? ""
-            trackerBuffer.removeFirst(4)
+            guard trackerBuffer.count >= trackerBufferConsumed + 4 else { return }
+            let status = String(data: trackerBuffer[trackerBufferConsumed..<trackerBufferConsumed + 4], encoding: .utf8) ?? ""
+            trackerBufferConsumed += 4
             trackerExpectingOKAY = false
             guard status == "OKAY" else {
                 trackerConnection?.cancel()
                 return
             }
+            maybeCompactTrackerBuffer()
         }
-        while trackerBuffer.count >= 4 {
-            let lenHex = String(data: trackerBuffer.prefix(4), encoding: .utf8) ?? ""
+        while trackerBuffer.count >= trackerBufferConsumed + 4 {
+            let lenHex = String(data: trackerBuffer[trackerBufferConsumed..<trackerBufferConsumed + 4], encoding: .utf8) ?? ""
             guard let payloadLen = Int(lenHex, radix: 16), payloadLen >= 0 else {
                 trackerConnection?.cancel()
                 return
             }
-            guard trackerBuffer.count >= 4 + payloadLen else { break }
-            let payload = Data(trackerBuffer.dropFirst(4).prefix(payloadLen))
-            trackerBuffer.removeFirst(4 + payloadLen)
+            guard trackerBuffer.count >= trackerBufferConsumed + 4 + payloadLen else { break }
+            let payload = Data(trackerBuffer[trackerBufferConsumed + 4 ..< trackerBufferConsumed + 4 + payloadLen])
+            trackerBufferConsumed += 4 + payloadLen
             let text = String(data: payload, encoding: .utf8) ?? ""
             handleTrackedDevicesPayload(text)
+            maybeCompactTrackerBuffer()
         }
     }
 
@@ -807,9 +821,23 @@ final class TransferEngine: @unchecked Sendable {
         } catch {
             return "error: \(error.localizedDescription)"
         }
-        let s1 = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let s2 = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let group = DispatchGroup()
+        var outData = Data()
+        var errData = Data()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = out.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = err.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
         p.waitUntilExit()
+        group.wait()
+        let s1 = String(data: outData, encoding: .utf8) ?? ""
+        let s2 = String(data: errData, encoding: .utf8) ?? ""
         return s1 + s2
     }
 
@@ -818,7 +846,8 @@ final class TransferEngine: @unchecked Sendable {
             connection = nil
             old.cancel()
         }
-        readBuffer.removeAll(keepingCapacity: true)
+        readBuffer = Data()
+        readBufferConsumed = 0
         isAuthenticated = false
 
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
@@ -852,7 +881,8 @@ final class TransferEngine: @unchecked Sendable {
             connection = nil
             old.cancel()
         }
-        readBuffer.removeAll(keepingCapacity: true)
+        readBuffer = Data()
+        readBufferConsumed = 0
         isAuthenticated = false
 
         guard let nwPort = NWEndpoint.Port(rawValue: port), let pinnedFp = KeychainManager.loadFingerprint(), !pinnedFp.isEmpty else {
@@ -915,7 +945,8 @@ final class TransferEngine: @unchecked Sendable {
         stateLock.lock()
         _activeTransportLane = .disconnected
         stateLock.unlock()
-        readBuffer.removeAll(keepingCapacity: true)
+        readBuffer = Data()
+        readBufferConsumed = 0
 
         let canRetry = hasActiveDevice || canUseWifiTlsLane
         if isStarted && !isAsleep {
@@ -1017,6 +1048,10 @@ final class TransferEngine: @unchecked Sendable {
         ioQueue.async { [weak self] in
             guard let self else { return }
             if !allowPreAuth && !self.isAuthenticated {
+                // Cap pending JSON frames to prevent unbounded memory growth
+                if self.pendingJSONFrames.count >= 256 {
+                    self.pendingJSONFrames.removeFirst()
+                }
                 self.pendingJSONFrames.append(immutableFrame)
                 return
             }
@@ -1044,10 +1079,18 @@ final class TransferEngine: @unchecked Sendable {
         }
     }
 
+    private func maybeCompactReadBuffer() {
+        if readBufferConsumed >= 65_536 || readBufferConsumed > readBuffer.count / 2 {
+            readBuffer = Data(readBuffer[readBufferConsumed...])
+            readBufferConsumed = 0
+        }
+    }
+
     private func receiveNext(on conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self, weak conn] data, _, isComplete, error in
             guard let self, let conn, self.connection === conn else { return }
             if let data, !data.isEmpty {
+                self.maybeCompactReadBuffer()
                 self.readBuffer.append(data)
                 self.drainFrames()
             }
@@ -1060,19 +1103,23 @@ final class TransferEngine: @unchecked Sendable {
     }
 
     private func drainFrames() {
-        while readBuffer.count >= 5 {
-            let type = readBuffer[readBuffer.startIndex]
-            let b1 = UInt32(readBuffer[readBuffer.startIndex + 1])
-            let b2 = UInt32(readBuffer[readBuffer.startIndex + 2])
-            let b3 = UInt32(readBuffer[readBuffer.startIndex + 3])
-            let b4 = UInt32(readBuffer[readBuffer.startIndex + 4])
+        while readBuffer.count >= readBufferConsumed + 5 {
+            let type = readBuffer[readBufferConsumed]
+            let b1 = UInt32(readBuffer[readBufferConsumed + 1])
+            let b2 = UInt32(readBuffer[readBufferConsumed + 2])
+            let b3 = UInt32(readBuffer[readBufferConsumed + 3])
+            let b4 = UInt32(readBuffer[readBufferConsumed + 4])
             let len = Int((b1 << 24) | (b2 << 16) | (b3 << 8) | b4)
-            guard readBuffer.count >= 5 + len else { break }
+            // 16 MB max frame length guard — prevents unbounded memory growth from a rogue peer
+            guard len <= 16 * 1024 * 1024 else {
+                handleDisconnect(for: self.connection)
+                return
+            }
+            guard readBuffer.count >= readBufferConsumed + 5 + len else { break }
 
-            let payloadStart = readBuffer.startIndex + 5
-            let payloadEnd = payloadStart + len
-            let payload = Data(readBuffer[payloadStart..<payloadEnd])
-            readBuffer.removeFirst(5 + len)
+            let payloadStart = readBufferConsumed + 5
+            let payload = Data(readBuffer[payloadStart..<payloadStart + len])
+            readBufferConsumed += 5 + len
 
             if type == Self.frameJSON {
                 if let json = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
@@ -1460,6 +1507,15 @@ final class TransferEngine: @unchecked Sendable {
         stateLock.unlock()
 
         if let thumb {
+            // Cap thumb buffer at 4 MB to prevent unbounded memory growth
+            if thumb.buffer.count + data.count > 4 * 1024 * 1024 {
+                thumb.buffer = Data()
+                stateLock.lock()
+                thumbWaiters.removeValue(forKey: id)
+                stateLock.unlock()
+                thumb.completion(nil)
+                return
+            }
             thumb.buffer.append(data)
             return
         }

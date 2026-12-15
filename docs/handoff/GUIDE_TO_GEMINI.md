@@ -296,3 +296,88 @@ Deliverable: Short report with build success/failure, logcat excerpts for clipbo
 ```
 
 **Spec standing constraints:** never edit/skip/delete `macos/Tests/CastMappingTests`; benchmark before/after with `bench.py`; preserve `08ac313` Bento Control Center style and Android Bento Dashboard; all features (except Screen Mirror, Samsung DeX) must operate reliably at full speed over Mobile Hotspot and P2P.
+
+---
+
+## Section 10 — Memory/CPU/Socket Leak Fixes (2026-12-10)
+
+### Status: All fixes implemented, committed, pending device verification
+
+No Gradle/Android SDK or Xcode in sandbox — static/code-review fixes only. Runtime verification pending on Galaxy S24 device. Build must be done by Gemini on user's Mac.
+
+### 1. TransferEngine.swift — 5.12 GB `__DataStorage._bytes` leak (CRITICAL)
+
+**Root cause:** `Data.removeFirst(n)` advances `startIndex` without compacting, and `removeAll(keepingCapacity: true)` retains multi-GB backing across reconnects.
+
+**Fixes applied:**
+- Added `readBufferConsumed: Int` and `trackerBufferConsumed: Int` offset tracking (replaces `removeFirst()` with integer offset + compaction).
+- `maybeCompactReadBuffer()` / `maybeCompactTrackerBuffer()`: compact when consumed prefix >= 64KB or > half buffer size (`readBuffer = Data(readBuffer[consumed...])`, reset offset to 0).
+- Replaced all `readBuffer.removeAll(keepingCapacity: true)` / `trackerBuffer.removeAll(keepingCapacity: true)` with `= Data()` + `consumed = 0` (zero retained capacity on disconnect/reset).
+- Added 16 MB max frame length guard in `drainFrames()` — rogue frames > 16 MB trigger disconnect.
+- Capped `pendingJSONFrames` at 256 frames (FIFO eviction of oldest when full).
+- Capped `thumb.buffer` at 4 MB — oversized thumbnail transfers are dropped with `completion(nil)`.
+- Fixed `runAdb()` two-pipe sequential read deadlock: stdout and stderr now drained concurrently via `DispatchGroup` + `DispatchQueue.global()`.
+- Fixed `AdbTransportCoordinator.run()` same two-pipe deadlock.
+
+**Files:** `macos/AndroidBridgeMac/Features/TransferEngine.swift`, `macos/AndroidBridgeMac/Connection/AdbTransportCoordinator.swift`
+
+### 2. MenuBarView.swift — 26.4% idle CPU (HIGH)
+
+**Root cause:** `startPulse()` `.repeatForever(autoreverses: true)` animation never cancelled, trapping main thread in continuous render loop.
+
+**Fixes applied:**
+- Replaced `withAnimation(.repeatForever(...))` with a cancellable `DispatchWorkItem`-driven animation loop on a background queue.
+- `stopPulse()` cancels the work item and snaps `borderOpacity` to 1.0.
+- `stopPulse()` called when `callState.isRinging` becomes `false` and in `.onDisappear` (popover close).
+
+**Files:** `macos/AndroidBridgeMac/MenuBar/MenuBarView.swift`
+
+### 3. LiquidGlassStyle.swift — `ABContinuousBackdropController` observer leak (HIGH)
+
+**Root cause:** 5 `NotificationCenter` observer tokens per window stored but never removed on `willCloseNotification`. `observedWindowNumbers`/`moveWorkItems` never pruned. `backdropImageView.image` never released.
+
+**Fixes applied:**
+- Added `windowObservers: [Int: [NSObjectProtocol]]` dictionary to store per-window observer tokens.
+- `registerObserversIfNeeded()` now stores all 5 observer tokens per window.
+- Added `unregisterWindow(_:)` — removes all `NotificationCenter` observer tokens for the window, clears `observedWindowNumbers`, cancels `moveWorkItems`, releases `backdropImageView.image`, removes from `observedWindows`.
+- `willCloseNotification` handler now calls `unregisterWindow(_:)` instead of just `updateTimerState()`.
+
+**Files:** `macos/AndroidBridgeMac/Shared/LiquidGlassStyle.swift`
+
+### 4. WebRtcManager / ConnectionManager — 21 UDP + 2 TCP leaked sockets (HIGH)
+
+**Root cause:** `RTCPeerConnection` never torn down on `NWPathMonitor` network transitions. Unused video codec factories allocated. `RTCInitializeSSL()` called on every start. Android `queuedRemoteCandidates` accessed across threads without synchronization.
+
+**Fixes applied:**
+- **WebRtcManager.swift:** Removed unused `RTCDefaultVideoEncoderFactory`/`RTCDefaultVideoDecoderFactory` (DataChannel-only lane). Added `sslInitialized` static guard so `RTCInitializeSSL()` is called exactly once. `stop()` guards `RTCCleanupSSL()` with the same flag.
+- **ConnectionManager.swift:** `handlePathTransition()` now calls `webRtc.stop()` when network becomes unsatisfied or satisfied-after-change (ICE candidates invalidated by interface switch).
+- **WebRtcManager.kt:** Changed `queuedRemoteCandidates` to `Collections.synchronizedList()`. Moved `stop()` cleanup (`channelOpen`, `remoteDescriptionSet`, `queuedRemoteCandidates.clear()`) inside the `executor` block to avoid cross-thread races.
+
+**Files:** `macos/AndroidBridgeMac/Connection/WebRtcManager.swift`, `macos/AndroidBridgeMac/Connection/ConnectionManager.swift`, `android/app/src/main/java/com/androidbridge/service/WebRtcManager.kt`
+
+### 5. Secondary leaks (MEDIUM)
+
+**5a. Android `ConnectionManager.kt` — Bound WebSocket sends on stalled sockets**
+`pendingText`/`pendingBinary` already bounded at `MAX_QUEUED_FRAMES = 256` with FIFO eviction. `sendEphemeral()` drops if socket not open (no queuing). No change needed — already bounded.
+
+**5b. Temp PNG cleanup — `NotificationHandler.swift` / `CallHandler.swift`**
+`iconAttachment()` and `photoAttachment()` create temp PNG files in `NSTemporaryDirectory()` that were never deleted. `UNNotificationAttachment` copies data at init time, so temp file is now removed immediately after attachment creation (`try? FileManager.default.removeItem(at: url)`).
+
+**5c. Android `NotificationHandler.kt` — Unbounded `iconCache`**
+Replaced `ConcurrentHashMap<String, String>()` (no eviction) with `LruCache<String, String>(48)` (bounded, LRU eviction).
+
+**5d. `BridgeAgentService.kt` — Refused `drag_stage/$dragId` dirs not cleaned**
+`broadcastDragRefusal()` now calls `File(cacheDir, "drag_stage/$dragId").deleteRecursively()` before logging the refusal, matching `releaseDragSession()` cleanup.
+
+**5e. `CameraStreamHandler.kt` — Main-thread `stop()` in `BroadcastReceiver.onReceive`**
+Low-battery `< 5%` `stop()` now dispatched via `CoroutineScope(Dispatchers.IO).launch { stop() }` instead of running directly on `BroadcastReceiver`'s main thread.
+
+**Files:** `macos/AndroidBridgeMac/Features/NotificationHandler.swift`, `macos/AndroidBridgeMac/Features/CallHandler.swift`, `android/app/src/main/java/com/androidbridge/features/NotificationHandler.kt`, `android/app/src/main/java/com/androidbridge/service/BridgeAgentService.kt`, `android/app/src/main/java/com/androidbridge/features/CameraStreamHandler.kt`
+
+### Verification steps (Gemini on user's Mac)
+
+1. `xcodebuild -scheme AndroidBridgeMac -destination 'platform=macOS'` — verify no compile errors.
+2. `./gradlew :app:assembleDebug` — verify no compile errors.
+3. Install on Galaxy S24 — verify memory/CPU/socket improvements via `vmmap`/`heap`/`sample`/`lsof`.
+4. Run `bench.py` before/after (8 targets).
+5. Run `macOS/Tests/CastMappingTests` (do not edit, skip, or delete).

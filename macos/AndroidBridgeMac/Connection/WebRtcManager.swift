@@ -21,14 +21,21 @@ final class WebRtcManager: NSObject, @unchecked Sendable {
     private var dataChannel: RTCDataChannel?
     private var started = false
 
+    private static var sslInitialized = false
+
     func start() {
         guard !started else { return }
         started = true
 
-        RTCInitializeSSL()
-        let encoder = RTCDefaultVideoEncoderFactory()
-        let decoder = RTCDefaultVideoDecoderFactory()
-        factory = RTCPeerConnectionFactory(encoderFactory: encoder, decoderFactory: decoder)
+        // RTCInitializeSSL must be called exactly once per process; guard against
+        // multiple WebRtcManager instances calling it on every start/restart.
+        if !Self.sslInitialized {
+            RTCInitializeSSL()
+            Self.sslInitialized = true
+        }
+        // No video codec factories — this lane only uses a DataChannel, so creating
+        // encoder/decoder factories wastes memory and CPU.
+        factory = RTCPeerConnectionFactory()
 
         let configuration = RTCConfiguration()
         configuration.iceServers = [RTCIceServer(urlStrings: [Self.stunServer])]
@@ -64,7 +71,11 @@ final class WebRtcManager: NSObject, @unchecked Sendable {
         peerConnection?.close()
         peerConnection = nil
         factory = nil
-        RTCCleanupSSL()
+        // Only clean up SSL if we were the ones who initialized it.
+        if Self.sslInitialized {
+            RTCCleanupSSL()
+            Self.sslInitialized = false
+        }
     }
 
     func isOpen() -> Bool {

@@ -212,7 +212,13 @@ final class ConnectionManager: ObservableObject {
         let prev = lastPathSatisfied
         lastPathSatisfied = satisfied
         if satisfied && prev != true {
+            // Network interface changed (e.g. Wi-Fi → Hotspot): tear down WebRTC
+            // so stale ICE candidates don't leak sockets on the old interface.
+            webRtc.stop()
             attemptReconnect(reason: "nwpath-satisfied")
+        } else if !satisfied && prev == true {
+            // Lost connectivity: stop WebRTC to release its UDP/TCP sockets.
+            webRtc.stop()
         }
     }
 

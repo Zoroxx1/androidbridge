@@ -918,6 +918,7 @@ final class ABContinuousBackdropController {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var observedWindows = NSHashTable<NSWindow>.weakObjects()
     private var observedWindowNumbers = Set<Int>()
+    private var windowObservers: [Int: [NSObjectProtocol]] = [:]
     private var moveWorkItems: [Int: DispatchWorkItem] = [:]
     private var refreshTimer: Timer?
     private var workspaceObserversInstalled = false
@@ -961,34 +962,36 @@ final class ABContinuousBackdropController {
         if !observedWindowNumbers.contains(num) {
             observedWindowNumbers.insert(num)
             let nc = NotificationCenter.default
-            nc.addObserver(forName: NSWindow.didMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in
+            var tokens: [NSObjectProtocol] = []
+            tokens.append(nc.addObserver(forName: NSWindow.didMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 Task { @MainActor in
                     guard let self, let window else { return }
                     self.scheduleDebouncedCapture(for: window)
                 }
-            }
-            nc.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
+            })
+            tokens.append(nc.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 Task { @MainActor in
                     guard let self, let window else { return }
                     self.captureNow(for: window)
                 }
-            }
-            nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self, weak window] _ in
+            })
+            tokens.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 Task { @MainActor in
                     guard let self, let window else { return }
                     self.syncWindow(window)
                 }
-            }
-            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+            })
+            tokens.append(nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     self?.updateTimerState()
                 }
-            }
-            nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            })
+            tokens.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.updateTimerState()
+                    self?.unregisterWindow(window)
                 }
-            }
+            })
+            windowObservers[num] = tokens
         }
 
         if !workspaceObserversInstalled {
@@ -1012,6 +1015,28 @@ final class ABContinuousBackdropController {
                 }
             }
         }
+    }
+
+    private func unregisterWindow(_ window: NSWindow) {
+        let num = window.windowNumber
+        // Remove all NotificationCenter observer tokens for this window
+        if let tokens = windowObservers.removeValue(forKey: num) {
+            let nc = NotificationCenter.default
+            for token in tokens {
+                nc.removeObserver(token)
+            }
+        }
+        observedWindowNumbers.remove(num)
+        observedWindows.remove(window)
+        // Cancel any pending move work item
+        moveWorkItems[num]?.cancel()
+        moveWorkItems.removeValue(forKey: num)
+        // Release the backdrop image
+        if let container = backdropContainer(in: window) {
+            container.backdropImageView.image = nil
+            container.backdropImageView.isHidden = true
+        }
+        updateTimerState()
     }
 
     private func scheduleDebouncedCapture(for window: NSWindow) {

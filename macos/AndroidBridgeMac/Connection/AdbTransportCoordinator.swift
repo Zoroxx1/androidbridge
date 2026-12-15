@@ -148,9 +148,21 @@ final class AdbTransportCoordinator: @unchecked Sendable {
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
 
-        let d1 = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let d2 = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let group = DispatchGroup()
+        var d1 = Data()
+        var d2 = Data()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            d1 = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            d2 = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
         p.waitUntilExit()
+        group.wait()
         deadline.cancel()
         return (String(data: d1, encoding: .utf8) ?? "") + (String(data: d2, encoding: .utf8) ?? "")
     }

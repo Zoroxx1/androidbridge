@@ -351,6 +351,10 @@ class BridgeAgentService : Service() {
             addProperty("folderCount", folderCount)
         }
         broadcastJson(msg)
+        // Clean up any staged files left behind by a refused drag so they don't accumulate in cache.
+        try {
+            File(cacheDir, "drag_stage/$dragId").deleteRecursively()
+        } catch (_: Throwable) {}
         Log.w(TAG, "drag_payload REFUSED dragId=$dragId reason=$reason reportedCount=$reportedCount resolvedCount=$resolvedCount folderCount=$folderCount")
     }
 

@@ -20,6 +20,7 @@ struct MenuBarView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @StateObject private var ui = MenuBarUIState()
+    @State private var pulseWorkItem: DispatchWorkItem?
 
     var body: some View {
         LiquidGlassContainer(spacing: ABSpace.s) {
@@ -90,16 +91,38 @@ struct MenuBarView: View {
             if ringing {
                 startPulse()
             } else {
-                ui.borderOpacity = 1.0
+                stopPulse()
             }
+        }
+        .onDisappear {
+            stopPulse()
         }
     }
 
     private func startPulse() {
+        stopPulse()
         ui.borderOpacity = 1.0
-        withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
-            ui.borderOpacity = 0.3
+        var goingDown = true
+        let work = DispatchWorkItem { [weak self] in
+            while !work.isCancelled {
+                Thread.sleep(forTimeInterval: 0.8)
+                guard !work.isCancelled else { return }
+                DispatchQueue.main.async {
+                    withAnimation(.easeInOut(duration: 0.8)) {
+                        self?.ui.borderOpacity = goingDown ? 0.3 : 1.0
+                    }
+                    goingDown.toggle()
+                }
+            }
         }
+        pulseWorkItem = work
+        DispatchQueue.global(qos: .userInitiated).async(execute: work)
+    }
+
+    private func stopPulse() {
+        pulseWorkItem?.cancel()
+        pulseWorkItem = nil
+        ui.borderOpacity = 1.0
     }
 
     // ------------------------------------------------------------ INCOMING CALL BAR

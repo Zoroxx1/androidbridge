@@ -18,6 +18,7 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Base64
+import android.util.LruCache
 import android.util.Log
 import com.androidbridge.service.BridgeAgentService
 import com.androidbridge.service.BridgeService
@@ -121,7 +122,7 @@ class NotificationHandler : NotificationListenerService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val cachedByKey = ConcurrentHashMap<String, StatusBarNotification>()
-    private val iconCache = ConcurrentHashMap<String, String>()
+    private val iconCache = LruCache<String, String>(48)
     private val lastDialerWhenByKey = ConcurrentHashMap<String, Long>()
 
     private fun handleDialerNotificationPosted(sbn: StatusBarNotification) {
