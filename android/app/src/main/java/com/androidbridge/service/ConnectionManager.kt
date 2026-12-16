@@ -269,6 +269,10 @@ class ConnectionManager(
                 if (!BridgePrefs.consumePairingCode(appContext, code)) {
                     Log.w(TAG, "bad pairing code")
                     conn.close(4003, "bad pairing code")
+                    if (BridgePrefs.currentPairingCode(appContext).isEmpty()) {
+                        BridgeService.newPairingCode(appContext)
+                        mainHandler.post { broadcastConnectionState(false) }
+                    }
                     return
                 }
                 // First run only: mint the permanent token and tell the Mac this

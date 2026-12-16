@@ -298,4 +298,25 @@ Please investigate why both the **Sync Clipboard** notification button and **aut
 3. **Fix `ABContinuousBackdropController` (`LiquidGlassStyle.swift`) observer leak + `WebRtcManager` socket lifecycle leak (`21` UDP + `2` TCP FDs).**
 4. **Clean up temp notification/caller PNGs, cap `NotificationHandler.kt` `iconCache`, fix `DragOverlayHost` refused-staging cleanup in `BridgeAgentService.kt`, and fix `TransferEngine.runAdb` two-pipe deadlock.**
 
+---
+
+## 11. Re-Pairing Failure After Unpair (`4002` Loop + Pairing Code Lockout) (2026-12-16)
+
+**Branch:** `arena/fe6407fb-androidbridge` (`327b0dd` + Android `ConnectionManager.kt` fix)
+
+### Root Cause Observed on Live S24 + MacBook Hotspot
+1. When **Disconnect / Unpair** was tapped on Android (`BridgeService.unpair()`), Android cleared `paired_mac_token` (`expectedEmpty=true`), while the Mac app (`macos/build/Release/AndroidBridgeMac.app`, pre-`0639d50` build because the user's Mac has Command Line Tools only and no Xcode) kept `paired_mac_token` in Keychain.
+2. `ConnectionManager.swift` ignored WebSocket close code `4002` (`token rejected`) and `beginHandshake()` checked `KeychainManager.load()` before `pendingPairingCode`, so the Mac kept sending `auth` instead of `pair`.
+3. On Android, `BridgePrefs.consumePairingCode` silently cleared the 6-digit code after 5 failed attempts or 5 minutes without notifying `MainActivity.refreshPairingCard()`, leaving a dead code displayed on screen.
+
+### Fixes Applied
+1. **`macos/AndroidBridgeMac/Connection/ConnectionManager.swift` (`327b0dd`):**
+   - `pair(code:)` clears any existing `KeychainManager` token/fingerprint and sets `isPaired = false` before connecting so `beginHandshake()` sends `.pair`.
+   - `SafeSocketEvent.closed(code: UInt16?)` clears `KeychainManager.delete()`, cached endpoint, and `isPaired = false` whenever Android closes with `4002` (`token rejected`) and `pendingPairingCode == nil`.
+2. **`android/app/src/main/java/com/androidbridge/service/ConnectionManager.kt`:**
+   - When `consumePairingCode` fails and `currentPairingCode` is now empty (expired or max-attempts reached), calls `BridgeService.newPairingCode(appContext)` and broadcasts `ACTION_CONNECTION_STATE_CHANGED` so `MainActivity.refreshPairingCard()` immediately displays the fresh valid code.
+
+### Action Requested from Guide AI
+- Please review both fixes (`ConnectionManager.swift` `327b0dd` and `ConnectionManager.kt`), and note that the user's Mac does not have Xcode installed—so please build/package an updated `AndroidBridgeMac.app` (including Section 10 swap fixes + `327b0dd`) if you are producing a Release artifact, and also check if **Unpair** on Mac should send an explicit `unpair` packet or if `4002` auto-clear is sufficient.
+
 
