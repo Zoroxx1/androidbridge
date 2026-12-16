@@ -614,65 +614,10 @@ struct SmsView: View {
             .padding(.top, 26)
             .padding(.horizontal, ABSpace.s)
 
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                TextField("Search conversations…", text: $input.searchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier), in: Capsule())
-            .rimHighlight(ABRadius.pill)
-            .padding(.horizontal, ABSpace.xs)
+            conversationSearchBar
 
             List(filteredConversations, id: \.threadId, selection: $store.selectedThreadID) { conversation in
-                let rowName = ContactsStore.shared.contactName(for: conversation.id) ?? conversation.displayName
-                let rowPhoto = ContactsStore.shared.contactPhoto(for: conversation.id)
-                let isSelected = (store.selectedThreadID == conversation.threadId)
-                HStack(alignment: .center, spacing: 9) {
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(isSelected ? Color.accentColor : Color.clear)
-                        .frame(width: 3, height: 26)
-
-                    ABAvatarView(name: rowName, photo: rowPhoto, size: 30)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(rowName)
-                                .font(.system(size: 13, weight: .medium))
-                                .lineLimit(1)
-                            Spacer()
-                            if conversation.unreadCount > 0 {
-                                Text("\(conversation.unreadCount)")
-                                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(Color.accentColor))
-                            }
-                        }
-                        if rowName != conversation.id && !conversation.id.hasPrefix("thread-") {
-                            Text(conversation.id)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                        }
-                        let preview = conversation.messages.last?.body ?? conversation.snippet
-                        Text(preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "[Attachment]" : preview)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.vertical, 3)
-                .listRowBackground(
-                    isSelected
-                        ? RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.white.opacity(ABSurface.cardHover(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
-                        : RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous).fill(Color.clear)
-                )
-                .tag(conversation.threadId)
+                conversationRow(conversation)
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
@@ -680,6 +625,74 @@ struct SmsView: View {
             .background(Color.clear)
         }
         .background(Color.white.opacity(ABSurface.base(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier))
+    }
+
+    private var conversationSearchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            TextField("Search conversations…", text: $input.searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.white.opacity(ABSurface.card(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier), in: Capsule())
+        .rimHighlight(ABRadius.pill)
+        .padding(.horizontal, ABSpace.xs)
+    }
+
+    @ViewBuilder
+    private func conversationRow(_ conversation: SmsConversation) -> some View {
+        let rowName = ContactsStore.shared.contactName(for: conversation.id) ?? conversation.displayName
+        let rowPhoto = ContactsStore.shared.contactPhoto(for: conversation.id)
+        let isSelected = (store.selectedThreadID == conversation.threadId)
+        let rawPreview = conversation.messages.last?.body ?? conversation.snippet
+        let previewText = rawPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "[Attachment]" : rawPreview
+        let rowFill = isSelected
+            ? Color.white.opacity(ABSurface.cardHover(appearance.effectiveTransparency) * appearance.surfaceOpacityMultiplier)
+            : Color.clear
+
+        HStack(alignment: .center, spacing: 9) {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(isSelected ? Color.accentColor : Color.clear)
+                .frame(width: 3, height: 26)
+
+            ABAvatarView(name: rowName, photo: rowPhoto, size: 30)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(rowName)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    Spacer()
+                    if conversation.unreadCount > 0 {
+                        Text("\(conversation.unreadCount)")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor))
+                    }
+                }
+                if rowName != conversation.id && !conversation.id.hasPrefix("thread-") {
+                    Text(conversation.id)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+                Text(previewText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 3)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: ABRadius.control, style: .continuous)
+                .fill(rowFill)
+        )
+        .tag(conversation.threadId)
     }
 
     private var messagePane: some View {
