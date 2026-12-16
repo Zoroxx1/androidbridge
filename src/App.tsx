@@ -12,11 +12,12 @@ const CHECKS: { group: string; items: { label: string; detail: string }[] }[] = 
   {
     group: "Repository",
     items: [
-      { label: "17 Kotlin sources", detail: "android/app/src/main/java/com/androidbridge" },
-      { label: "17 Swift sources", detail: "macos/AndroidBridgeMac" },
-      { label: "9 XML resources", detail: "manifest, layouts, drawables, strings" },
+      { label: "28 Kotlin sources", detail: "android/app/src/main/java/com/androidbridge" },
+      { label: "1 Java source", detail: "ClipboardIME.java (migrate to Kotlin)" },
+      { label: "40 Swift sources", detail: "macos/AndroidBridgeMac" },
+      { label: "23 XML resources", detail: "manifest, layouts, drawables, strings" },
       { label: "Gradle wrapper", detail: "gradlew, gradlew.bat, gradle-wrapper.jar" },
-      { label: "Root is clean", detail: "README.md + android/ + macos/ only" },
+      { label: "Root has 14 entries", detail: "README.md, android/, macos/, docs/, tools/, reports/, src/, bench.py, etc." },
     ],
   },
   {
@@ -24,7 +25,7 @@ const CHECKS: { group: string; items: { label: string; detail: string }[] }[] = 
     items: [
       { label: "X.509 identity validated", detail: "OpenSSL: V3, self-signature OK, key match" },
       { label: "No static key material", detail: "0 private keys / certificates in tree" },
-      { label: "Packet parity 1:1", detail: "Packet.kt ↔ PacketProtocol.swift, 24 keys" },
+      { label: "Packet parity drift", detail: "80 Swift cases vs 75 Android consts — 6 adrift (handoff_from_android, etc.)" },
       { label: "No TODOs, no hardcoded IPs", detail: "0 hits across both codebases" },
       { label: "XML + bracket integrity", detail: "9/9 parse, 34/34 sources balanced" },
     ],
@@ -40,7 +41,7 @@ const CHECKS: { group: string; items: { label: string; detail: string }[] }[] = 
 ];
 
 const STATS: { value: string; label: string }[] = [
-  { value: "54", label: "source files" },
+  { value: "69", label: "source files" },
   { value: "2", label: "native apps" },
   { value: "0", label: "servers / accounts" },
   { value: "4", label: "Android dependencies" },

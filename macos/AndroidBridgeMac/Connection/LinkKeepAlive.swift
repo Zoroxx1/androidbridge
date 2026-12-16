@@ -8,10 +8,10 @@ final class LinkKeepAlive {
     static let shared = LinkKeepAlive()
 
     private static let logger = Logger(subsystem: "com.androidbridge.mac", category: "keepalive")
-    private static let intervalSeconds: TimeInterval = 0.02  // Step 3 Arm H: 50 Hz (20 ms)
+    private static let intervalSeconds: TimeInterval = 0.2   // 5 Hz (200 ms) — was 50 Hz, reduced to cut idle CPU
     private static let failureLimit = 3
-    private static let reportEveryTicks = 50                 // 1 s
-    private static let maxRttSamples = 18000               // 6 min of 50 Hz
+    private static let reportEveryTicks = 50                 // 10 s at 5 Hz
+    private static let maxRttSamples = 18000               // 60 min at 5 Hz
     private var harnessObserversRegistered = false
 
     private var timer: Timer?

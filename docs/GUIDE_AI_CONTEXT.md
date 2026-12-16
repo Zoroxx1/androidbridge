@@ -15,7 +15,7 @@
 
 ---
 
-## 2. Current Verified State on `main` (HEAD `b741385`)
+## 2. Current Verified State on `main` (HEAD `13e9e89`)
 
 ### Screen Mirror & Samsung DeX (`scrcpy 5.0.1` + `adb 37.0.1`)
 - **`4b7f01c` — Ground-Up Mirror & DeX Rebuild:**
@@ -30,7 +30,7 @@
   - Fixed `TransferEngine.swift` Wi-Fi TLS `:7789` failover during wireless cast so file lookups and fetches stay off `scrcpy`'s wireless `adbd` socket.
   - Restored ~2 ms `MediaStore.Files`-first lookup + single-query batched `resolveLabelGroupsBatch` (`MediaStore.Files IN (...)`) in `BridgeAgentService.kt`.
   - Switched `DragBridgeController.swift` `handleResolvedFilesSend` to instant lazy `NSFilePromiseProvider` items in `DragReadyChip` (zero upfront copy; streams in background on drop).
-- **`66af12e`, `a5bd5b7`, `b741385` — Multi-Select Accuracy & `Share → AndroidBridge` Lazy Chip:**
+- **Multi-Select Accuracy & `Share → AndroidBridge` Lazy Chip:**
   - Flushed Android's `AccessibilityCache` (`clearCache()` on API 33+ + `root.refresh()`) before reads in zero-event `BridgeAccessibilityService.kt`, isolated checkbox-only reads, fixed full-width list-row matching (`displayW + 4`), and guarded `Select all` folder expansion.
   - Fixed `BridgeAgentService.kt` `handleControl` `NumberFormatException` on string `notif_action` IDs.
   - Added `BridgeAgentService.offerSharedUrisToMac()` and routed `MainActivity.handleShareIntent` (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) to pop Mac's instant lazy `DragReadyChip` for arbitrary scrolled multi-page selections (1, 10, 28, 31, 100+ files).

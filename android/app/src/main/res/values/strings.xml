@@ -46,6 +46,7 @@
     <string name="explain_clipboard">Clipboard keeps the copy buffer identical on both devices.</string>
     <string name="explain_files">Files sends and receives files over the bridge, saving to Downloads/AndroidBridge.</string>
     <string name="explain_screen_mirror">Screen Mirror captures the screen and forwards it to your Mac. It needs screen capture, microphone and camera access.</string>
+    <string name="explain_webcam">Webcam turns your phone into a Mac webcam. It streams camera and microphone to your Mac over the bridge.</string>
     <string name="explain_accessibility">Touch control from your Mac needs the AndroidBridge accessibility service. It is used only to turn taps from the mirror window into touches.</string>
     <string name="grant">Grant</string>
     <string name="cancel">Cancel</string>
