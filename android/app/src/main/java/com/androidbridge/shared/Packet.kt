@@ -83,6 +83,7 @@ object Packet {
     const val FILE_REQUEST = "file_request"
     const val PAIR = "pair"
     const val AUTH = "auth"
+    const val UNPAIR = "unpair"
     const val MAC_STATUS = "mac_status"
     const val SET_FEATURE = "set_feature"
     const val CAST_STATE = "cast_state"

@@ -1,0 +1,48 @@
+name: Build macOS App
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - arena/fe6407fb-androidbridge
+    paths:
+      - "macos/**"
+      - ".github/workflows/build-macos.yml"
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer 2>/dev/null || \
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Build AndroidBridgeMac (Release)
+        working-directory: macos
+        run: |
+          xcodebuild \
+            -project AndroidBridge.xcodeproj \
+            -scheme AndroidBridgeMac \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package AndroidBridgeMac.app
+        working-directory: macos/build/Build/Products/Release
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent AndroidBridgeMac.app AndroidBridgeMac.app.zip
+
+      - name: Upload AndroidBridgeMac.app.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndroidBridgeMac-Release
+          path: macos/build/Build/Products/Release/AndroidBridgeMac.app.zip
+          retention-days: 30

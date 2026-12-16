@@ -82,6 +82,7 @@ enum PacketType: String {
     case fileRequest = "file_request"
     case pair
     case auth
+    case unpair
     case macStatus = "mac_status"
     case setFeature = "set_feature"
     case castState = "cast_state"

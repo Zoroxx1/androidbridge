@@ -375,6 +375,7 @@ final class ConnectionManager: ObservableObject {
     }
 
     func unpair() {
+        let sentUnpair = send(type: .unpair)
         pairingTimeoutTimer?.invalidate()
         pairingTimeoutTimer = nil
         pendingPairingCode = nil
@@ -384,7 +385,14 @@ final class ConnectionManager: ObservableObject {
         endpoint = nil
         UserDefaults.standard.removeObject(forKey: Self.phoneNameKey)
         phoneName = "Android phone"
-        reconnect()
+        if sentUnpair {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                self?.reconnect()
+            }
+        } else {
+            reconnect()
+        }
     }
 
     // ---------------------------------------------------------------- socket

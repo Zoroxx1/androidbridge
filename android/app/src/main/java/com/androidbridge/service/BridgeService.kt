@@ -985,6 +985,8 @@ class BridgeService : Service() {
                 val dexMode = json.get("dexMode")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
                 launchFilePickerToMac(dexMode)
             }
+
+            Packet.UNPAIR -> unpair()
         }
     }
 
