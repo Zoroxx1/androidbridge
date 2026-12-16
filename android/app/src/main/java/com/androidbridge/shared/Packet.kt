@@ -28,6 +28,8 @@ object Packet {
     const val FILE_END = "file_end"
     const val FILE_PROGRESS = "file_progress"
     const val HANDOFF = "handoff"
+    const val HANDOFF_FROM_ANDROID = "handoff_from_android"
+    const val HANDOFF_TO_ANDROID = "handoff_to_android"
     const val PAIR_OK = "pair_ok"
     const val PAIR_CONFIRMED = "pair_confirmed"
     const val STATUS = "status"
@@ -90,6 +92,10 @@ object Packet {
     const val PICK_FILE_TO_MAC = "pick_file_to_mac"
     const val LINK_PING = "link_ping"
     const val LINK_PONG = "link_pong"
+    const val SYNC_CONTACTS = "sync_contacts"
+    const val RTC_OFFER = "rtc_offer"
+    const val RTC_ANSWER = "rtc_answer"
+    const val RTC_CANDIDATE = "rtc_candidate"
 
     /** Convenience builder for clipboard text frames. */
     fun clipboard(text: String): String =

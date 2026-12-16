@@ -894,6 +894,7 @@ class MainActivity : Activity(), BridgeService.StatusListener {
 
         disconnectCard.setOnClickListener {
             BridgeService.instance?.unpair()
+            BridgeService.stop(this)
             Toast.makeText(this, R.string.disconnect, Toast.LENGTH_SHORT).show()
             // Wireless Debugging (adb-tls-connect) auto-turns-off on Android 11+ when
             // Wi-Fi disconnects — OS security rule, not something AndroidBridge can override.

@@ -20,6 +20,7 @@ enum FeatureToggle {
     static let clipboardKey = "clipboard"
     static let filesKey = "files"
     static let screenMirrorKey = "screen_mirror"
+    static let webcamKey = "webcam"
 
     private static func value(_ key: String, default defaultValue: Bool) -> Bool {
         UserDefaults.standard.object(forKey: key) as? Bool ?? defaultValue
@@ -31,6 +32,7 @@ enum FeatureToggle {
     static var clipboard: Bool { value(clipboardKey, default: true) }
     static var files: Bool { value(filesKey, default: true) }
     static var screenMirror: Bool { value(screenMirrorKey, default: false) }
+    static var webcam: Bool { value(webcamKey, default: true) }
 }
 
 /// Splits every inbound frame between the feature handlers.

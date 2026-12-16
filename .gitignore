@@ -1,6 +1,7 @@
 # Bridge AI snapshot & telemetry staging
 .bridge_snapshots/
 .bridge_telemetry/
+reports/
 
 # OS & build artifacts
 .DS_Store

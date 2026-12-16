@@ -1044,8 +1044,8 @@ class BridgeAgentService : Service() {
                 } catch (_: Throwable) {
                 }
             }
-            if (local != null && local!!.exists()) {
-                resolvedFiles[local!!.canonicalPath] = local!!
+            if (local != null && local.exists()) {
+                resolvedFiles[local.canonicalPath] = local
             } else {
                 pendingFallback.add(capturePendingDropUri(idx, uri))
             }

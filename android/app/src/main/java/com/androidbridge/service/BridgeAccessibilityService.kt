@@ -251,6 +251,9 @@ class BridgeAccessibilityService : AccessibilityService() {
         if (text != null) {
             lastSelectedText = null
             if (now - lastSelectionAt <= SELECTION_STALE_MS) {
+                if (BridgeService.instance?.isExternalCastActive() == true) return
+                if (BridgeService.instance?.isConnected() != true) return
+                BridgeService.instance?.markClipboardSentToMac(text)
                 BridgeService.instance?.notifyClipboardCopied()
                 ClipboardHandler.instance?.onBackgroundClip(text)
                 ClipboardSyncActivity.start(this)
