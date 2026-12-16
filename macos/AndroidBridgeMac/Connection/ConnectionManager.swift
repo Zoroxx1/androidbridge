@@ -560,6 +560,10 @@ final class ConnectionManager: ObservableObject {
 
     func pair(code: String) {
         lastError = nil
+        if KeychainManager.load() != nil {
+            KeychainManager.delete()
+            isPaired = false
+        }
         pendingPairingCode = code
         startPairingTimeout()
 
@@ -783,7 +787,7 @@ extension ConnectionManager: WebSocketDelegate {
         case connected
         case text(String)
         case binary(Data)
-        case closed
+        case closed(code: UInt16?)
     }
 
     nonisolated func didReceive(event: WebSocketEvent, client: any WebSocketClient) {
@@ -796,8 +800,10 @@ extension ConnectionManager: WebSocketDelegate {
             mapped = .text(string)
         case .binary(let data):
             mapped = .binary(data)
-        case .disconnected, .error, .cancelled, .peerClosed:
-            mapped = .closed
+        case .disconnected(_, let code):
+            mapped = .closed(code: code)
+        case .error, .cancelled, .peerClosed:
+            mapped = .closed(code: nil)
         default:
             mapped = nil
         }
@@ -833,10 +839,17 @@ extension ConnectionManager: WebSocketDelegate {
             recordDownloadBytes(data.count)
             onBinary?(data)
 
-        case .closed:
+        case .closed(let code):
             let wasConnected: Bool
             if case .connected = state { wasConnected = true } else { wasConnected = false }
             closeSocket()
+            if code == 4002 && pendingPairingCode == nil {
+                NSLog("AndroidBridge: phone rejected auth token (4002); clearing stale Mac pairing")
+                KeychainManager.delete()
+                isPaired = false
+                Self.clearCachedEndpoint()
+                endpoint = nil
+            }
             if wasConnected {
                 state = .searching
             }
