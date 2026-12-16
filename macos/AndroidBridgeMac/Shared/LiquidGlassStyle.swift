@@ -1577,7 +1577,7 @@ final class AppVisibilityCoordinator: NSObject {
     static let shared = AppVisibilityCoordinator()
 
     private let managedWindows = NSHashTable<NSWindow>.weakObjects()
-    private var observedWindowNumbers = Set<Int>()
+    private var observedWindows = Set<ObjectIdentifier>()
 
     /// Set to true while a standard window is being presented (between activation-policy
     /// change and the window becoming key). Prevents `reconcileActivationPolicy()` from
@@ -1617,15 +1617,26 @@ final class AppVisibilityCoordinator: NSObject {
         managedWindows.add(window)
         ABWindowRegistry.shared.add(window)
 
-        let num = window.windowNumber
-        if !observedWindowNumbers.contains(num) {
-            observedWindowNumbers.insert(num)
+        let id = ObjectIdentifier(window)
+        if !observedWindows.contains(id) {
+            observedWindows.insert(id)
             let nc = NotificationCenter.default
             nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.willCloseNotification, object: window)
             nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.didMiniaturizeNotification, object: window)
             nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.didDeminiaturizeNotification, object: window)
             nc.addObserver(self, selector: #selector(handleWindowLifecycle(_:)), name: NSWindow.didBecomeKeyNotification, object: window)
         }
+    }
+
+    func unregister(_ window: NSWindow) {
+        let id = ObjectIdentifier(window)
+        observedWindows.remove(id)
+        let nc = NotificationCenter.default
+        nc.removeObserver(self, name: NSWindow.willCloseNotification, object: window)
+        nc.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: window)
+        nc.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: window)
+        nc.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+        managedWindows.remove(window)
     }
 
     private func applyWindowBehavior(to window: NSWindow, replaceStyleMask: Bool) {
@@ -1686,13 +1697,6 @@ final class AppVisibilityCoordinator: NSObject {
             return
         }
 
-        // Always promote to .regular activation policy BEFORE activating/showing the window.
-        // Deferring this to reconcileActivationPolicy() (after makeKeyAndOrderFront) causes
-        // macOS to jump Spaces back to Desktop 1 / Home Screen when clicking a feature.
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
-
         presentationInFlight = true
 
         DispatchQueue.main.async {
@@ -1700,9 +1704,13 @@ final class AppVisibilityCoordinator: NSObject {
                 window.deminiaturize(nil)
             }
             ABAppearance.shared.apply(to: window)
-            NSApp.activate(ignoringOtherApps: true)
+            // Show the window FIRST so WindowServer anchors to the active Space before promoting & activating.
             window.makeKeyAndOrderFront(nil)
             window.orderFrontRegardless()
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+            NSApp.activate(ignoringOtherApps: true)
             window.standardWindowButton(.miniaturizeButton)?.isEnabled = true
             window.standardWindowButton(.zoomButton)?.isEnabled = true
             self.presentationInFlight = false
@@ -1748,11 +1756,14 @@ final class AppVisibilityCoordinator: NSObject {
     }
 
     @objc nonisolated private func handleWindowLifecycle(_ notification: Notification) {
-        Task { @MainActor in
-            // 150ms debounce so `isVisible` / `isMiniaturized` settle before policy reconciliation.
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !presentationInFlight else { return }
-            AppVisibilityCoordinator.shared.reconcileActivationPolicy()
+        MainActor.assumeIsolated {
+            let coordinator = AppVisibilityCoordinator.shared
+            if notification.name == NSWindow.willCloseNotification,
+               let closingWindow = notification.object as? NSWindow {
+                coordinator.unregister(closingWindow)
+            }
+            guard !coordinator.presentationInFlight else { return }
+            coordinator.reconcileActivationPolicy()
         }
     }
 }
