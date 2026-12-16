@@ -20,7 +20,7 @@ struct MenuBarView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @StateObject private var ui = MenuBarUIState()
-    @State private var pulseWorkItem: DispatchWorkItem?
+    @State private var pulseTask: Task<Void, Never>?
 
     var body: some View {
         LiquidGlassContainer(spacing: ABSpace.s) {
@@ -102,26 +102,22 @@ struct MenuBarView: View {
     private func startPulse() {
         stopPulse()
         ui.borderOpacity = 1.0
-        var goingDown = true
-        let work = DispatchWorkItem { [weak self] in
-            while !work.isCancelled {
-                Thread.sleep(forTimeInterval: 0.8)
-                guard !work.isCancelled else { return }
-                DispatchQueue.main.async {
-                    withAnimation(.easeInOut(duration: 0.8)) {
-                        self?.ui.borderOpacity = goingDown ? 0.3 : 1.0
-                    }
-                    goingDown.toggle()
+        pulseTask = Task { @MainActor [weak ui] in
+            var goingDown = true
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard !Task.isCancelled, let ui else { return }
+                withAnimation(.easeInOut(duration: 0.8)) {
+                    ui.borderOpacity = goingDown ? 0.3 : 1.0
                 }
+                goingDown.toggle()
             }
         }
-        pulseWorkItem = work
-        DispatchQueue.global(qos: .userInitiated).async(execute: work)
     }
 
     private func stopPulse() {
-        pulseWorkItem?.cancel()
-        pulseWorkItem = nil
+        pulseTask?.cancel()
+        pulseTask = nil
         ui.borderOpacity = 1.0
     }
 

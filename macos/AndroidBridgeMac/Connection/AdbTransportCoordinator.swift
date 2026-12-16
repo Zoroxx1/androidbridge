@@ -148,23 +148,29 @@ final class AdbTransportCoordinator: @unchecked Sendable {
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
 
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Data()
+            func set(_ d: Data) { lock.lock(); value = d; lock.unlock() }
+            func get() -> Data { lock.lock(); defer { lock.unlock() }; return value }
+        }
         let group = DispatchGroup()
-        var d1 = Data()
-        var d2 = Data()
+        let d1 = DataBox()
+        let d2 = DataBox()
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            d1 = outPipe.fileHandleForReading.readDataToEndOfFile()
+            d1.set(outPipe.fileHandleForReading.readDataToEndOfFile())
             group.leave()
         }
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            d2 = errPipe.fileHandleForReading.readDataToEndOfFile()
+            d2.set(errPipe.fileHandleForReading.readDataToEndOfFile())
             group.leave()
         }
         p.waitUntilExit()
         group.wait()
         deadline.cancel()
-        return (String(data: d1, encoding: .utf8) ?? "") + (String(data: d2, encoding: .utf8) ?? "")
+        return (String(data: d1.get(), encoding: .utf8) ?? "") + (String(data: d2.get(), encoding: .utf8) ?? "")
     }
 
     /// Deterministic serial selection: Tier 1 USB > Tier 2 `_adb-tls-connect._tcp` > Tier 3 `ip:port`.

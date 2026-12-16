@@ -29,7 +29,14 @@ final class ConnectionTrust: @unchecked Sendable {
         case pairingRequired
 
         var cfError: CFError {
-            (self as NSError) as CFError
+            let code: CFIndex
+            switch self {
+            case .evaluationFailed: code = 1
+            case .noCertificate: code = 2
+            case .fingerprintMismatch: code = 3
+            case .pairingRequired: code = 4
+            }
+            return CFErrorCreate(kCFAllocatorDefault, "com.androidbridge.ConnectionTrust" as CFString, code, nil)
         }
     }
 

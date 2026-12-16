@@ -21,7 +21,8 @@ final class WebRtcManager: NSObject, @unchecked Sendable {
     private var dataChannel: RTCDataChannel?
     private var started = false
 
-    private static var sslInitialized = false
+    private static let sslLock = NSLock()
+    private nonisolated(unsafe) static var sslInitialized = false
 
     func start() {
         guard !started else { return }
@@ -29,10 +30,12 @@ final class WebRtcManager: NSObject, @unchecked Sendable {
 
         // RTCInitializeSSL must be called exactly once per process; guard against
         // multiple WebRtcManager instances calling it on every start/restart.
+        Self.sslLock.lock()
         if !Self.sslInitialized {
             RTCInitializeSSL()
             Self.sslInitialized = true
         }
+        Self.sslLock.unlock()
         // No video codec factories — this lane only uses a DataChannel, so creating
         // encoder/decoder factories wastes memory and CPU.
         factory = RTCPeerConnectionFactory()
@@ -72,10 +75,12 @@ final class WebRtcManager: NSObject, @unchecked Sendable {
         peerConnection = nil
         factory = nil
         // Only clean up SSL if we were the ones who initialized it.
+        Self.sslLock.lock()
         if Self.sslInitialized {
             RTCCleanupSSL()
             Self.sslInitialized = false
         }
+        Self.sslLock.unlock()
     }
 
     func isOpen() -> Bool {
@@ -126,7 +131,7 @@ final class WebRtcManager: NSObject, @unchecked Sendable {
         )
         peerConnection.offer(for: constraints) { [weak self] sdp, error in
             guard let self, let sdp, error == nil else { return }
-            self.peerConnection?.setLocalDescription(sdp) { [weak self] in
+            self.peerConnection?.setLocalDescription(sdp) { [weak self] _ in
                 guard let self else { return }
                 self.onSendSignaling?(
                     self.json(type: PacketType.rtcOffer.rawValue, fields: ["sdp": sdp.sdp])

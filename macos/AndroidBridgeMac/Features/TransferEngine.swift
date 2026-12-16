@@ -821,23 +821,29 @@ final class TransferEngine: @unchecked Sendable {
         } catch {
             return "error: \(error.localizedDescription)"
         }
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Data()
+            func set(_ d: Data) { lock.lock(); value = d; lock.unlock() }
+            func get() -> Data { lock.lock(); defer { lock.unlock() }; return value }
+        }
         let group = DispatchGroup()
-        var outData = Data()
-        var errData = Data()
+        let outData = DataBox()
+        let errData = DataBox()
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            outData = out.fileHandleForReading.readDataToEndOfFile()
+            outData.set(out.fileHandleForReading.readDataToEndOfFile())
             group.leave()
         }
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            errData = err.fileHandleForReading.readDataToEndOfFile()
+            errData.set(err.fileHandleForReading.readDataToEndOfFile())
             group.leave()
         }
         p.waitUntilExit()
         group.wait()
-        let s1 = String(data: outData, encoding: .utf8) ?? ""
-        let s2 = String(data: errData, encoding: .utf8) ?? ""
+        let s1 = String(data: outData.get(), encoding: .utf8) ?? ""
+        let s2 = String(data: errData.get(), encoding: .utf8) ?? ""
         return s1 + s2
     }
 

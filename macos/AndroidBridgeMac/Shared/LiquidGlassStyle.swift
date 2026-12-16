@@ -46,6 +46,7 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
                     )
                     .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).stroke(Color.primary.opacity(0.35), lineWidth: 1))
             }
+        #if compiler(>=6.2)
         } else if #available(macOS 26.0, *) {
             let baseGlass: Glass = {
                 var g = interactive ? Glass.regular.interactive() : Glass.regular
@@ -61,6 +62,7 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
                     .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     .glassEffect(baseGlass, in: .rect(cornerRadius: cornerRadius))
             }
+        #endif
         } else {
             if isCapsule {
                 content
@@ -109,6 +111,7 @@ struct LiquidGlassContainer<Content: View>: View {
     }
 
     var body: some View {
+        #if compiler(>=6.2)
         if !reduceTransparency && contrast != .increased, #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: spacing) {
                 content()
@@ -116,6 +119,9 @@ struct LiquidGlassContainer<Content: View>: View {
         } else {
             content()
         }
+        #else
+        content()
+        #endif
     }
 }
 
@@ -815,6 +821,7 @@ final class ABAppearance: ObservableObject {
         return .hudWindow
     }
 
+    #if compiler(>=6.2)
     @available(macOS 26.0, *)
     func applyGlassProperties(to glass: NSGlassEffectView) {
         let intensity = effectiveGlassIntensity
@@ -828,6 +835,7 @@ final class ABAppearance: ObservableObject {
             Self.windowTintColor(glassIntensity: intensity, transparency: effT, appearance: app)
         }
     }
+    #endif
 
     /// Mutates window appearance and glass root in place without rebuilding view hierarchies.
     func apply(to window: NSWindow) {
@@ -845,6 +853,7 @@ final class ABAppearance: ObservableObject {
         let solid = effectiveGlassIntensity == .solid
         let label = window.title.isEmpty ? "Untitled" : window.title
 
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             window.isOpaque = solid
             window.backgroundColor = solid ? .windowBackgroundColor : .clear
@@ -874,6 +883,16 @@ final class ABAppearance: ObservableObject {
             let rootType = window.contentView.map { String(describing: type(of: $0)) } ?? "nil"
             NSLog("ABLAYER %@ root=%@ style=%@ tint=%.3f mode=%@", label, rootType, solid ? "solid-vev" : "vev", 0.0, mode.rawValue)
         }
+        #else
+        if let vev = window.contentView as? NSVisualEffectView {
+            vev.material = solid ? .windowBackground : Self.systemMaterial(for: blur)
+            vev.state = .followsWindowActiveState
+        }
+        window.isOpaque = solid
+        window.backgroundColor = solid ? .windowBackgroundColor : .clear
+        let rootType = window.contentView.map { String(describing: type(of: $0)) } ?? "nil"
+        NSLog("ABLAYER %@ root=%@ style=%@ tint=%.3f mode=%@", label, rootType, solid ? "solid-vev" : "vev", 0.0, mode.rawValue)
+        #endif
 
         ABContinuousBackdropController.shared.syncWindow(window)
         window.invalidateShadow()
@@ -950,9 +969,11 @@ final class ABContinuousBackdropController {
     }
 
     private func backdropContainer(in window: NSWindow) -> ABWindowBackdropContainerView? {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = window.contentView as? NSGlassEffectView {
             return glass.contentView as? ABWindowBackdropContainerView
         }
+        #endif
         return window.contentView?.subviews.compactMap { $0 as? ABWindowBackdropContainerView }.first
     }
 
@@ -1113,41 +1134,53 @@ final class ABContinuousBackdropController {
         Task { @MainActor [weak window, weak container] in
             guard let window, let container, window.isVisible else { return }
             do {
-                let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                guard let display = shareable.displays.first(where: { $0.displayID == displayID }) else { return }
-                let excluded = shareable.windows.filter { $0.windowID == winID }
-                let filter = SCContentFilter(display: display, excludingWindows: excluded)
-                let cfg = SCStreamConfiguration()
-                cfg.sourceRect = localRect
-                cfg.width = max(2, Int(localRect.width))
-                cfg.height = max(2, Int(localRect.height))
-                cfg.showsCursor = false
-
-                let rawCG = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-                let blurredImage: NSImage? = await Task.detached(priority: .userInitiated) {
-                    let ci = CIImage(cgImage: rawCG)
-                    let extent = ci.extent
-                    let blurred = ci
-                        .clampedToExtent()
-                        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
-                        .cropped(to: extent)
-                    let tuned = blurred.applyingFilter("CIColorControls", parameters: [
-                        kCIInputSaturationKey: 1.05,
-                        kCIInputBrightnessKey: 0.0,
-                        kCIInputContrastKey: 1.0,
-                    ])
-                    guard let outCG = context.createCGImage(tuned, from: extent) else { return nil }
-                    return NSImage(cgImage: outCG, size: targetSize)
-                }.value
-
-                guard let blurredImage,
+                let outCG = try await Self.captureAndBlurCGImage(
+                    displayID: displayID,
+                    winID: winID,
+                    localRect: localRect,
+                    radius: radius,
+                    context: context
+                )
+                guard let outCG,
                       ABAppearance.shared.effectiveBlurMode == .continuous else { return }
-                container.backdropImageView.image = blurredImage
+                container.backdropImageView.image = NSImage(cgImage: outCG, size: targetSize)
                 container.backdropImageView.isHidden = false
             } catch {
                 ABAppearance.shared.refreshScreenRecordingPermission()
             }
         }
+    }
+
+    private nonisolated static func captureAndBlurCGImage(
+        displayID: CGDirectDisplayID,
+        winID: CGWindowID,
+        localRect: CGRect,
+        radius: Double,
+        context: CIContext
+    ) async throws -> CGImage? {
+        let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = shareable.displays.first(where: { $0.displayID == displayID }) else { return nil }
+        let excluded = shareable.windows.filter { $0.windowID == winID }
+        let filter = SCContentFilter(display: display, excludingWindows: excluded)
+        let cfg = SCStreamConfiguration()
+        cfg.sourceRect = localRect
+        cfg.width = max(2, Int(localRect.width))
+        cfg.height = max(2, Int(localRect.height))
+        cfg.showsCursor = false
+
+        let rawCG = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let ci = CIImage(cgImage: rawCG)
+        let extent = ci.extent
+        let blurred = ci
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+            .cropped(to: extent)
+        let tuned = blurred.applyingFilter("CIColorControls", parameters: [
+            kCIInputSaturationKey: 1.05,
+            kCIInputBrightnessKey: 0.0,
+            kCIInputContrastKey: 1.0,
+        ])
+        return context.createCGImage(tuned, from: extent)
     }
 }
 
@@ -1403,6 +1436,7 @@ enum LiquidGlassAppKit {
             }
             return v
         }
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: frame)
             glass.style = .regular
@@ -1415,6 +1449,7 @@ enum LiquidGlassAppKit {
             }
             return glass
         }
+        #endif
         let vev = NSVisualEffectView(frame: frame)
         vev.material = .hudWindow
         vev.blendingMode = .behindWindow
@@ -1455,6 +1490,7 @@ enum LiquidGlassAppKit {
             innerContent.layer?.isOpaque = false
             hostContainer.setContentChild(innerContent)
         }
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             // Always root in NSGlassEffectView on macOS 26+ so Solid/Liquid/Water & Blur mutate in place.
             let glass = NSGlassEffectView(frame: frame)
@@ -1464,6 +1500,7 @@ enum LiquidGlassAppKit {
             glass.contentView = hostContainer
             return glass
         }
+        #endif
         let intensity = ABAppearance.shared.effectiveGlassIntensity
         let vev = NSVisualEffectView(frame: frame)
         vev.material = intensity == .solid ? .windowBackground : ABAppearance.systemMaterial(for: ABAppearance.shared.blur)

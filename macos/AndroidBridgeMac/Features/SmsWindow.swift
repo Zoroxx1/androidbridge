@@ -790,87 +790,97 @@ struct SmsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-            GeometryReader { geo in
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 4, pinnedViews: [.sectionHeaders]) {
-                            if let conversation = selected {
-                                if conversation.isTruncated {
-                                    HStack(spacing: 8) {
-                                        Text("Showing \(conversation.shownCount) of \(conversation.truncatedTotal) messages · Earlier messages not loaded")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                        Button("Load 50 Earlier") {
-                                            store.requestThreadPage(threadId: conversation.threadId, offset: conversation.shownCount)
-                                        }
-                                        .controlSize(.small)
-                                    }
-                                    .padding(.vertical, 8)
-                                }
-
-                                if conversation.messages.isEmpty {
-                                    Text("No messages loaded yet.")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.top, 24)
-                                }
-
-                                ForEach(groupedByDay(conversation.messages)) { day in
-                                    Section {
-                                        ForEach(day.items) { item in
-                                            bubble(item, maxBubbleWidth: max(220, geo.size.width * 0.72))
-                                                .id(item.id)
-                                        }
-                                    } header: {
-                                        Text(day.title)
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 3)
-                                            .background(Capsule().fill(Color.white.opacity(0.10)))
-                                            .padding(.vertical, 6)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(12)
-                    }
-                    .scrollContentBackground(.hidden)
-                    .onChange(of: store.conversations) { _, _ in
-                        if let last = selected?.messages.last {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
-                    }
-                }
-            }
+                messageListScrollView
             }
 
             Rectangle()
                 .fill(Color.white.opacity(ABSurface.separator))
                 .frame(height: 1)
 
-            LiquidGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    TextField("iMessage / SMS", text: $input.draft)
-                        .textFieldStyle(.plain)
-                        .onSubmit(send)
+            composerBar
+        }
+    }
 
-                    Button(action: send) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundStyle(Color.accentColor)
-                            .opacity(input.draft.trimmingCharacters(in: .whitespaces).isEmpty ? 0.35 : 1.0)
+    @ViewBuilder
+    private var messageListScrollView: some View {
+        GeometryReader { geo in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 4, pinnedViews: [.sectionHeaders]) {
+                        if let conversation = selected {
+                            if conversation.isTruncated {
+                                HStack(spacing: 8) {
+                                    Text("Showing \(conversation.shownCount) of \(conversation.truncatedTotal) messages · Earlier messages not loaded")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                    Button("Load 50 Earlier") {
+                                        store.requestThreadPage(threadId: conversation.threadId, offset: conversation.shownCount)
+                                    }
+                                    .controlSize(.small)
+                                }
+                                .padding(.vertical, 8)
+                            }
+
+                            if conversation.messages.isEmpty {
+                                Text("No messages loaded yet.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.top, 24)
+                            }
+
+                            ForEach(groupedByDay(conversation.messages)) { day in
+                                Section {
+                                    ForEach(day.items) { item in
+                                        bubble(item, maxBubbleWidth: max(220, geo.size.width * 0.72))
+                                            .id(item.id)
+                                    }
+                                } header: {
+                                    Text(day.title)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                                        .padding(.vertical, 6)
+                                }
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(input.draft.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .focusEffectDisabled()
+                    .padding(12)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .abLiquidGlass(cornerRadius: 18, isCapsule: true, interactive: true)
-                .padding(10)
+                .scrollContentBackground(.hidden)
+                .onChange(of: store.conversations) { _, _ in
+                    if let last = selected?.messages.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var composerBar: some View {
+        LiquidGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("iMessage / SMS", text: $input.draft)
+                    .textFieldStyle(.plain)
+                    .onSubmit(send)
+
+                Button(action: send) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(Color.accentColor)
+                        .opacity(input.draft.trimmingCharacters(in: .whitespaces).isEmpty ? 0.35 : 1.0)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(input.draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                .focusEffectDisabled()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .abLiquidGlass(cornerRadius: 18, isCapsule: true, interactive: true)
+            .padding(10)
         }
     }
 
