@@ -1649,9 +1649,10 @@ final class AppVisibilityCoordinator: NSObject {
             return
         }
 
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let isOtherAppFrontmost = frontApp != nil && frontApp?.processIdentifier != ProcessInfo.processInfo.processIdentifier
-        if !isOtherAppFrontmost && NSApp.activationPolicy() != .regular {
+        // Always promote to .regular activation policy BEFORE activating/showing the window.
+        // Deferring this to reconcileActivationPolicy() (after makeKeyAndOrderFront) causes
+        // macOS to jump Spaces back to Desktop 1 / Home Screen when clicking a feature.
+        if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
 
@@ -1681,13 +1682,16 @@ final class AppVisibilityCoordinator: NSObject {
         let minimized = managedWindows.allObjects.filter { $0.isMiniaturized }
         guard let target = minimized.first else {
             if let visible = managedWindows.allObjects.first(where: { $0.isVisible }) {
+                if NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                }
                 NSApp.activate(ignoringOtherApps: true)
                 visible.makeKeyAndOrderFront(nil)
                 return true
             }
             return false
         }
-        if !(target is NSPanel), NSApp.activationPolicy() != .regular {
+        if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
         target.deminiaturize(nil)
