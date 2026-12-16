@@ -219,8 +219,8 @@ final class WirelessAdbAutoConnector {
                 return
             }
             self.lastConnectAttempt[firstEp] = now
-            Task.detached(priority: .utility) { [weak self] in
-                let castActive = await MainActor.run { self?.isCastActive ?? true }
+            Task.detached(priority: .utility) {
+                let castActive = await MainActor.run { WirelessAdbAutoConnector.shared.isCastActive }
                 guard !castActive else { return }
                 let out = Self.runAdb(["connect", firstEp])
                 NSLog("AndroidBridge/WirelessAdbAutoConnector: adb connect \(firstEp) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines))")

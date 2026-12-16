@@ -785,10 +785,12 @@ extension PhoneFilesWindow: NSCollectionViewDataSource, NSCollectionViewDelegate
         cell.configure(item: item)
         if !item.isDir && (item.mime.hasPrefix("image/") || item.mime.hasPrefix("video/")) {
             let expectedPath = item.path
+            struct ImageBox: @unchecked Sendable { let image: NSImage }
             TransferEngine.shared.fetchThumbnail(path: item.path, mtime: item.mtime, size: 160) { img in
                 guard let img else { return }
+                let box = ImageBox(image: img)
                 Task { @MainActor in
-                    cell.applyThumbnail(img, expectedPath: expectedPath)
+                    cell.applyThumbnail(box.image, expectedPath: expectedPath)
                 }
             }
         }

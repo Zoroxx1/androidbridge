@@ -903,7 +903,7 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
     /// Lightweight adoption via `pgrep -x scrcpy` (no window-list polling).
     func adoptExistingScrcpyIfNeeded() {
         guard !isCasting, !launchInFlight, activeProcessGroup == nil else { return }
-        Task.detached(priority: .utility) { [weak self] in
+        Task.detached(priority: .utility) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
             p.arguments = ["-x", "scrcpy"]
@@ -921,22 +921,23 @@ final class ScreenMirrorWindow: NSWindowController, ObservableObject {
                     return
                 }
                 await MainActor.run {
-                    guard let self, !self.isCasting, !self.launchInFlight, self.activeProcessGroup == nil else { return }
+                    let mirror = ScreenMirrorWindow.shared
+                    guard !mirror.isCasting, !mirror.launchInFlight, mirror.activeProcessGroup == nil else { return }
                     guard Darwin.kill(pid, 0) == 0 else { return }
                     let adoptedWireless = Self.isAdoptedProcessWireless(pid: pid)
                     let group = ScrcpyProcessGroup(label: "adopted")
-                    group.onTermination = { [weak self, weak group] _, _ in
-                        Task { @MainActor [weak self, weak group] in
-                            guard let self, let group, self.activeProcessGroup === group else { return }
-                            self.finalizeCastTeardown(synchronous: false, exitStatus: 0, lastStderrLine: nil)
+                    group.onTermination = { [weak mirror, weak group] _, _ in
+                        Task { @MainActor [weak mirror, weak group] in
+                            guard let mirror, let group, mirror.activeProcessGroup === group else { return }
+                            mirror.finalizeCastTeardown(synchronous: false, exitStatus: 0, lastStderrLine: nil)
                         }
                     }
                     group.adopt(existingPID: pid)
-                    self.activeProcessGroup = group
-                    self.activeIsWireless = adoptedWireless
-                    self.isCasting = true
-                    self.activeTransportLabel = adoptedWireless ? "External scrcpy (Wireless)" : "External scrcpy (USB)"
-                    self.applyIsolation(active: true, dexMode: false, isWireless: adoptedWireless)
+                    mirror.activeProcessGroup = group
+                    mirror.activeIsWireless = adoptedWireless
+                    mirror.isCasting = true
+                    mirror.activeTransportLabel = adoptedWireless ? "External scrcpy (Wireless)" : "External scrcpy (USB)"
+                    mirror.applyIsolation(active: true, dexMode: false, isWireless: adoptedWireless)
                 }
             } catch {
                 return

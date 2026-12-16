@@ -206,12 +206,17 @@ final class FileTransfer: ObservableObject {
 
         let chunkSize = 64 * 1024
         let connection = ConnectionManager.shared
+        final class WeakTransferBox: @unchecked Sendable {
+            weak var value: FileTransfer?
+            init(_ value: FileTransfer?) { self.value = value }
+        }
+        let transferBox = WeakTransferBox(self)
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
             guard let fileHandle = try? FileHandle(forReadingFrom: url) else {
                 Task { @MainActor in
-                    self?.abort()
-                    self?.sendNextQueued()
+                    transferBox.value?.abort()
+                    transferBox.value?.sendNextQueued()
                 }
                 return
             }
@@ -234,8 +239,8 @@ final class FileTransfer: ObservableObject {
 
                 let progress = sent
                 Task { @MainActor in
-                    guard let self else { return }
-                    self.fraction = totalBytes > 0
+                    guard let transfer = transferBox.value else { return }
+                    transfer.fraction = totalBytes > 0
                         ? min(Double(progress) / Double(totalBytes), 1)
                         : 0
                 }
@@ -248,11 +253,11 @@ final class FileTransfer: ObservableObject {
                     type: .fileEnd,
                     fields: ["name": name, "size": finalSize]
                 )
-                guard let self else { return }
-                self.isTransferring = false
-                self.fraction = 1
-                self.notifySent(filename: name)
-                self.sendNextQueued()
+                guard let transfer = transferBox.value else { return }
+                transfer.isTransferring = false
+                transfer.fraction = 1
+                transfer.notifySent(filename: name)
+                transfer.sendNextQueued()
             }
         }
     }
