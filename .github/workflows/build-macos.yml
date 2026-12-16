@@ -22,6 +22,12 @@ jobs:
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
           xcodebuild -version
 
+      - name: Generate Xcode project
+        working-directory: macos
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
       - name: Build AndroidBridgeMac (Release)
         working-directory: macos
         run: |
